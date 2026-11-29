@@ -50,8 +50,12 @@ export interface PluginAiApi {
    * `Insufficient scope` (a `ctx.api()` endpoint answers 403) when the caller
    * is an API key or OAuth token without `core.admin:*`. The caller is read
    * from `req.authUser`, so it holds wherever the call is made.
+   *
+   * Optional in the type so existing `PluginAiApi` implementations (test
+   * doubles, older hosts) still compile: hosts from SDK 1.9.0 provide it.
+   * Check for it before calling, e.g. `if (!ctx.ai.forRequest) throw ...`.
    */
-  forRequest(req: { authUser?: PluginRequestCaller }, options?: { tier?: string }): PluginAgent;
+  forRequest?(req: { authUser?: PluginRequestCaller }, options?: { tier?: string }): PluginAgent;
 
   /**
    * Run AI on behalf of a user, for jobs and other code with no request.
