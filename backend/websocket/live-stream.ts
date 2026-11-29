@@ -2142,7 +2142,7 @@ export function registerLiveStreamEndpoints(deviceManager: DeviceManager, iosDev
     stream.manualTier = t;
     stream.bitrateState = { tier: t, lastRestartAtMs: Date.now(), healthySinceMs: null };
     triggerStreamReset(stream, 'manual');
-  }, { requires: ['core.devices:read'] });
+  }, { requires: ['core.devices:manage'] });
 
   registerWebsocketEndpoint('device-stream-request-keyframe', (message) => {
     const { deviceId, viewerId, reason } = message;

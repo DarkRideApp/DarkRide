@@ -22,6 +22,7 @@ import { setupWebSocket, broadcastToAll, getConnectedClients } from './index';
 import { registerWebsocketEndpoint } from './handlers';
 import { registerTrafficEndpoints } from '../api/traffic';
 import { registerLiveLogEndpoints } from './livelog-handlers';
+import { registerLiveStreamEndpoints } from './live-stream';
 
 let httpServer: HttpServer;
 let port: number;
@@ -358,6 +359,34 @@ describe('/ws bearer scope filter', () => {
     broadcastToAll({ type: 'traffic-entry', id: 8 });
     broadcastToAll({ type: 'device-status', deviceId: 'd2' });
     expect(await c.next()).toEqual({ type: 'device-status', deviceId: 'd2' });
+    c.ws.close();
+  });
+});
+
+describe('/ws device-stream-set-tier scope', () => {
+  beforeAll(() => {
+    registerLiveStreamEndpoints({ onDeviceOffline() {} } as any);
+  });
+
+  it('device-stream-set-tier with read-only scope is refused', async () => {
+    const { plain } = insertKey(bobId, ['core.devices:read']);
+    const c = connect({ authorization: `Bearer ${plain}` });
+    await opened(c);
+    c.ws.send(JSON.stringify({ action: 'device-stream-set-tier', deviceId: 'd1', tier: 2 }));
+    expect(await c.next((m) => m.type !== 'startup-progress')).toEqual({
+      type: 'error', error: 'Insufficient scope', required: ['core.devices:manage'], missing: ['core.devices:manage'],
+    });
+    c.ws.close();
+  });
+
+  it('device-stream-set-tier with core.devices:manage is accepted', async () => {
+    const { plain } = insertKey(bobId, ['core.devices:read', 'core.devices:manage']);
+    const c = connect({ authorization: `Bearer ${plain}` });
+    await opened(c);
+    c.ws.send(JSON.stringify({ action: 'device-stream-set-tier', deviceId: 'd1', tier: 2 }));
+    // No stream for d1, so the handler is a silent no-op: the next reply is ours.
+    expect((await whoami(c)).type).toBe('whoami');
+    expect(c.messages.filter((m) => m.type === 'error')).toEqual([]);
     c.ws.close();
   });
 });
