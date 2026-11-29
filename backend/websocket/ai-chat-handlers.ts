@@ -364,6 +364,11 @@ export function registerAiChatEndpoints(deps: AiChatDeps): void {
   // ── ai:yolo ────────────────────────────────────────────────────
   // Switch YOLO mode for a conversation, or for a new chat's first run by its requestId. Leave `enabled` out to ask.
   registerWebsocketEndpoint('ai:yolo', (message, socket) => {
+    // YOLO lets a run skip tool confirmations, so it follows the rule for starting a run.
+    if (!mayReachUnscoped((socket as any).authUser)) {
+      sendJson(socket, { type: 'error', error: 'Insufficient scope' });
+      return;
+    }
     const { conversationId, requestId, enabled } = message;
     const userId: number | undefined = (socket as any).authUser?.userId;
     const change = typeof enabled === 'boolean' ? enabled : undefined;

@@ -2,6 +2,7 @@ import { Router, Request, Response } from 'express';
 import type { WebSocket } from 'ws';
 import { scopeMatches } from '../auth/scope-matcher';
 import { endpointAccessAllowed } from './endpoint-scope-policy';
+import { InsufficientScopeError } from '../auth/request-caller';
 
 type HttpMethod = 'GET' | 'POST' | 'PUT' | 'DELETE' | 'PATCH';
 
@@ -66,7 +67,8 @@ export function registerEndpoint(
       await handler(req, res);
     } catch (err: any) {
       if (!res.headersSent) {
-        res.status(500).json({ success: false, error: err.message || 'Internal Server Error' });
+        if (err instanceof InsufficientScopeError) res.status(403).json({ success: false, error: err.message });
+        else res.status(500).json({ success: false, error: err.message || 'Internal Server Error' });
       }
     }
   });
@@ -201,7 +203,7 @@ export async function handleWebSocketRestApi(
         socket.send(JSON.stringify({
           type: 'restapi',
           id: requestId,
-          status: 500,
+          status: err instanceof InsufficientScopeError ? 403 : 500,
           body: { success: false, error: err.message || 'Internal Server Error' },
         }));
       }

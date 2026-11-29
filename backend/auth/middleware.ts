@@ -3,6 +3,7 @@ import { eq } from 'drizzle-orm';
 import { sessions, users } from '../db/schema';
 import { scopeMatches } from './scope-matcher';
 import { authenticateBearer, type AuthUser } from './bearer';
+import { runWithCaller } from './request-caller';
 import type { BetterSQLite3Database } from 'drizzle-orm/better-sqlite3';
 
 export type { AuthUser };
@@ -30,7 +31,10 @@ export function createAuthMiddleware(
   const isLoopback = (ip: string | undefined): boolean =>
     ip === '127.0.0.1' || ip === '::1' || ip === '::ffff:127.0.0.1';
 
-  return function authenticateRequest(req: Request, res: Response, next: NextFunction): void {
+  return function authenticateRequest(req: Request, res: Response, nextHandler: NextFunction): void {
+    // Everything after this middleware runs with the resolved caller as the
+    // current caller (see request-caller.ts).
+    const next = (): void => runWithCaller(req.authUser, () => nextHandler());
     const path = req.path;
 
     // Loopback-only bypass — trust internal callbacks from the same host.

@@ -4,7 +4,8 @@
  * unscoped registered endpoint: browser sessions pass, API keys and OAuth
  * tokens need `core.admin:*` (`mayReachUnscoped`).
  */
-import type { NextFunction, Request, Response, Router } from 'express';
+import { METHODS } from 'http';
+import type { NextFunction, Request, RequestHandler, Response, Router } from 'express';
 import { mayReachUnscoped } from '../auth/bearer';
 
 export function requireUnscopedAccess(req: Request, res: Response, next: NextFunction): void {
@@ -15,16 +16,33 @@ export function requireUnscopedAccess(req: Request, res: Response, next: NextFun
   next();
 }
 
-const ROUTE_METHODS = new Set(['get', 'post', 'put', 'delete', 'patch', 'all', 'options', 'head']);
+/** Every verb Express routes (`router.get`, `router.propfind`, …) plus `all`. */
+const ROUTE_METHODS: ReadonlySet<string> = new Set([...METHODS.map((m) => m.toLowerCase()), 'all']);
 
-function isPathArg(arg: unknown): boolean {
-  return typeof arg === 'string' || arg instanceof RegExp || Array.isArray(arg);
+function isPath(arg: unknown): boolean {
+  if (typeof arg === 'string' || arg instanceof RegExp) return true;
+  return Array.isArray(arg) && arg.length > 0 && arg.every((a) => typeof a === 'string' || a instanceof RegExp);
 }
 
 /**
- * A view of `router` that puts `requireUnscopedAccess` in front of every
- * route registered through it. Path-less `use(fn)` middleware is passed
- * through unchanged: it is not a target of its own.
+ * Wrap path-less middleware so a caller who may not reach unscoped targets
+ * skips it (`next()`) and falls through to the rest of the app. Error
+ * handlers (four arguments) are left as they are: they only see errors.
+ */
+function skipUnlessAllowed(handler: unknown): unknown {
+  if (Array.isArray(handler)) return handler.map(skipUnlessAllowed);
+  if (typeof handler !== 'function' || handler.length === 4) return handler;
+  const h = handler as RequestHandler;
+  return (req: Request, res: Response, next: NextFunction) =>
+    (mayReachUnscoped(req.authUser) ? h(req, res, next) : next());
+}
+
+/**
+ * A view of `router` for plugin `ctx.routes`. Every route registered through
+ * it, under every HTTP verb, `route()` and path-scoped `use()`, answers 403
+ * to a caller who may not reach unscoped targets. Path-less `use()`
+ * middleware and sub-routers are skipped for that caller, so they never
+ * handle its requests.
  */
 export function guardedRouter(router: Router): Router {
   return new Proxy(router, {
@@ -39,8 +57,8 @@ export function guardedRouter(router: Router): Router {
       }
       if (prop === 'use') {
         return (...args: unknown[]) => {
-          if (isPathArg(args[0])) (value as any).call(target, args[0], requireUnscopedAccess, ...args.slice(1));
-          else (value as any).apply(target, args);
+          if (isPath(args[0])) (value as any).call(target, args[0], requireUnscopedAccess, ...args.slice(1));
+          else (value as any).apply(target, args.map(skipUnlessAllowed));
           return receiver;
         };
       }

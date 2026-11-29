@@ -422,8 +422,29 @@ describe('/ws tokens holding core.admin:*', () => {
     await opened(chat);
     chat.ws.send(JSON.stringify({ action: 'ai:message', message: 'hi' }));
     expect(await chat.next((m) => m.type !== 'startup-progress')).toEqual({ type: 'error', error: 'Insufficient scope' });
+    chat.ws.send(JSON.stringify({ action: 'ai:yolo', conversationId: 1, enabled: true }));
+    expect(await chat.next()).toEqual({ type: 'error', error: 'Insufficient scope' });
     c.ws.close();
     chat.ws.close();
+  });
+});
+
+describe('/ws current caller', () => {
+  it('a WebSocket handler runs with the socket identity as the current caller', async () => {
+    const { currentCaller } = await import('../auth/request-caller');
+    let seen: any;
+    registerWebsocketEndpoint('test:caller', async (_m, socket) => {
+      await sleep(1);
+      seen = currentCaller();
+      socket.send(JSON.stringify({ type: 'caller-done' }));
+    }, { requires: ['core.devices:read'] });
+    const { plain, id } = insertKey(bobId, ['core.devices:read']);
+    const c = connect({ authorization: `Bearer ${plain}` });
+    await opened(c);
+    c.ws.send(JSON.stringify({ action: 'test:caller' }));
+    await c.next((m) => m.type === 'caller-done');
+    expect(seen).toMatchObject({ via: 'apikey', apiKeyId: id });
+    c.ws.close();
   });
 });
 

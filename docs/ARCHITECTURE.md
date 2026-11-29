@@ -46,7 +46,7 @@ A token socket re-runs `authenticateBearer()` every 60 s and is closed with `400
 - the HTTP and REST-over-WebSocket dispatchers (`endpointAccessAllowed`), the WebSocket action guard, channel subscription and broadcast delivery (`backend/websocket/index.ts`)
 - the tool registry (`backend/services/ai-tools.ts`, used by `/v1/tools`, MCP and `darkride_api_get`)
 - plugin `ctx.routes` (wrapped by `guardedRouter`) and plugin file serving (`requireUnscopedAccess`)
-- starting an AI assistant run from a socket
+- starting an AI run as a user, on any path: the HTTP auth middleware and the WebSocket dispatcher make the caller current (`backend/auth/request-caller.ts`, AsyncLocalStorage), and `AiAgentFactory.forUser` / `forPluginActingForInternal` refuse a token caller without `core.admin:*`, which also covers plugin `ctx.ai.forUser()`
 
 The exceptions live in `backend/api/endpoint-scope-policy.ts`:
 

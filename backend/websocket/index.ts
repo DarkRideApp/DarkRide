@@ -1,4 +1,4 @@
-import { WebSocketServer, WebSocket } from 'ws';
+import { WebSocketServer, WebSocket, type RawData } from 'ws';
 import type { Server as HttpServer } from 'http';
 import { handleWebSocketRestApi } from '../api/api-service';
 import { getWebsocketHandler, registerWebsocketEndpoint } from './handlers';
@@ -12,6 +12,7 @@ import { verifyOrigin, buildDefaultAllowedOrigins, parseAllowedOriginsEnv } from
 import { cleanupSocket } from './ai-chat-handlers';
 import { authenticateBearer, BEARER_BROADCAST_ALLOW, isBearerVia, mayReachUnscoped, type AuthUser } from '../auth/bearer';
 import { wsActionAccessAllowed } from '../api/endpoint-scope-policy';
+import { runWithCaller } from '../auth/request-caller';
 
 const { log, error } = createLoggers('websocket');
 
@@ -269,7 +270,7 @@ export function setupWebSocket(
       revalidate = null;
     }
 
-    socket.on('message', async (data) => {
+    const onMessage = async (data: RawData): Promise<void> => {
       // After a close (e.g. a revoked key) the peer can still send frames
       // until the close handshake completes. Ignore them.
       if (socket.readyState !== WebSocket.OPEN) return;
@@ -334,7 +335,12 @@ export function setupWebSocket(
       } else {
         socket.send(JSON.stringify({ type: 'error', error: `Unknown action: ${action}` }));
       }
-    });
+    };
+    // Handlers run with the socket's identity as the current caller (see request-caller.ts).
+    // A token socket whose identity was cleared stays a restricted token caller.
+    const callerOf = () => (socket as any).authUser
+      ?? (bearerSockets.has(socket) ? { via: 'apikey', effectiveScopes: new Set<string>() } : undefined);
+    socket.on('message', (data) => runWithCaller(callerOf(), () => onMessage(data)));
 
     socket.on('close', () => {
       stopTimers();

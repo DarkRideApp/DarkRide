@@ -35,7 +35,7 @@ ctx.routes((router) => {
 });
 ```
 
-Use `ctx.api()` for typical REST endpoints. Reach for `ctx.routes()` only when you specifically need raw Express Router capabilities. Routes added through `ctx.routes()` cannot declare scopes: they are open to browser sessions, and an API key or OAuth token needs `core.admin:*`. Path-less `router.use(fn)` middleware is not guarded on its own.
+Use `ctx.api()` for typical REST endpoints. Reach for `ctx.routes()` only when you specifically need raw Express Router capabilities. Routes added through `ctx.routes()` cannot declare scopes. They are open to browser sessions, and an API key or OAuth token needs `core.admin:*` to reach any of them: every route under every HTTP verb answers 403 to other tokens, and path-less `router.use()` middleware and sub-routers are skipped for them.
 
 ## Database Tables
 
@@ -94,6 +94,10 @@ ctx.tools([
 ```
 
 `requiredScope` (optional) is the scope a caller needs to see and run the tool. A tool without one is available to browser sessions and to the in-app assistant, but an API key or OAuth token (MCP, `/v1/tools`) needs `core.admin:*` to list or run it.
+
+### AI runs for a user
+
+`ctx.ai.forUser(userId)` runs the assistant with that user's scopes, narrowed to your plugin's `aiScopes`. Called while the server is handling a request from an API key or OAuth token without `core.admin:*`, it throws `Insufficient scope`, and a `ctx.api()` endpoint answers 403. Called from a browser session's request, a job, or startup code, it works as usual.
 
 ## Tool Contexts
 
