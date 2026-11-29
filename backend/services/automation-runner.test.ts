@@ -403,7 +403,7 @@ describe('AutomationRunner', () => {
       const result = await busyRunner.runAutomation(auto.id, 'test-device', 'manual');
 
       expect(result.success).toBe(true);
-      expect(mockDm.tryAcquireBusy).toHaveBeenCalledWith('test-device');
+      expect(mockDm.tryAcquireBusy).toHaveBeenCalledWith('test-device', 'automation');
       expect(mockDm.markIdle).toHaveBeenCalledWith('test-device');
       // tryAcquireBusy called before markIdle
       expect(mockDm.tryAcquireBusy.mock.invocationCallOrder[0])
@@ -424,7 +424,7 @@ describe('AutomationRunner', () => {
       const result = await busyRunner.runAutomation(auto.id, 'test-device', 'manual');
 
       expect(result.success).toBe(false);
-      expect(mockDm.tryAcquireBusy).toHaveBeenCalledWith('test-device');
+      expect(mockDm.tryAcquireBusy).toHaveBeenCalledWith('test-device', 'automation');
       expect(mockDm.markIdle).toHaveBeenCalledWith('test-device');
     });
 

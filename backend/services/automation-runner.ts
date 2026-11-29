@@ -161,7 +161,7 @@ export class AutomationRunner implements IAutomationRunner {
     // Guard: reject if device is already busy (prevents concurrent automations)
     let busyAcquired = false;
     if (needsDevice && deviceId && this.deviceManager) {
-      const acquired = this.deviceManager.tryAcquireBusy(deviceId);
+      const acquired = this.deviceManager.tryAcquireBusy(deviceId, 'automation');
       if (!acquired) {
         throw new Error(`Device ${deviceId} is busy — another automation or capture is running`);
       }

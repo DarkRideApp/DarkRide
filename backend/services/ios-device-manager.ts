@@ -4,7 +4,7 @@ import type { AppDatabase } from '../db/index';
 import { createLoggers } from '../logs';
 import { broadcastToAll } from '../websocket/index';
 import type { DOMNode, Selector } from '../../shared/types/automation';
-import type { DeviceStatus } from './device-manager';
+import type { BusyReason, DeviceStatus } from './device-manager';
 
 const { log, error } = createLoggers('ios-device-manager');
 
@@ -55,7 +55,7 @@ export interface SyslogEntry {
 
 export class IosDeviceManager {
   private onlineDevices = new Set<string>();
-  private busyDevices = new Set<string>();
+  private busyDevices = new Map<string, { at: number; reason: BusyReason }>();
   private pollTimer: ReturnType<typeof setTimeout> | null = null;
   private bridgePort: number | null = null;
   private bridgeProcess: import('child_process').ChildProcess | null = null;
@@ -490,14 +490,14 @@ export class IosDeviceManager {
     return this.rpc('syslog_poll', { udid: deviceId, since_index: sinceIndex });
   }
 
-  tryAcquireBusy(deviceId: string): boolean {
+  tryAcquireBusy(deviceId: string, reason: BusyReason = 'other'): boolean {
     if (this.busyDevices.has(deviceId)) return false;
-    this.busyDevices.add(deviceId);
+    this.busyDevices.set(deviceId, { at: Date.now(), reason });
     return true;
   }
 
-  markBusy(deviceId: string): void {
-    this.busyDevices.add(deviceId);
+  markBusy(deviceId: string, reason: BusyReason = 'other'): void {
+    this.busyDevices.set(deviceId, { at: Date.now(), reason });
   }
 
   markIdle(deviceId: string): void {
@@ -547,6 +547,7 @@ export class IosDeviceManager {
       batteryLevel,
       needsSetup: false,
       isBusy: this.busyDevices.has(device.id),
+      busyReason: this.busyDevices.get(device.id)?.reason ?? null,
       isOnline,
       manufacturer: 'Apple',
       model: device.model ?? null,
@@ -580,6 +581,7 @@ export class IosDeviceManager {
         batteryLevel: null,
         needsSetup: false,
         isBusy: this.busyDevices.has(device.id),
+        busyReason: this.busyDevices.get(device.id)?.reason ?? null,
         isOnline,
         manufacturer: 'Apple',
         model: device.model ?? null,

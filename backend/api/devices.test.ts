@@ -18,6 +18,7 @@ function createMockDeviceManager(overrides: Partial<DeviceManager> = {}): Device
       batteryLevel: 85,
       needsSetup: false,
       isBusy: false,
+      busyReason: null,
       isOnline: true,
       manufacturer: 'Google',
       model: 'Pixel 6',
@@ -39,6 +40,7 @@ function createMockDeviceManager(overrides: Partial<DeviceManager> = {}): Device
       batteryLevel: 45,
       needsSetup: true,
       isBusy: false,
+      busyReason: null,
       isOnline: false,
       manufacturer: 'Samsung',
       model: 'Galaxy S22',
@@ -61,6 +63,7 @@ function createMockDeviceManager(overrides: Partial<DeviceManager> = {}): Device
     takeScreenshot: vi.fn().mockResolvedValue(Buffer.from('fake-png-data')),
     executeShellCommand: vi.fn().mockResolvedValue('shell output'),
     recordInteraction: vi.fn(),
+    noteHumanInput: vi.fn(),
     collectDeviceProperties: vi.fn().mockResolvedValue(undefined),
     checkRooted: vi.fn().mockResolvedValue(true),
     ...overrides,
@@ -105,6 +108,21 @@ describe('Device API', () => {
       expect(res.body.data).toHaveLength(2);
       expect(res.body.data[0].id).toBe('DEV001');
       expect(res.body.data[1].id).toBe('DEV002');
+    });
+
+    it('includes busyReason', async () => {
+      const res = await request(app).get('/v1/device/list');
+      expect(res.body.data[0]).toHaveProperty('busyReason', null);
+
+      mockManager = createMockDeviceManager({
+        getAllDeviceStatuses: vi.fn().mockResolvedValue([
+          { id: 'DEV001', isBusy: true, busyReason: 'frida' },
+        ]),
+      });
+      app = createTestApp(mockManager);
+      const busy = await request(app).get('/v1/device/list');
+      expect(busy.body.data[0].isBusy).toBe(true);
+      expect(busy.body.data[0].busyReason).toBe('frida');
     });
 
     it('should return 500 on error', async () => {

@@ -37,6 +37,9 @@ const ROOT_GRANT_TIMEOUT = 30_000;
 // Under the frontend's 30s abort of the capture-start call.
 const EMULATOR_PROXY_WAIT_MS = 15_000;
 
+/** Why a device is claimed busy. Lets UIs say who holds it. */
+export type BusyReason = 'frida' | 'capture' | 'automation' | 'other';
+
 export interface DeviceStatus {
   id: string;
   name: string | null;
@@ -48,6 +51,7 @@ export interface DeviceStatus {
   batteryLevel: number | null;
   needsSetup: boolean;
   isBusy: boolean;
+  busyReason: BusyReason | null;
   isOnline: boolean;
   manufacturer: string | null;
   model: string | null;
@@ -329,7 +333,7 @@ export class DeviceManager {
   private static instance: DeviceManager | null = null;
 
   private lastInteraction = new Map<string, number>();
-  private busyDevices = new Map<string, number>(); // deviceId → timestamp when marked busy
+  private busyDevices = new Map<string, { at: number; reason: BusyReason }>(); // deviceId → when/why marked busy
   private onlineDevices = new Set<string>();
   private sleepingDevices = new Set<string>(); // devices we already put to sleep
   private batteryCache = new Map<string, { level: number; timestamp: number }>();
@@ -941,10 +945,23 @@ export class DeviceManager {
     const now = Date.now();
     this.lastInteraction.set(deviceId, now);
     this.sleepingDevices.delete(deviceId);
-    // Refresh busy timestamp so active sessions don't get force-idled
-    if (this.busyDevices.has(deviceId)) {
-      this.busyDevices.set(deviceId, now);
+    // Refresh busy timestamp so active sessions don't get force-idled.
+    // Agent paths (frida, capture, automation) use this; human input must go
+    // through noteHumanInput() so it can never keep an abandoned claim alive.
+    const claim = this.busyDevices.get(deviceId);
+    if (claim) {
+      this.busyDevices.set(deviceId, { at: now, reason: claim.reason });
     }
+  }
+
+  /**
+   * Record human input (e.g. a phone app viewing or driving the device).
+   * Resets the standby timer and wakes the device, but never touches the busy
+   * claim: an abandoned agent claim must still expire after MAX_BUSY_IDLE.
+   */
+  noteHumanInput(deviceId: string): void {
+    this.lastInteraction.set(deviceId, Date.now());
+    this.sleepingDevices.delete(deviceId);
   }
 
   /**
@@ -966,8 +983,8 @@ export class DeviceManager {
     const now = Date.now();
 
     // Safety net: release devices stuck in busy state with no interaction
-    for (const [deviceId, lastBusyActivity] of this.busyDevices) {
-      const idleTime = now - lastBusyActivity;
+    for (const [deviceId, claim] of this.busyDevices) {
+      const idleTime = now - claim.at;
       if (idleTime > MAX_BUSY_IDLE) {
         error(`Device ${deviceId} busy with no interaction for ${Math.round(idleTime / 1000)}s, forcing idle`);
         this.busyDevices.delete(deviceId);
@@ -1015,11 +1032,11 @@ export class DeviceManager {
    * Returns true if the device was free and is now marked busy.
    * Returns false if the device was already busy (caller must NOT proceed).
    */
-  tryAcquireBusy(deviceId: string): boolean {
+  tryAcquireBusy(deviceId: string, reason: BusyReason = 'other'): boolean {
     if (this.busyDevices.has(deviceId)) {
       return false;
     }
-    this.busyDevices.set(deviceId, Date.now());
+    this.busyDevices.set(deviceId, { at: Date.now(), reason });
     this.recordInteraction(deviceId);
     this.setStayAwake(deviceId, true).catch(() => {});
     return true;
@@ -1029,8 +1046,8 @@ export class DeviceManager {
    * Mark a device as busy (automation running or user interacting).
    * Prefer tryAcquireBusy() for automation/capture — this unconditionally overwrites.
    */
-  markBusy(deviceId: string): void {
-    this.busyDevices.set(deviceId, Date.now());
+  markBusy(deviceId: string, reason: BusyReason = 'other'): void {
+    this.busyDevices.set(deviceId, { at: Date.now(), reason });
     this.recordInteraction(deviceId);
     this.setStayAwake(deviceId, true).catch(() => {});
   }
@@ -1047,9 +1064,11 @@ export class DeviceManager {
    * a device that is actively being used by a long-running automation.
    */
   refreshBusy(deviceId: string): void {
-    if (this.busyDevices.has(deviceId)) {
-      this.busyDevices.set(deviceId, Date.now());
-      this.lastInteraction.set(deviceId, Date.now());
+    const claim = this.busyDevices.get(deviceId);
+    if (claim) {
+      const now = Date.now();
+      this.busyDevices.set(deviceId, { at: now, reason: claim.reason });
+      this.lastInteraction.set(deviceId, now);
     }
   }
 
@@ -1096,6 +1115,7 @@ export class DeviceManager {
         batteryLevel: batteryMap.get(device.id) ?? null,
         needsSetup: (device.setupVersion ?? 0) < CURRENT_SETUP_VERSION,
         isBusy: this.busyDevices.has(device.id),
+        busyReason: this.busyDevices.get(device.id)?.reason ?? null,
         isOnline,
         manufacturer: device.manufacturer ?? null,
         model: device.model ?? null,
@@ -1139,6 +1159,7 @@ export class DeviceManager {
       batteryLevel,
       needsSetup: (device.setupVersion ?? 0) < CURRENT_SETUP_VERSION,
       isBusy: this.busyDevices.has(device.id),
+      busyReason: this.busyDevices.get(device.id)?.reason ?? null,
       isOnline,
       manufacturer: device.manufacturer ?? null,
       model: device.model ?? null,

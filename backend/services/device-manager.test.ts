@@ -10,6 +10,7 @@ import {
   parseBatteryLevel,
   CURRENT_SETUP_VERSION,
   STANDBY_TIMEOUT,
+  MAX_BUSY_IDLE,
   MIN_BATTERY_LEVEL,
   adbShell,
   adbCommand,
@@ -276,6 +277,86 @@ describe('DeviceManager', () => {
     it('refreshBusy does nothing for non-busy device', () => {
       manager.refreshBusy('DEV001');
       expect(manager.isBusy('DEV001')).toBe(false);
+    });
+  });
+
+  describe('busy reason', () => {
+    const seed = () =>
+      db.insert(devices).values({ id: 'DEV001', name: 'Test', isRooted: true, setupVersion: CURRENT_SETUP_VERSION }).run();
+
+    it('markBusy without reason reports other', async () => {
+      seed();
+      manager.markBusy('DEV001');
+      expect((await manager.getDeviceStatus('DEV001'))!.busyReason).toBe('other');
+    });
+
+    it('an idle device reports a null busyReason', async () => {
+      seed();
+      expect((await manager.getDeviceStatus('DEV001'))!.busyReason).toBeNull();
+    });
+
+    it('tryAcquireBusy records the reason and markIdle clears it', async () => {
+      seed();
+      expect(manager.tryAcquireBusy('DEV001', 'frida')).toBe(true);
+      expect((await manager.getDeviceStatus('DEV001'))!.busyReason).toBe('frida');
+      manager.markIdle('DEV001');
+      expect((await manager.getDeviceStatus('DEV001'))!.busyReason).toBeNull();
+      expect((await manager.getAllDeviceStatuses())[0].busyReason).toBeNull();
+    });
+
+    it('refreshBusy keeps the reason', async () => {
+      seed();
+      manager.markBusy('DEV001', 'automation');
+      manager.refreshBusy('DEV001');
+      expect((await manager.getDeviceStatus('DEV001'))!.busyReason).toBe('automation');
+    });
+
+    it('recordInteraction keeps the reason', async () => {
+      seed();
+      manager.markBusy('DEV001', 'capture');
+      manager.recordInteraction('DEV001');
+      expect((await manager.getAllDeviceStatuses())[0].busyReason).toBe('capture');
+    });
+  });
+
+  describe('human input vs busy claims', () => {
+    beforeEach(() => {
+      vi.useFakeTimers();
+    });
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    it('noteHumanInput does not refresh busy timestamp', async () => {
+      manager.markBusy('DEV001', 'frida');
+      for (let elapsed = 0; elapsed <= MAX_BUSY_IDLE + 60_000; elapsed += 60_000) {
+        manager.noteHumanInput('DEV001');
+        vi.advanceTimersByTime(60_000);
+      }
+      await manager.checkStandby();
+      expect(manager.isBusy('DEV001')).toBe(false);
+    });
+
+    it('recordInteraction still refreshes busy', async () => {
+      manager.markBusy('DEV001', 'frida');
+      for (let elapsed = 0; elapsed <= MAX_BUSY_IDLE + 60_000; elapsed += 60_000) {
+        manager.recordInteraction('DEV001');
+        vi.advanceTimersByTime(60_000);
+      }
+      await manager.checkStandby();
+      expect(manager.isBusy('DEV001')).toBe(true);
+    });
+
+    it('noteHumanInput never creates or changes a busy claim', () => {
+      manager.noteHumanInput('DEV001');
+      expect(manager.isBusy('DEV001')).toBe(false);
+      manager.markBusy('DEV001', 'capture');
+      manager.noteHumanInput('DEV001');
+      expect(manager.isBusy('DEV001')).toBe(true);
+    });
+
+    it('noteHumanInput is synchronous and returns void', () => {
+      expect(manager.noteHumanInput('DEV001')).toBeUndefined();
     });
   });
 

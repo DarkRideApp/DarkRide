@@ -262,7 +262,7 @@ export function registerFridaEndpoints(db: AppDatabase, releaseManager: FridaRel
         combinedCode += code;
       }
       // Mark device as busy so standby timer doesn't put it to sleep
-      deviceManager?.markBusy(deviceId);
+      deviceManager?.markBusy(deviceId, 'frida');
       const bridgeMethod = mode === 'controlled' ? 'frida_spawn_controlled' : 'frida_run';
       const params = {
         bundle_id: bundleId,

@@ -1520,7 +1520,7 @@ export function registerLiveStreamEndpoints(deviceManager: DeviceManager, iosDev
         }
       }
 
-      deviceManager.recordInteraction(deviceId);
+      deviceManager.noteHumanInput(deviceId);
 
       let iosStream = activeIosStreams.get(deviceId);
       if (!iosStream) {
@@ -1562,7 +1562,7 @@ export function registerLiveStreamEndpoints(deviceManager: DeviceManager, iosDev
       return;
     }
 
-    deviceManager.recordInteraction(deviceId);
+    deviceManager.noteHumanInput(deviceId);
 
     let stream = activeStreams.get(deviceId);
     if (!stream) {
