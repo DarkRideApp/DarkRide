@@ -585,6 +585,72 @@ describe('AutomationRunner', () => {
       expect(shellTool).not.toHaveBeenCalled();
     });
 
+    describe('tools that declare no scope', () => {
+      const openScript = `
+        declare const tools: any;
+        export default async function(device: any) {
+          await tools.open_tool({});
+        }
+      `;
+      const saveAs = (automationId: number, via: string | undefined, scopes: string[], internal?: boolean) => {
+        const user = addUser(['core.admin:*']);
+        recordAuthor(db, automationId, { userId: user.id, effectiveScopes: new Set(scopes), via, internal });
+      };
+
+      it('refuses them when the code was saved by an API key without core.admin:*', async () => {
+        const auto = createAutomation(openScript);
+        saveAs(auto.id, 'apikey', [SHELL]);
+        const result = await runner.runAutomation(auto.id, 'test-device', 'manual');
+
+        expect(result.success).toBe(false);
+        expect(result.error).toMatch(/Insufficient scope: core\.admin:\* required for tool open_tool/);
+        expect(openTool).not.toHaveBeenCalled();
+      });
+
+      it('refuses them when the code was saved by an OAuth token without core.admin:*', async () => {
+        const auto = createAutomation(openScript);
+        saveAs(auto.id, 'oauth', [SHELL]);
+        const result = await runner.runAutomation(auto.id, 'test-device', 'manual');
+
+        expect(result.success).toBe(false);
+        expect(openTool).not.toHaveBeenCalled();
+      });
+
+      it('still runs scoped tools the restricted token covers', async () => {
+        const auto = createAutomation(script);
+        saveAs(auto.id, 'apikey', [SHELL]);
+        const result = await runner.runAutomation(auto.id, 'test-device', 'manual');
+
+        expect(result.success).toBe(true);
+        expect(shellTool).toHaveBeenCalled();
+      });
+
+      it.each([
+        ['a browser session', 'session', [SHELL], undefined],
+        ['an admin token', 'apikey', ['core.admin:*'], undefined],
+        ['an internal key', 'apikey', [SHELL], true],
+        ['a caller recorded without an auth method', undefined, [SHELL], undefined],
+      ] as const)('runs them when the code was saved by %s', async (_label, via, scopes, internal) => {
+        const auto = createAutomation(openScript);
+        saveAs(auto.id, via, [...scopes], internal);
+        const result = await runner.runAutomation(auto.id, 'test-device', 'manual');
+
+        expect(result.success).toBe(true);
+        expect(openTool).toHaveBeenCalled();
+      });
+
+      it('runs them again once a browser session saves the code', async () => {
+        const auto = createAutomation(openScript);
+        const user = addUser(['core.admin:*']);
+        recordAuthor(db, auto.id, { userId: user.id, effectiveScopes: new Set([SHELL]), via: 'apikey' });
+        expect((await runner.runAutomation(auto.id, 'test-device', 'manual')).success).toBe(false);
+
+        recordAuthor(db, auto.id, { userId: user.id, effectiveScopes: new Set([SHELL]), via: 'session' });
+        expect((await runner.runAutomation(auto.id, 'test-device', 'manual')).success).toBe(true);
+        expect(openTool).toHaveBeenCalledTimes(1);
+      });
+    });
+
     describe('when the script is saved while a run is in flight', () => {
       // The proxy is built when a run starts and used for the whole run.
       const proxyFor = (id: number) => (runner as any).buildToolsProxy(id) as Record<string, (p: any) => Promise<any>>;

@@ -113,8 +113,9 @@ export class AutomationRunner implements IAutomationRunner {
         return async (params: any) => {
           const access = this.authorAccess(automationId, authorAtStart);
           if (access.kind === 'scoped') {
-            registry.assertScope(prop, access.snapshot);
-            registry.assertScope(prop, access.current);
+            // Code saved by a restricted token gets that token's rule for tools that declare no scope.
+            registry.assertScope(prop, access.current, access.mayUseUnscoped);
+            return registry.executeTool(prop, params, access.snapshot, undefined, undefined, access.mayUseUnscoped);
           }
           return registry.executeTool(prop, params);
         };

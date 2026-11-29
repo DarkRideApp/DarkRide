@@ -109,6 +109,7 @@ A script's global `tools` object calls the same tools as the AI chat. Every call
 - Changing code through the AI chat or MCP (`update_automation_code`, `patch_automation_code`) removes the author, because those tools cannot tell who asked. `create_automation` leaves a new script without one.
 - A script with no author, or whose author's account is disabled or deleted, cannot call tools or the device calls listed below. The error says why. Saving the automation in the editor claims it, and so does **Claim all** (next list).
 - A script shipped by a plugin keeps full tool access while its code matches what the plugin ships. Once an operator saves an override, the operator becomes its author. Resetting to the plugin's default removes the author.
+- When the code was last saved with an API key or OAuth token whose effective scopes lack `core.admin:*`, the script also gets that token's rule for tools that declare no scope: it cannot call them (`Insufficient scope: core.admin:* required for tool <name>`). A save from a browser session, an admin token or the server's own keys lifts this.
 - Starting a script (`core.automations:execute`) runs it as written, with its author's scopes. Scripts do not follow `allowUnattended`.
 - If a different person saves the script while a run is in flight, that run's remaining tool calls are refused, so the old code never takes on the new author's scopes. Saving it again yourself does not interrupt your own run.
 - The author is not part of any automation response.
