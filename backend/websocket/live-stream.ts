@@ -12,7 +12,7 @@ import { createLoggers } from '../logs';
 import { StreamBroadcaster } from './h264/stream-broadcaster';
 import { newAdapterState, onReset, onTick, bitrateForTier, AdapterState } from './h264/bitrate-adapter';
 import { KeyframeCoordinator } from './h264/keyframe-coordinator';
-import { RESET_VIDEO_BYTE } from './h264/scrcpy-control';
+import { ControlChannel } from './h264/control-channel';
 
 const execAsync = promisify(exec);
 const execFileAsync = promisify(execFile);
@@ -364,7 +364,7 @@ function writeMotionEvent(g: AdbGesture, action: 'DOWN' | 'MOVE' | 'UP', x: numb
   catch { /* shell gone — gesture aborted */ }
 }
 
-interface DeviceStream {
+export interface DeviceStream {
   deviceId: string;
   minicapProcess: ChildProcess | null;
   minicapSocket: Socket | null;
@@ -419,6 +419,16 @@ interface DeviceStream {
   /** Per-stream keyframe-request rate-limiter. Coalesces bursts of requests
    *  from one or more viewers into at most one scrcpy write per 500ms. */
   keyframeCoordinator: KeyframeCoordinator;
+  /** Write path for input and RESET_VIDEO on the scrcpy control socket; owns
+   *  the input state reported to viewers as device-input-state. */
+  controlChannel: ControlChannel;
+  /** What the viewers decode: scrcpy H.264, JPEG frames (minicap or adb
+   *  polling), or nothing yet. Set at start; changed only by a fall back to
+   *  polling. */
+  videoKind: 'h264' | 'jpeg' | 'none';
+  /** Bumped on every scrcpy pipeline (re)attach. A first-frame callback from
+   *  an older run compares unequal and is ignored. */
+  scrcpyGeneration: number;
   /** Diagnostic counters for keyframe-request flow. Logged on stream stop. */
   keyframeStats: {
     requestsReceived: number;
@@ -507,7 +517,7 @@ function stopIosStream(deviceId: string): void {
 // --- Performance caches (persist across stream stop/start cycles) ---
 
 /** Cached device properties to avoid redundant ADB shell calls. */
-interface DeviceProperties {
+export interface DeviceProperties {
   arch: string;
   apiLevel: number;
   screenWidth: number;
@@ -875,6 +885,10 @@ function attachScrcpyExitHandler(deviceId: string, stream: DeviceStream, proc: C
 export function attachScrcpyH264Pipeline(stream: DeviceStream, scrcpySocket: Socket): void {
   // Fresh capture: the join-keyframe gate stays closed until the first frame.
   stream.captureReady = false;
+  stream.controlChannel.setCaptureReady(false);
+  // A first frame from an older run's socket must not open the gate for this
+  // run: a RESET_VIDEO before this run's first frame kills scrcpy 3.3.4.
+  const generation = ++stream.scrcpyGeneration;
   if (!stream.broadcaster) {
     stream.broadcaster = new StreamBroadcaster(() => Date.now(), {
       onResetRequested: (viewerId) => {
@@ -911,10 +925,11 @@ export function attachScrcpyH264Pipeline(stream: DeviceStream, scrcpySocket: Soc
   }
   let h264BytesReceived = 0;
   scrcpySocket.on('data', (chunk: Buffer) => {
-    if (h264BytesReceived === 0) {
+    if (h264BytesReceived === 0 && generation === stream.scrcpyGeneration) {
       log(`scrcpy: first H.264 data received for ${stream.deviceId} (${chunk.length} bytes)`);
       // Capture is live — safe to honor join-time RESET_VIDEO from here on.
       stream.captureReady = true;
+      stream.controlChannel.setCaptureReady(true);
       // If a screencap polling fallback was started while scrcpy was down/
       // restarting, tear it down now that live H.264 is flowing again.
       // Otherwise the 2 fps JPEG poller keeps broadcasting stale full-screen
@@ -955,10 +970,14 @@ function triggerStreamReset(stream: DeviceStream, reason: 'congestion' | 'manual
     stream.bitrateState = onReset(stream.bitrateState, Date.now());
   }
   stream.broadcaster?.reset();
-  if (stream.scrcpyControlSocket) {
-    try { stream.scrcpyControlSocket.destroy(); } catch { /* ignore */ }
-    stream.scrcpyControlSocket = null;
+  // Null before destroy so the socket's close listener sees a solicited close
+  // and does not detach a second time.
+  const controlSocket = stream.scrcpyControlSocket;
+  stream.scrcpyControlSocket = null;
+  if (controlSocket) {
+    try { controlSocket.destroy(); } catch { /* ignore */ }
   }
+  stream.controlChannel.detach('restart');
   stream.keyframeCoordinator.reset();
   // Mark the kill as a controlled restart so the exit/close handlers know not
   // to fall back to polling — the close handler will relaunch scrcpy at the
@@ -993,6 +1012,144 @@ function stopBitrateUpstepTimer(stream: DeviceStream): void {
   }
 }
 
+/** scrcpy-server arguments after `adb -s <id> shell`. */
+export function buildScrcpyServerArgs(o: { version: string; maxSize: number; maxFps: number; bitrate: number; iframeIntervalS: number }): string[] {
+  return [
+    'CLASSPATH=/data/local/tmp/scrcpy-server.jar',
+    'app_process', '/', 'com.genymobile.scrcpy.Server', o.version,
+    'tunnel_forward=true',
+    'audio=false',
+    'control=true',
+    // The control socket carries input; without this, scrcpy would push every
+    // device clipboard change back to us as a device message.
+    'clipboard_autosync=false',
+    'cleanup=false',
+    'raw_stream=true',
+    'stay_awake=true',
+    'power_off_on_close=false',
+    `max_size=${o.maxSize}`,
+    `max_fps=${o.maxFps}`,
+    `video_bit_rate=${o.bitrate}`,
+    `video_codec_options=i-frame-interval=${o.iframeIntervalS}`,
+  ];
+}
+
+/**
+ * Wire scrcpy's control socket into the stream. The socket is drained (scrcpy
+ * sends device messages on it) and handed to the control channel. An
+ * unsolicited close (the socket is still the stream's current one) pauses
+ * input; a close after the stream already let go of it does nothing.
+ */
+export function attachScrcpyControlSocket(stream: DeviceStream, socket: Socket): void {
+  socket.on('error', (err) => {
+    error(`scrcpy control socket error for ${stream.deviceId}: ${err.message}`);
+  });
+  socket.on('data', () => { /* drain device messages */ });
+  socket.on('close', () => {
+    log(`scrcpy control socket closed for ${stream.deviceId}`);
+    if (stream.scrcpyControlSocket === socket) {
+      stream.scrcpyControlSocket = null;
+      stream.controlChannel.detach('restart');
+    }
+  });
+  stream.scrcpyControlSocket = socket;
+  stream.controlChannel.attach(socket);
+}
+
+/** Auto-restart limits for unexpected scrcpy exits. */
+const MAX_SCRCPY_RESTARTS = 3;
+const MIN_HEALTHY_RUNTIME_MS = 15_000; // must run 15s+ to be considered healthy
+
+export interface ScrcpyCloseDeps {
+  relaunch: (deviceId: string, stream: DeviceStream, props: DeviceProperties) => Promise<boolean>;
+  kill: (deviceId: string, name: string) => Promise<void>;
+}
+
+const defaultScrcpyCloseDeps: ScrcpyCloseDeps = {
+  // Read the override at call time so tests can swap it after attach.
+  relaunch: (deviceId, stream, props) => (_startStreamOverrides?.tryStartScrcpy ?? tryStartScrcpy)(deviceId, stream, props),
+  kill: (deviceId, name) => killDeviceProcess(deviceId, name),
+};
+
+/**
+ * Close handler for a scrcpy video socket: relaunch after a controlled
+ * restart, auto-restart after an unexpected exit (rate limited), otherwise
+ * give up.
+ */
+export function attachScrcpyVideoCloseHandler(
+  deviceId: string,
+  stream: DeviceStream,
+  socket: Pick<Socket, 'on'>,
+  props: DeviceProperties,
+  deps: ScrcpyCloseDeps = defaultScrcpyCloseDeps,
+): void {
+  socket.on('close', () => {
+    stream.hasLiveVideo = false;
+    const runtime = Date.now() - stream.scrcpyLastStartAt;
+
+    // Controlled restart (bitrate upstep / backpressure reset) — relaunch
+    // scrcpy without rate-limit gating, regardless of scrcpyProcess state.
+    if (stream.intentionalRestart) {
+      stream.intentionalRestart = false;
+      log(`scrcpy intentional restart on ${deviceId} — relaunching at tier ${stream.bitrateState.tier}`);
+      setTimeout(async () => {
+        try {
+          await deps.kill(deviceId, 'scrcpy');
+          const ok = await deps.relaunch(deviceId, stream, props);
+          if (ok) log(`scrcpy intentional restart successful for ${deviceId}`);
+        } catch (err: any) {
+          error(`scrcpy intentional restart failed for ${deviceId}: ${err.message}`);
+          if (stream.viewers.size > 0 && !stream.pollTimer) {
+            log(`scrcpy intentional restart failed — falling back to adb polling on ${deviceId}`);
+            startPollingFallback(deviceId, stream);
+          }
+        }
+      }, 500);
+      return;
+    }
+
+    // Only restart if: viewers connected, not intentionally stopped, under restart limit
+    if (stream.viewers.size > 0 && stream.scrcpyProcess && stream.scrcpyRestartCount < MAX_SCRCPY_RESTARTS) {
+      // If scrcpy keeps dying quickly, don't keep restarting
+      if (runtime < MIN_HEALTHY_RUNTIME_MS) {
+        stream.scrcpyRestartCount++;
+      } else {
+        stream.scrcpyRestartCount = 0; // Ran long enough — reset counter
+      }
+
+      if (stream.scrcpyRestartCount >= MAX_SCRCPY_RESTARTS) {
+        error(`scrcpy keeps dying quickly for ${deviceId} (${stream.scrcpyRestartCount} rapid restarts) — giving up`);
+        stream.scrcpyProcess = null;
+        // scrcpy has terminally failed — fall back to adb polling so the
+        // picture keeps flowing rather than emitting a hard failure event.
+        if (stream.viewers.size > 0 && !stream.pollTimer) {
+          log(`scrcpy terminal failure with viewers active on ${deviceId} — switching to adb polling`);
+          startPollingFallback(deviceId, stream);
+          stream.hasLiveVideo = true;
+        }
+        return;
+      }
+
+      log(`scrcpy closed for ${deviceId} after ${runtime}ms with ${stream.viewers.size} viewers — restarting (rapid restarts: ${stream.scrcpyRestartCount}/${MAX_SCRCPY_RESTARTS})`);
+      stream.scrcpyProcess = null;
+      setTimeout(async () => {
+        try {
+          await deps.kill(deviceId, 'scrcpy');
+          const ok = await deps.relaunch(deviceId, stream, props);
+          if (ok) {
+            log(`scrcpy restarted successfully for ${deviceId}`);
+          }
+        } catch (err: any) {
+          error(`scrcpy restart failed for ${deviceId}: ${err.message}`);
+        }
+      }, 1500);
+    } else if (stream.scrcpyProcess) {
+      log(`scrcpy closed for ${deviceId} — no viewers or restart limit reached, not restarting`);
+      stream.scrcpyProcess = null;
+    }
+  });
+}
+
 /**
  * Try to start scrcpy-server as a fallback for minicap.
  * scrcpy works on all Android versions, streaming raw H.264 via StreamBroadcaster.
@@ -1023,19 +1180,13 @@ async function tryStartScrcpy(deviceId: string, stream: DeviceStream, props: Dev
     log(`Starting scrcpy-server on ${deviceId} (port ${scrcpyPort}, max_size=${maxSize}, max_fps=${SCRCPY_MAX_FPS}, iframe=${SCRCPY_IFRAME_INTERVAL_S}s, tier=${stream.bitrateState.tier}, bitrate=${bitrate})`);
     const scrcpyProcess = spawn('adb', [
       '-s', deviceId, 'shell',
-      'CLASSPATH=/data/local/tmp/scrcpy-server.jar',
-      'app_process', '/', 'com.genymobile.scrcpy.Server', SCRCPY_VERSION,
-      'tunnel_forward=true',
-      'audio=false',
-      'control=true',
-      'cleanup=false',
-      'raw_stream=true',
-      'stay_awake=true',
-      'power_off_on_close=false',
-      `max_size=${maxSize}`,
-      `max_fps=${SCRCPY_MAX_FPS}`,
-      `video_bit_rate=${bitrateForTier(stream.bitrateState.tier)}`,
-      `video_codec_options=i-frame-interval=${SCRCPY_IFRAME_INTERVAL_S}`,
+      ...buildScrcpyServerArgs({
+        version: SCRCPY_VERSION,
+        maxSize,
+        maxFps: SCRCPY_MAX_FPS,
+        bitrate,
+        iframeIntervalS: SCRCPY_IFRAME_INTERVAL_S,
+      }),
     ]);
 
     let scrcpyStderr = '';
@@ -1111,16 +1262,7 @@ async function tryStartScrcpy(deviceId: string, stream: DeviceStream, props: Dev
         s.on('error', (err) => { clearTimeout(timer); reject(err); });
         const timer = setTimeout(() => { s.destroy(); reject(new Error('timeout')); }, 2000);
       });
-      controlSocket.on('error', (err) => {
-        error(`scrcpy control socket error for ${deviceId}: ${err.message}`);
-      });
-      controlSocket.on('close', () => {
-        log(`scrcpy control socket closed for ${deviceId}`);
-        if (stream.scrcpyControlSocket === controlSocket) {
-          stream.scrcpyControlSocket = null;
-        }
-      });
-      stream.scrcpyControlSocket = controlSocket;
+      attachScrcpyControlSocket(stream, controlSocket);
       log(`scrcpy control socket connected for ${deviceId}`);
     } catch (err: any) {
       // Non-fatal — video still works, we just lose recovery. Step-1
@@ -1151,75 +1293,7 @@ async function tryStartScrcpy(deviceId: string, stream: DeviceStream, props: Dev
       }
     }
 
-    // Auto-restart scrcpy when it exits unexpectedly (e.g., display reconfiguration from unlock)
-    const MAX_SCRCPY_RESTARTS = 3;
-    const MIN_HEALTHY_RUNTIME_MS = 15_000; // must run 15s+ to be considered healthy
-    scrcpySocket.on('close', () => {
-      stream.hasLiveVideo = false;
-      const runtime = Date.now() - stream.scrcpyLastStartAt;
-
-      // Controlled restart (bitrate upstep / backpressure reset) — relaunch
-      // scrcpy without rate-limit gating, regardless of scrcpyProcess state.
-      if (stream.intentionalRestart) {
-        stream.intentionalRestart = false;
-        log(`scrcpy intentional restart on ${deviceId} — relaunching at tier ${stream.bitrateState.tier}`);
-        setTimeout(async () => {
-          try {
-            await killDeviceProcess(deviceId, 'scrcpy');
-            const ok = await tryStartScrcpy(deviceId, stream, props);
-            if (ok) log(`scrcpy intentional restart successful for ${deviceId}`);
-          } catch (err: any) {
-            error(`scrcpy intentional restart failed for ${deviceId}: ${err.message}`);
-            if (stream.viewers.size > 0 && !stream.pollTimer) {
-              log(`scrcpy intentional restart failed — falling back to adb polling on ${deviceId}`);
-              startPollingFallback(deviceId, stream);
-            }
-          }
-        }, 500);
-        return;
-      }
-
-      // Only restart if: viewers connected, not intentionally stopped, under restart limit
-      if (stream.viewers.size > 0 && stream.scrcpyProcess && stream.scrcpyRestartCount < MAX_SCRCPY_RESTARTS) {
-        // If scrcpy keeps dying quickly, don't keep restarting
-        if (runtime < MIN_HEALTHY_RUNTIME_MS) {
-          stream.scrcpyRestartCount++;
-        } else {
-          stream.scrcpyRestartCount = 0; // Ran long enough — reset counter
-        }
-
-        if (stream.scrcpyRestartCount >= MAX_SCRCPY_RESTARTS) {
-          error(`scrcpy keeps dying quickly for ${deviceId} (${stream.scrcpyRestartCount} rapid restarts) — giving up`);
-          stream.scrcpyProcess = null;
-          // scrcpy has terminally failed — fall back to adb polling so the
-          // picture keeps flowing rather than emitting a hard failure event.
-          if (stream.viewers.size > 0 && !stream.pollTimer) {
-            log(`scrcpy terminal failure with viewers active on ${deviceId} — switching to adb polling`);
-            startPollingFallback(deviceId, stream);
-            stream.hasLiveVideo = true;
-          }
-          return;
-        }
-
-        log(`scrcpy closed for ${deviceId} after ${runtime}ms with ${stream.viewers.size} viewers — restarting (rapid restarts: ${stream.scrcpyRestartCount}/${MAX_SCRCPY_RESTARTS})`);
-        stream.scrcpyProcess = null;
-        setTimeout(async () => {
-          try {
-            await killDeviceProcess(deviceId, 'scrcpy');
-            const ok = await tryStartScrcpy(deviceId, stream, props);
-            if (ok) {
-              log(`scrcpy restarted successfully for ${deviceId}`);
-            }
-          } catch (err: any) {
-            error(`scrcpy restart failed for ${deviceId}: ${err.message}`);
-          }
-        }, 1500);
-      } else if (stream.scrcpyProcess) {
-        log(`scrcpy closed for ${deviceId} — no viewers or restart limit reached, not restarting`);
-        stream.scrcpyProcess = null;
-      }
-    });
-
+    attachScrcpyVideoCloseHandler(deviceId, stream, scrcpySocket, props);
     attachScrcpyExitHandler(deviceId, stream, scrcpyProcess);
 
     log(`scrcpy stream pipeline started for ${deviceId}`);
@@ -1241,6 +1315,17 @@ interface StartStreamOverrides {
   getDeviceProperties?: (deviceId: string) => Promise<DeviceProperties>;
 }
 let _startStreamOverrides: StartStreamOverrides | null = null;
+
+/**
+ * The stream's keyframe rate limiter. Its write callback is the only caller
+ * of controlChannel.sendResetVideo(), which writes nothing until the current
+ * scrcpy run has produced its first frame.
+ */
+export function createKeyframeCoordinator(stream: DeviceStream): KeyframeCoordinator {
+  return new KeyframeCoordinator(() => {
+    if (stream.controlChannel.sendResetVideo()) stream.keyframeStats.requestsSent++;
+  }, KEYFRAME_MIN_INTERVAL_MS);
+}
 
 /**
  * Start a device stream. Sets up minitouch (touch input) and attempts minicap
@@ -1298,6 +1383,9 @@ async function startDeviceStream(deviceId: string, deviceManager: DeviceManager)
     manualTier: null,
     scrcpyControlSocket: null,
     keyframeCoordinator: null as any, // assigned immediately below
+    controlChannel: new ControlChannel({ onStateChange: () => {} }),
+    videoKind: 'none',
+    scrcpyGeneration: 0,
     keyframeStats: {
       requestsReceived: 0,
       requestsSent: 0,
@@ -1305,13 +1393,7 @@ async function startDeviceStream(deviceId: string, deviceManager: DeviceManager)
       lastReason: null,
     },
   };
-  stream.keyframeCoordinator = new KeyframeCoordinator(() => {
-    const sock = stream.scrcpyControlSocket;
-    if (sock && sock.writable) {
-      sock.write(Buffer.from([RESET_VIDEO_BYTE]));
-      stream.keyframeStats.requestsSent++;
-    }
-  }, KEYFRAME_MIN_INTERVAL_MS);
+  stream.keyframeCoordinator = createKeyframeCoordinator(stream);
 
   // Start minitouch and minicap in parallel — minitouch is independent
   const _tryStartMinicap = _startStreamOverrides?.tryStartMinicap ?? tryStartMinicap;
@@ -2149,6 +2231,7 @@ export const _captureFrameViaAdbImpl = captureFrameViaAdb;
 export const startDeviceStreamForTest = startDeviceStream;
 export const attachMinicapExitHandlerForTest = attachMinicapExitHandler;
 export const attachScrcpyExitHandlerForTest = attachScrcpyExitHandler;
+export const triggerStreamResetForTest = triggerStreamReset;
 export function __setStartStreamOverridesForTest(overrides: StartStreamOverrides | null): void {
   _startStreamOverrides = overrides;
 }

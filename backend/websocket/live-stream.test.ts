@@ -11,6 +11,7 @@ import {
 import { newAdapterState } from './h264/bitrate-adapter';
 import { KeyframeCoordinator } from './h264/keyframe-coordinator';
 import { RESET_VIDEO_BYTE } from './h264/scrcpy-control';
+import { ControlChannel } from './h264/control-channel';
 
 describe('Minicap Protocol', () => {
   describe('parseMinicapBanner', () => {
@@ -410,6 +411,9 @@ describe('polling fallback primitive', () => {
       scrcpyControlSocket: null,
       keyframeCoordinator: { reset: () => {} },
       keyframeStats: { requestsReceived: 0, requestsSent: 0, requestsCoalesced: 0, lastReason: null },
+      controlChannel: new ControlChannel({ onStateChange: () => {} }),
+      videoKind: 'jpeg',
+      scrcpyGeneration: 0,
     };
     activeStreams.set('dev_cleanup', stream);
     startPollingFallbackForTest('dev_cleanup', stream);
@@ -466,6 +470,9 @@ describe('mid-stream death → polling fallback', () => {
       hasLiveVideo: true,
       bitrateState: newAdapterState(),
       bitrateUpstepTimer: null,
+      controlChannel: new ControlChannel({ onStateChange: () => {} }),
+      videoKind: processField === 'scrcpyProcess' ? 'h264' : 'jpeg',
+      scrcpyGeneration: 0,
     };
     stream[processField] = proc;
     if (processField === 'minicapProcess') stream.minicapSocket = { destroy: vi.fn() };
@@ -657,6 +664,9 @@ describe('join keyframe gating (capture-ready)', () => {
       keyframeCoordinator: new KeyframeCoordinator(() => {
         if (control.writable) control.write(Buffer.from([RESET_VIDEO_BYTE]));
       }),
+      controlChannel: new ControlChannel({ onStateChange: () => {} }),
+      videoKind: 'h264',
+      scrcpyGeneration: 0,
     };
     const dataHandlers: ((c: Buffer) => void)[] = [];
     const fakeVideoSocket: any = {
