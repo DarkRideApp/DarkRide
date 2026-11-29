@@ -1494,8 +1494,10 @@ function releaseViewerInput(stream: DeviceStream, viewerId: string): void {
  * scrcpy does not lift injected input when it exits: in v3.3.4 the
  * Controller's shutdown only closes UHID devices and CleanUp only restores
  * settings, and its PointersState dies with the process. The events it had
- * already injected stay with Android's input dispatcher, which does not
- * tie them to the injecting process. So the device's next stream adopts them
+ * already injected stay with Android's input dispatcher: it gives every
+ * injected event the same virtual device id and nothing there reacts to the
+ * injector exiting, so a touch stays down and a held key keeps repeating
+ * until a matching up arrives. So the device's next stream adopts them
  * and its control channel writes the releases before it first reports ready,
  * the same way a restart within one stream does.
  */
