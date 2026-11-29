@@ -21,7 +21,7 @@ async start(ctx) {
 }
 ```
 
-The optional third argument `{ requires: string[] }` enforces scope checks — requests lacking any of the listed scopes receive a 403 response automatically.
+The optional third argument `{ requires: string[] }` enforces scope checks — requests lacking any of the listed scopes receive a 403 response automatically. An endpoint without `requires` is open to browser sessions, but an API key or OAuth token needs `core.admin:*` to call it. Declare `requires` so token clients with a narrower key can use it.
 
 ## Routes (full Express Router — HTTP only)
 
@@ -35,7 +35,7 @@ ctx.routes((router) => {
 });
 ```
 
-Use `ctx.api()` for typical REST endpoints. Reach for `ctx.routes()` only when you specifically need raw Express Router capabilities.
+Use `ctx.api()` for typical REST endpoints. Reach for `ctx.routes()` only when you specifically need raw Express Router capabilities. Routes added through `ctx.routes()` cannot declare scopes: they are open to browser sessions, and an API key or OAuth token needs `core.admin:*`. Path-less `router.use(fn)` middleware is not guarded on its own.
 
 ## Database Tables
 
@@ -85,12 +85,15 @@ ctx.tools([
     description: 'List all items.',
     inputSchema: { type: 'object', properties: {} },
     contexts: ['my-plugin'],
+    requiredScope: 'plugin.my-plugin:read', // optional; see below
     async execute() {
       return db.select().from(schema.items).all();
     },
   },
 ]);
 ```
+
+`requiredScope` (optional) is the scope a caller needs to see and run the tool. A tool without one is available to browser sessions and to the in-app assistant, but an API key or OAuth token (MCP, `/v1/tools`) needs `core.admin:*` to list or run it.
 
 ## Tool Contexts
 
@@ -313,3 +316,5 @@ await files.write('data/export.json', Buffer.from(json));
 const url = files.url('data/export.json');
 const content = await files.read('data/export.json');
 ```
+
+Files are served at `/v1/files/<namespace>/<path>` to browser sessions. An API key or OAuth token needs `core.admin:*` to fetch them.

@@ -28,6 +28,32 @@ export interface AuthUser {
   oauthTokenId?: number;
   effectiveScopes: Set<string>;
   csrfToken?: string;
+  /** Set for keys the server mints for its own AI runs (`api_keys.internal`); users cannot create these. */
+  internal?: boolean;
+}
+
+/** The universal scope. */
+export const ADMIN_SCOPE = 'core.admin:*';
+
+/** A caller authenticated by API key or OAuth token rather than a browser session. */
+export function isBearerVia(via: string | undefined): boolean {
+  return via === 'apikey' || via === 'oauth';
+}
+
+/**
+ * May this caller reach a target (endpoint, action, channel, broadcast, tool
+ * or route) that declares no scope?
+ *
+ * Browser sessions and server-minted internal keys may. An API key or OAuth
+ * token may only when its effective scopes include `core.admin:*`. A caller
+ * with no identity is left to the auth middleware, which already decided.
+ */
+export function mayReachUnscoped(
+  caller: { via?: string; effectiveScopes?: Set<string>; internal?: boolean } | undefined,
+): boolean {
+  if (!caller || !isBearerVia(caller.via)) return true;
+  if (caller.internal) return true;
+  return !!caller.effectiveScopes && scopeMatches(caller.effectiveScopes, ADMIN_SCOPE);
 }
 
 export type BearerResult =
@@ -102,6 +128,7 @@ export function authenticateBearer(
         via: 'apikey',
         apiKeyId: key.id,
         effectiveScopes: effective,
+        ...(key.internal ? { internal: true } : {}),
       },
     };
   }

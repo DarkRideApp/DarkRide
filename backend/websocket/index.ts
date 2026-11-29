@@ -10,7 +10,8 @@ import type { AppDatabase } from '../db/index';
 import { isFilteredChannel, getRequiredScopes } from './channel-registry';
 import { verifyOrigin, buildDefaultAllowedOrigins, parseAllowedOriginsEnv } from './origin-check';
 import { cleanupSocket } from './ai-chat-handlers';
-import { authenticateBearer, BEARER_BROADCAST_ALLOW, type AuthUser } from '../auth/bearer';
+import { authenticateBearer, BEARER_BROADCAST_ALLOW, isBearerVia, mayReachUnscoped, type AuthUser } from '../auth/bearer';
+import { wsActionAccessAllowed } from '../api/endpoint-scope-policy';
 
 const { log, error } = createLoggers('websocket');
 
@@ -21,28 +22,28 @@ const { log, error } = createLoggers('websocket');
  */
 const bearerSockets = new WeakSet<object>();
 
-/** A socket authenticated by API key or OAuth token rather than a browser session. */
-function isBearerSocket(socket: any): boolean {
-  if (socket && bearerSockets.has(socket)) return true;
-  const via = socket?.authUser?.via;
-  return via === 'apikey' || via === 'oauth';
+/**
+ * A socket authenticated by API key or OAuth token that may not reach targets
+ * declaring no scope (see `mayReachUnscoped`). Fails closed once `authUser`
+ * is cleared.
+ */
+function isRestrictedSocket(socket: any): boolean {
+  const authUser = socket?.authUser;
+  const bearer = (socket && bearerSockets.has(socket)) || isBearerVia(authUser?.via);
+  if (!bearer) return false;
+  return !authUser || !mayReachUnscoped(authUser);
 }
-
-/** Actions a bearer socket may call although they declare no `requires`. */
-const BEARER_ACTIONS_WITHOUT_REQUIRES: ReadonlySet<string> = new Set([
-  'time-sync', '__ws:subscribe', '__ws:unsubscribe', 'restapi',
-]);
 
 registerWebsocketEndpoint('__ws:subscribe', (message: any, socket: any) => {
   const channels: string[] = Array.isArray(message.channels) ? message.channels : [];
   const subs: Set<string> = socket.subscriptions ?? (socket.subscriptions = new Set());
   const authUser = socket.authUser;
-  const bearer = isBearerSocket(socket);
+  const restricted = isRestrictedSocket(socket);
   for (const ch of channels) {
     if (typeof ch !== 'string' || ch.length === 0) continue;
     const required = getRequiredScopes(ch);
-    // A bearer socket only ever joins channels that declare a scope. Silent, like the scope denial below.
-    if (bearer && required.length === 0) {
+    // A restricted socket only joins channels that declare a scope. Silent, like the scope denial below.
+    if (restricted && required.length === 0) {
       log(`ws subscribe denied: bearer user=${authUser.username ?? '?'} channel=${ch} declares no scope`);
       continue;
     }
@@ -252,7 +253,8 @@ export function setupWebSocket(
         if (subs) {
           for (const ch of subs) {
             const required = getRequiredScopes(ch);
-            if (required.length === 0 || required.some((sc) => !scopeMatches(result.authUser.effectiveScopes, sc))) {
+            const unscopedDenied = required.length === 0 && !mayReachUnscoped(result.authUser);
+            if (unscopedDenied || required.some((sc) => !scopeMatches(result.authUser.effectiveScopes, sc))) {
               subs.delete(ch);
             }
           }
@@ -285,12 +287,12 @@ export function setupWebSocket(
         return;
       }
 
-      // Bearer sockets may only call actions that declare a scope (checked
-      // below), plus a few that are safe without one. `restapi` runs the HTTP
-      // endpoint's own scope check.
-      if (isBearerSocket(socket) && !BEARER_ACTIONS_WITHOUT_REQUIRES.has(action)) {
+      // A restricted bearer socket may only call actions that declare a scope
+      // (checked below) or are listed in endpoint-scope-policy.ts. `restapi`
+      // runs the HTTP endpoint's own checks.
+      if (isRestrictedSocket(socket)) {
         const declared = getWebsocketHandler(action)?.requires;
-        if (!declared || declared.length === 0) {
+        if (!wsActionAccessAllowed(action, declared, (socket as any).authUser)) {
           socket.send(JSON.stringify({ type: 'error', error: 'Insufficient scope' }));
           return;
         }
@@ -378,7 +380,7 @@ export function broadcastToAll(message: Record<string, any>): void {
     if (filtered) {
       const subs = (client as any).subscriptions as Set<string> | undefined;
       if (!subs || !subs.has(channelType as string)) continue;
-    } else if (isBearerSocket(client) && (channelType === null || !BEARER_BROADCAST_ALLOW.has(channelType))) {
+    } else if (isRestrictedSocket(client) && (channelType === null || !BEARER_BROADCAST_ALLOW.has(channelType))) {
       // Bearer sockets get only the device-facing allow-list unsubscribed.
       continue;
     }

@@ -2,6 +2,7 @@ import path from 'path';
 import type { Express } from 'express';
 import type { FileStorageService } from '../services/file-storage';
 import { createLoggers } from '../logs';
+import { requireUnscopedAccess } from './unscoped-route-guard';
 
 const { error: logError } = createLoggers('file-serving');
 
@@ -22,7 +23,7 @@ function getMimeType(filePath: string): string {
 }
 
 export function mountFileServing(app: Express, fileStorage: FileStorageService): void {
-  app.get('/v1/files/:namespace/*', async (req, res) => {
+  app.get('/v1/files/:namespace/*', requireUnscopedAccess, async (req, res) => {
     const namespace = req.params.namespace;
     const filePath = (req.params as Record<string, string>)[0];
 

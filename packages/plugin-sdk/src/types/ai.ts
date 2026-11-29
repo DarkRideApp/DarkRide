@@ -6,6 +6,11 @@ export interface PluginAiTool {
   inputSchema: Record<string, unknown>;
   context: string[];
   execute: (params: any) => Promise<unknown>;
+  /**
+   * Scope a caller needs to run this tool, e.g. `plugin.<name>:read`. Without
+   * one, API keys and OAuth tokens may run the tool only with `core.admin:*`.
+   */
+  requiredScope?: string;
 }
 
 export interface PluginAiContext {

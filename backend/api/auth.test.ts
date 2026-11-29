@@ -192,8 +192,8 @@ describe('Auth API endpoints', () => {
       const res = await request(app).get('/v1/auth/me').set('Authorization', `Bearer ${key}`);
       expect(res.status).toBe(200);
       expect(res.body.authenticated).toBe(true);
-      // The user holds core.admin:*; the key's own scopes are what the caller can use.
-      expect(res.body.user.scopes).toEqual(['core.admin:*']);
+      // The owner holds core.admin:*; a token caller sees only the key's own scopes.
+      expect(res.body.user.scopes).toBeUndefined();
       expect([...res.body.effectiveScopes].sort()).toEqual(['core.devices:manage', 'core.devices:read']);
       expect(res.body.csrfToken).toBeNull();
     });

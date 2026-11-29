@@ -4,6 +4,7 @@ import type { HandleMessageParams } from '../services/ai-agent';
 import type { AiToolRegistry } from '../services/ai-tools';
 import type { AiAgentFactory, BoundAgent } from '../services/ai-agent-factory';
 import { createLoggers } from '../logs';
+import { mayReachUnscoped } from '../auth/bearer';
 
 const { log } = createLoggers('ai-chat');
 
@@ -173,6 +174,13 @@ export function registerAiChatEndpoints(deps: AiChatDeps): void {
     // Extract user identity from the authenticated WebSocket connection
     const authUser = (socket as any).authUser;
     const userId: number | undefined = authUser?.userId;
+
+    // A run uses the owner's full scope set, so an API key or OAuth token may
+    // start one only when it holds the universal scope.
+    if (!mayReachUnscoped(authUser)) {
+      sendJson(socket, { type: 'error', error: 'Insufficient scope' });
+      return;
+    }
 
     // Resolve agent via factory — requires an authenticated userId.
     let agent: BoundAgent | null = null;

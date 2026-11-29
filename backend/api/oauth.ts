@@ -118,6 +118,11 @@ export function registerOAuthRoutes(app: Express, db: BetterSQLite3Database<any>
       res.redirect(302, `/ui/login?next=${encodeURIComponent(fullUrl)}`);
       return;
     }
+    // Authorization is granted by a person in a browser session, never by a token.
+    if (authUser.via !== 'session') {
+      res.status(403).send('<h1>Sign in with a browser to authorize this client</h1>');
+      return;
+    }
 
     const consent = new URLSearchParams(req.query as Record<string, string>);
     res.redirect(302, `/ui/oauth/consent?${consent.toString()}`);
@@ -126,6 +131,8 @@ export function registerOAuthRoutes(app: Express, db: BetterSQLite3Database<any>
   app.post('/oauth/authorize/consent', (req: Request, res: Response) => {
     const authUser = (req as any).authUser;
     if (!authUser) { res.status(401).json({ error: 'unauthorized' }); return; }
+    // Authorization is granted by a person in a browser session, never by a token.
+    if (authUser.via !== 'session') { res.status(403).json({ error: 'Insufficient scope' }); return; }
 
     const { client_id, redirect_uri, scope, state, code_challenge, code_challenge_method, allow } = req.body ?? {};
 

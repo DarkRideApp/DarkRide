@@ -454,21 +454,38 @@ A browser connects with its session cookie (`darkride_sid`). Any other client se
 Authorization: Bearer darkride_pat_…
 ```
 
-The cookie is checked first; the header is used only when there is no valid session. A bad, revoked or expired token, or one whose owner is disabled, opens the socket and closes it at once with code `4001` and the reason (`Invalid API key`, `API key expired`, `API key owner is disabled`, or `Authentication required` for an OAuth token). Tokens are never read from the query string.
+On `/ws` the cookie is checked first, and the header is used only when there is no valid session. (Plain HTTP requests check it the other way round: a `darkride_pat_` or `oauth_at_` bearer header is checked first, and the cookie only when there is no such header.) A bad, revoked or expired token, or one whose owner is disabled, opens the socket and closes it at once with code `4001` and the reason (`Invalid API key`, `API key expired`, `API key owner is disabled`, or `Authentication required` for an OAuth token). Tokens are never read from the query string.
 
-A token's effective scopes are the key's scopes intersected with its owner's current scopes. `GET /v1/auth/me` returns them as `effectiveScopes`, so a client can check what its key allows.
+A token's effective scopes are the key's scopes intersected with its owner's current scopes. For an OAuth token the `mcp` scope stands for the owner's full scope set. `GET /v1/auth/me` returns them as `effectiveScopes`. A token caller gets `effectiveScopes` only, without the owner's `user.scopes`.
 
 **Re-validation.** A token socket re-checks its token every 60 seconds. Revoking the key, letting it expire, or disabling its owner closes the socket with `4001` within one period. If the owner's scopes shrink, the socket's scopes shrink with them, and channel subscriptions they no longer cover are dropped. Cookie sockets are not re-validated.
 
 **Heartbeat.** The server pings every socket every 10 seconds. A socket that misses two pongs in a row is terminated, which releases any streams it was viewing. Browsers and the `ws` library answer pings on their own.
 
-**What a token socket can do.** A token socket is limited to what its scopes name:
+**Targets that declare no scope.** Every endpoint, WebSocket action, channel and tool can declare the scopes it needs. When it declares none:
 
-- Actions: only those that declare a scope (checked as for any socket), plus `time-sync`, `__ws:subscribe`, `__ws:unsubscribe` and `restapi`. A `restapi` call runs the HTTP endpoint's own scope check. Anything else is answered with `{ "type": "error", "error": "Insufficient scope" }`.
+- A browser session may use it.
+- An API key or OAuth token may use it only when its effective scopes include `core.admin:*`. Otherwise HTTP answers `403 { "success": false, "error": "Insufficient scope" }` and the socket answers `{ "type": "error", "error": "Insufficient scope" }`.
+- The exceptions are listed, with reasons, in `backend/api/endpoint-scope-policy.ts`: sign-in and webhook endpoints, UI metadata any signed-in caller may read (`/v1/system/status`, `/v1/changelog`, `/v1/plugins/list`, `/v1/plugins/registry`, `/v1/tools`, which check each tool's own scope), and the subscribe and unsubscribe actions, which check each channel.
+
+The rule covers registered endpoints and `restapi` calls, WebSocket actions, filtered channels and unfiltered broadcasts, routes a plugin adds with `ctx.routes`, plugin files under `/v1/files/:namespace/*`, and tools over `/v1/tools`, MCP and `darkride_api_get`. **A plugin endpoint or tool that declares no scope therefore needs `core.admin:*` for any token.** Plugins should declare `requires` on endpoints and `requiredScope` on tools.
+
+User-created API keys cannot hold wildcard scopes, so in practice only an OAuth token belonging to an admin (or a key the server mints for its own AI assistant runs) reaches unscoped targets.
+
+**Browser-session only.** These accept a browser session and refuse any token, whatever its scopes:
+
+- the caller's own account: `/v1/profile`, `/v1/profile/password`, `/v1/profile/sessions*`, `/v1/profile/api-keys*`, `/v1/profile/oauth-grants*`
+- OAuth authorization: `GET /oauth/authorize` and `POST /oauth/authorize/consent`
+
+Starting an AI assistant run (`ai:message`, `ai:claude-message`) also needs `core.admin:*` for a token, because the run uses the owner's full scope set.
+
+**What a token socket without `core.admin:*` can do:**
+
+- Actions: those that declare a scope (checked as for any socket), `restapi` (which runs the HTTP rules above), and the listed `__ws:subscribe`, `__ws:unsubscribe` and `livelog/unsubscribe`.
 - Broadcasts: unsubscribed, it receives only `startup-progress`, `device-stream-started`, `device-stream-stopped`, `device-input-state`, `video-reset`, `video-config-change`, `time-sync`, `error`, `device-status`, `busy-timeout-warning` and `system:restarting`.
-- Subscriptions: `__ws:subscribe` joins a channel only when the channel declares a scope the token holds. A refused channel is skipped without a reply. The traffic channels (`traffic-entry`, `traffic-request-started`, `ws-frame`, `ws-connection-closed`) need `core.traffic:read` for every socket.
+- Subscriptions: `__ws:subscribe` joins a channel only when the channel declares a scope the token holds. A refused channel is skipped without a reply. The traffic channels (`traffic-entry`, `traffic-request-started`, `ws-frame`, `ws-connection-closed`) need `core.traffic:read` for every socket, and the live log (`livelog/subscribe`) needs `core.settings:read`.
 
-**Endpoint scopes.** Every HTTP endpoint and WebSocket action declares the scopes it needs. The few that need none are listed, with reasons, in `backend/api/endpoint-scope-policy.ts`: sign-in and webhook endpoints, UI metadata any signed-in user may read, and the caller's own account (`/v1/profile*`). The account endpoints accept browser sessions only; an API key or OAuth token gets `403 Insufficient scope` there, whatever its scopes. A test fails if a new endpoint declares no scope and is not on that list.
+A test (`endpoint-scope-policy.test.ts`) fails when an in-tree endpoint or action declares no scope and is not on the list.
 
 **Companion app key.** A phone remote-control app needs a key with `core.devices:read` (list devices, view a stream, `time-sync`) and `core.devices:manage` (input, stream quality). Nothing else is needed. A key with only these two scopes receives no traffic or log broadcasts and cannot subscribe to the traffic channels or the live log.
 

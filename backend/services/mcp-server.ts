@@ -10,6 +10,7 @@ import type { AiToolRegistry, ToolCaller } from './ai-tools';
 import type { AppDatabase } from '../db/index';
 import { settings } from '../db/schema';
 import { createLoggers } from '../logs';
+import { mayReachUnscoped } from '../auth/bearer';
 
 const { log, error } = createLoggers('mcp');
 
@@ -18,6 +19,7 @@ interface AuthUser {
   username: string;
   effectiveScopes: Set<string>;
   via: string;
+  internal?: boolean;
 }
 
 /**
@@ -103,6 +105,7 @@ export function mountMcpSseServer(app: Express, registry: AiToolRegistry, db: Ap
   // Uses the authenticated user's scopes to filter tools; `caller` is handed to
   // tools that need to know who is asking (e.g. darkride_api_get).
   function createMcpServer(userScopes?: Set<string>, caller?: ToolCaller): Server {
+    const mayUseUnscoped = mayReachUnscoped(caller);
     const server = new Server(
       { name: 'darkride', version: '1.0.0' },
       { capabilities: { tools: {} } },
@@ -110,7 +113,7 @@ export function mountMcpSseServer(app: Express, registry: AiToolRegistry, db: Ap
 
     // Build scope-filtered tool list (exclude request_tools meta-tool)
     const allContexts = registry.listContexts();
-    const toolDefs = registry.getToolDefinitionsForContextsForUser(allContexts, userScopes)
+    const toolDefs = registry.getToolDefinitionsForContextsForUser(allContexts, userScopes, undefined, mayUseUnscoped)
       .filter(t => t.name !== 'request_tools');
 
     // tools/list — return scope-filtered tools
@@ -126,7 +129,7 @@ export function mountMcpSseServer(app: Express, registry: AiToolRegistry, db: Ap
     server.setRequestHandler(CallToolRequestSchema, async (request) => {
       const { name, arguments: args } = request.params;
       try {
-        const result = await registry.executeTool(name, args ?? {}, userScopes, undefined, caller);
+        const result = await registry.executeTool(name, args ?? {}, userScopes, undefined, caller, mayUseUnscoped);
         return { content: toMcpToolContent(result) };
       } catch (err: any) {
         return {
@@ -171,6 +174,7 @@ export function mountMcpSseServer(app: Express, registry: AiToolRegistry, db: Ap
         username: authUser.username,
         via: authUser.via,
         effectiveScopes: new Set(authUser.effectiveScopes),
+        ...(authUser.internal ? { internal: true } : {}),
       });
       await server.connect(transport);
       await transport.handleRequest(req, res, req.body);

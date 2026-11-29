@@ -1,3 +1,4 @@
+import { isBearerVia } from '../auth/bearer';
 import { registerEndpoint } from './api-service';
 import { authenticateLocal, AuthenticationError } from '../auth/providers/local';
 import { SessionManager } from '../auth/session-manager';
@@ -82,7 +83,8 @@ export function registerAuthEndpoints(
         username: user.username,
         displayName: user.displayName ?? user.username,
         email: user.email,
-        scopes,
+        // A token caller sees only what it can use (effectiveScopes), not its owner's grants.
+        ...(isBearerVia(req.authUser.via) ? {} : { scopes }),
         providerId: user.providerId,
       },
       // What this caller can actually use: for a session the user's scopes,

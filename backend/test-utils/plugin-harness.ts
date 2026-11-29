@@ -347,6 +347,7 @@ export async function createPluginTestHarness(
       inputSchema: tool.inputSchema as any,
       context: tool.contexts,
       execute: tool.execute,
+      requiredScope: tool.requiredScope,
     });
   }
 
@@ -362,6 +363,7 @@ export async function createPluginTestHarness(
       inputSchema: tool.inputSchema as any,
       context: tool.context,
       execute: tool.execute,
+      requiredScope: tool.requiredScope,
     });
   }
 

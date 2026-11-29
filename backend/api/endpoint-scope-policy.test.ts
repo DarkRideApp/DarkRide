@@ -71,28 +71,101 @@ function unwrap(e: ts.Expression): ts.Expression {
   return e;
 }
 
-/** True when `opts` carries a non-empty `requires`. */
-function declaresRequires(sf: ts.SourceFile, opts: ts.Expression | undefined): boolean {
-  if (!opts) return false;
+/** True when `e` is, or names a same-file const holding, a non-empty array literal. */
+function isNonEmptyScopeList(sf: ts.SourceFile, e: ts.Expression): boolean {
+  let v = unwrap(e);
+  if (ts.isIdentifier(v)) {
+    const init = resolveConst(sf, v.text);
+    if (!init) return false;
+    v = unwrap(init);
+  }
+  return ts.isArrayLiteralExpression(v) && v.elements.length > 0;
+}
+
+/** The `requires` expression inside `opts` (an object literal, or a same-file const holding one). */
+function requiresExpr(sf: ts.SourceFile, opts: ts.Expression | undefined): ts.Expression | undefined {
+  if (!opts) return undefined;
   let e = unwrap(opts);
   if (ts.isIdentifier(e)) {
     const init = resolveConst(sf, e.text);
-    if (!init) return false;
+    if (!init) return undefined;
     e = unwrap(init);
   }
-  if (!ts.isObjectLiteralExpression(e)) return false;
+  if (!ts.isObjectLiteralExpression(e)) return undefined;
   for (const p of e.properties) {
     if (!p.name || !ts.isIdentifier(p.name) || p.name.text !== 'requires') continue;
-    let v: ts.Expression | undefined = ts.isPropertyAssignment(p) ? p.initializer
-      : ts.isShorthandPropertyAssignment(p) ? p.name : undefined;
-    if (!v) return false;
-    v = unwrap(v);
-    if (ts.isIdentifier(v)) v = resolveConst(sf, v.text) ?? v;
-    v = unwrap(v);
-    if (ts.isArrayLiteralExpression(v)) return v.elements.length > 0;
-    return true; // a computed list (e.g. a shared constant from another module)
+    if (ts.isPropertyAssignment(p)) return p.initializer;
+    if (ts.isShorthandPropertyAssignment(p)) return p.name;
   }
-  return false;
+  return undefined;
+}
+
+/** True when `opts` carries a non-empty `requires` that the scanner can see. */
+function declaresRequires(sf: ts.SourceFile, opts: ts.Expression | undefined): boolean {
+  const r = requiresExpr(sf, opts);
+  return !!r && isNonEmptyScopeList(sf, r);
+}
+
+/**
+ * A local helper such as `const route = (method, path, requires, h) =>
+ * registerEndpoint(method, path, …, { requires })`. Its registrations are its
+ * call sites: each must pass a literal method and path and a non-empty scope
+ * list (literal, or a same-file const). The helper must not be exported, so
+ * every caller is in this file.
+ */
+function forwarderRegistrations(
+  sf: ts.SourceFile, rel: string, call: ts.CallExpression,
+): { regs: Registration[]; problems: string[] } {
+  const where = `${rel}:${sf.getLineAndCharacterOfPosition(call.getStart()).line + 1}`;
+  const fail = (why: string) => ({ regs: [], problems: [`${where}: ${why}`] });
+  let fnNode: ts.Node | undefined = call.parent;
+  while (fnNode && !ts.isArrowFunction(fnNode) && !ts.isFunctionExpression(fnNode) && !ts.isFunctionDeclaration(fnNode)) {
+    fnNode = fnNode.parent;
+  }
+  if (!fnNode) return fail('registerEndpoint needs a literal method and path');
+  const fn = fnNode as ts.ArrowFunction | ts.FunctionExpression | ts.FunctionDeclaration;
+  let name: string | undefined;
+  let exported = false;
+  if (ts.isFunctionDeclaration(fn) && fn.name) {
+    name = fn.name.text;
+    exported = !!fn.modifiers?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword);
+  } else if (ts.isVariableDeclaration(fn.parent) && ts.isIdentifier(fn.parent.name)) {
+    name = fn.parent.name.text;
+    const stmt = fn.parent.parent?.parent;
+    exported = !!stmt && ts.isVariableStatement(stmt) && !!stmt.modifiers?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword);
+  }
+  if (!name || exported) return fail('a registerEndpoint forwarder must be a named, non-exported local helper');
+  const paramIndex = (e: ts.Expression | undefined) => {
+    if (!e) return -1;
+    const u = unwrap(e);
+    return ts.isIdentifier(u) ? fn.parameters.findIndex((p) => ts.isIdentifier(p.name) && p.name.text === u.text) : -1;
+  };
+  const [m, p, , opts] = call.arguments;
+  const mi = paramIndex(m);
+  const pi = paramIndex(p);
+  const ri = paramIndex(requiresExpr(sf, opts));
+  if (mi < 0 || pi < 0 || ri < 0) return fail('a registerEndpoint forwarder must take method, path and requires as parameters');
+
+  const regs: Registration[] = [];
+  const problems: string[] = [];
+  const visit = (n: ts.Node) => {
+    if (ts.isCallExpression(n) && ts.isIdentifier(n.expression) && n.expression.text === name) {
+      const at = `${rel}:${sf.getLineAndCharacterOfPosition(n.getStart()).line + 1}`;
+      const cm = n.arguments[mi];
+      const cp = n.arguments[pi];
+      const cr = n.arguments[ri];
+      if (!cm || !cp || !ts.isStringLiteralLike(cm) || !ts.isStringLiteralLike(cp)) {
+        problems.push(`${at}: ${name}() needs a literal method and path`);
+      } else if (!cr || !isNonEmptyScopeList(sf, cr)) {
+        problems.push(`${at}: ${name}() needs a non-empty scope list (literal or a const in this file)`);
+      } else {
+        regs.push({ kind: 'http', key: `${cm.text} ${cp.text}`, where: at, scoped: true });
+      }
+    }
+    ts.forEachChild(n, visit);
+  };
+  visit(sf);
+  return { regs, problems };
 }
 
 function collectRegistrations(): { regs: Registration[]; problems: string[] } {
@@ -111,11 +184,9 @@ function collectRegistrations(): { regs: Registration[]; problems: string[] } {
         if (fn === 'registerEndpoint' && !FORWARDERS.has(rel)) {
           const [m, p, , opts] = n.arguments;
           if (!m || !p || !ts.isStringLiteralLike(m) || !ts.isStringLiteralLike(p)) {
-            // A local helper that forwards its own `requires` parameter (e.g. `route(method, path, requires, h)`)
-            // is scoped by construction. Anything else must be literal so it can be checked.
-            if (!declaresRequires(sf, opts)) {
-              problems.push(`${where}: registerEndpoint needs a literal method and path, or a forwarded requires`);
-            }
+            const fwd = forwarderRegistrations(sf, rel, n);
+            regs.push(...fwd.regs);
+            problems.push(...fwd.problems);
           } else {
             regs.push({ kind: 'http', key: `${m.text} ${p.text}`, where, scoped: declaresRequires(sf, opts) });
           }
@@ -144,6 +215,8 @@ describe('endpoint scope guard', () => {
     expect(regs.find((r) => r.key === 'GET /v1/device/list')?.scoped).toBe(true);
     expect(regs.find((r) => r.key === 'GET /v1/tools/status')?.scoped).toBe(true); // opts via a const
     expect(regs.find((r) => r.key === 'GET /v1/auth/me')?.scoped).toBe(false);
+    // Reached through a local forwarder; each call site is checked.
+    expect(regs.find((r) => r.key === 'GET /v1/adb-proxy/status')?.scoped).toBe(true);
   });
 
   it('every registration call has a literal method/path or action id', () => {

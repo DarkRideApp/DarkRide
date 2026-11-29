@@ -1,3 +1,4 @@
+import { mayReachUnscoped } from '../auth/bearer';
 import { registerEndpoint } from './api-service';
 import type { AiToolRegistry } from '../services/ai-tools';
 
@@ -8,7 +9,7 @@ export function registerToolApiEndpoints(registry: AiToolRegistry): void {
       res.status(401).json({ success: false, error: 'Authentication required' });
       return;
     }
-    res.json({ success: true, data: registry.listTools(req.authUser.effectiveScopes) });
+    res.json({ success: true, data: registry.listTools(req.authUser.effectiveScopes, mayReachUnscoped(req.authUser)) });
   });
 
   // Execute a tool by name
@@ -19,7 +20,7 @@ export function registerToolApiEndpoints(registry: AiToolRegistry): void {
       return;
     }
     try {
-      const result = await registry.executeTool(name, req.body, req.authUser.effectiveScopes);
+      const result = await registry.executeTool(name, req.body, req.authUser.effectiveScopes, undefined, undefined, mayReachUnscoped(req.authUser));
       res.json({ success: true, data: result });
     } catch (err: any) {
       if (err.message?.startsWith('Unknown tool:')) {

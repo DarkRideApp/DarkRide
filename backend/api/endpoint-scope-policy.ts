@@ -2,9 +2,14 @@
  * Every HTTP endpoint (`registerEndpoint`) and WebSocket action
  * (`registerWebsocketEndpoint`) declares the scopes it needs in `requires`.
  * The few that deliberately declare none are listed here, each with its
- * reason. `endpoint-scope-policy.test.ts` fails when an endpoint has neither
- * `requires` nor an entry here, and when an entry here no longer matches a
- * registration.
+ * reason. `endpoint-scope-policy.test.ts` fails when an in-tree endpoint has
+ * neither `requires` nor an entry here, and when an entry here no longer
+ * matches a registration.
+ *
+ * At runtime, a target that declares no scope and is not listed here (a
+ * plugin endpoint, for instance) is open to browser sessions and refused to
+ * API keys and OAuth tokens unless they hold `core.admin:*`
+ * (`mayReachUnscoped`).
  *
  * Kinds:
  *   - `public`         reachable without signing in (the auth middleware
@@ -15,6 +20,11 @@
  *                      keys, OAuth grants). Browser sessions only: API keys
  *                      and OAuth tokens are refused with 403.
  */
+import { isBearerVia, mayReachUnscoped } from '../auth/bearer';
+
+/** The parts of a caller identity the access rules read. */
+type Caller = { via?: string; effectiveScopes?: Set<string>; internal?: boolean } | undefined;
+
 export type UnscopedKind = 'public' | 'authenticated' | 'session';
 
 export interface UnscopedEntry {
@@ -70,5 +80,33 @@ export function isSessionOnlyEndpoint(method: string, registeredPath: string): b
 
 /** True for a caller authenticated by API key or OAuth token. */
 export function isBearerCaller(authUser: { via?: string } | undefined): boolean {
-  return authUser?.via === 'apikey' || authUser?.via === 'oauth';
+  return isBearerVia(authUser?.via);
+}
+
+/**
+ * The access decision for an endpoint beyond its own `requires` check: false
+ * means answer 403 Insufficient scope.
+ */
+export function endpointAccessAllowed(
+  method: string,
+  registeredPath: string,
+  requires: readonly string[] | undefined,
+  authUser: Caller,
+): boolean {
+  const listed = UNSCOPED_HTTP_ENDPOINTS.get(`${method.toUpperCase()} ${registeredPath}`);
+  if (listed?.kind === 'session') return !isBearerCaller(authUser);
+  if (requires && requires.length > 0) return true;
+  if (listed) return true;
+  return mayReachUnscoped(authUser);
+}
+
+/** The same decision for a WebSocket action, before its own `requires` check. */
+export function wsActionAccessAllowed(
+  action: string,
+  requires: readonly string[] | undefined,
+  authUser: Caller,
+): boolean {
+  if (requires && requires.length > 0) return true;
+  if (action === 'restapi' || UNSCOPED_WS_ACTIONS.has(action)) return true;
+  return mayReachUnscoped(authUser);
 }

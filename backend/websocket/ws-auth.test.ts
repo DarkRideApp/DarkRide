@@ -23,6 +23,7 @@ import { registerWebsocketEndpoint } from './handlers';
 import { registerTrafficEndpoints } from '../api/traffic';
 import { registerLiveLogEndpoints } from './livelog-handlers';
 import { registerLiveStreamEndpoints } from './live-stream';
+import { registerAiChatEndpoints } from './ai-chat-handlers';
 
 let httpServer: HttpServer;
 let port: number;
@@ -387,6 +388,42 @@ describe('/ws bearer scope filter', () => {
     broadcastToAll({ type: 'device-status', deviceId: 'd2' });
     expect(await c.next()).toEqual({ type: 'device-status', deviceId: 'd2' });
     c.ws.close();
+  });
+});
+
+describe('/ws tokens holding core.admin:*', () => {
+  beforeAll(() => {
+    registerAiChatEndpoints({} as any);
+  });
+
+  it('an admin token socket receives unlisted broadcasts and may join a channel that declares no scope', async () => {
+    const { registerFilteredChannel } = await import('./channel-registry');
+    registerFilteredChannel('test:open-channel-2');
+    const { plain, id } = insertKey(aliceId, ['core.admin:*']); // a direct row: user-created keys cannot hold wildcards
+    const c = connect({ authorization: `Bearer ${plain}` });
+    await opened(c);
+    c.ws.send(JSON.stringify({ action: '__ws:subscribe', channels: ['test:open-channel-2'] }));
+    await whoami(c);
+    expect(serverSocketForKey(id).subscriptions.has('test:open-channel-2')).toBe(true);
+    broadcastToAll({ type: 'session-log', line: 'x' });
+    expect(await c.next()).toEqual({ type: 'session-log', line: 'x' });
+    c.ws.close();
+  });
+
+  it('a token without core.admin:* cannot start an AI run', async () => {
+    const { plain } = insertKey(bobId, ['core.devices:read']);
+    const c = connect({ authorization: `Bearer ${plain}` });
+    await opened(c);
+    // The action declares core.ai:chat; even a key holding it may not start a run.
+    db.update(schema.users).set({ scopes: JSON.stringify(['core.devices:read', 'core.devices:manage', 'core.traffic:read', 'core.logs:read', 'core.ai:chat']) as any })
+      .where(eq(schema.users.id, bobId)).run();
+    const { plain: chatKey } = insertKey(bobId, ['core.ai:chat']);
+    const chat = connect({ authorization: `Bearer ${chatKey}` });
+    await opened(chat);
+    chat.ws.send(JSON.stringify({ action: 'ai:message', message: 'hi' }));
+    expect(await chat.next((m) => m.type !== 'startup-progress')).toEqual({ type: 'error', error: 'Insufficient scope' });
+    c.ws.close();
+    chat.ws.close();
   });
 });
 
