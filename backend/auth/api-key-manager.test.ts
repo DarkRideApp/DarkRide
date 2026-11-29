@@ -63,6 +63,13 @@ describe('ApiKeyManager', () => {
       expect(() => manager.create(userId, '   ', ['devices:read'], null)).toThrow('Key name is required');
     });
 
+    it('rejects the reserved automation-author marker', () => {
+      const userId = insertUser(db, 'mallory', ['devices:read', '@restricted-token-author']);
+      expect(() =>
+        manager.create(userId, 'Marker Key', ['devices:read', '@restricted-token-author'], null),
+      ).toThrow('is reserved');
+    });
+
     it('rejects wildcard scope in key', () => {
       const userId = insertUser(db, 'dave', ['devices:*']);
       expect(() =>

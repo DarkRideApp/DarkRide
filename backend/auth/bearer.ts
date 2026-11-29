@@ -35,6 +35,19 @@ export interface AuthUser {
 /** The universal scope. */
 export const ADMIN_SCOPE = 'core.admin:*';
 
+/**
+ * Stored in an automation author's scope snapshot when the code was saved by
+ * an API key or OAuth token that may not reach targets declaring no scope.
+ * It contains no `:`, so it never covers a scope. Reserved: it can never be
+ * granted to a user or a key.
+ */
+export const RESTRICTED_AUTHOR_MARKER = '@restricted-token-author';
+
+/** True when a scope list names the reserved marker. */
+export function includesReservedScope(scopes: unknown): boolean {
+  return Array.isArray(scopes) && scopes.includes(RESTRICTED_AUTHOR_MARKER);
+}
+
 /** A caller authenticated by API key or OAuth token rather than a browser session. */
 export function isBearerVia(via: string | undefined): boolean {
   return via === 'apikey' || via === 'oauth';

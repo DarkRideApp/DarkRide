@@ -2,6 +2,7 @@ import { randomBytes, createHash } from 'crypto';
 import { eq, and, isNull } from 'drizzle-orm';
 import { apiKeys, users } from '../db/schema';
 import { scopeMatches } from './scope-matcher';
+import { includesReservedScope, RESTRICTED_AUTHOR_MARKER } from './bearer';
 import type { BetterSQLite3Database } from 'drizzle-orm/better-sqlite3';
 
 const KEY_PREFIX = 'darkride_pat_';
@@ -18,6 +19,10 @@ export class ApiKeyManager {
   ): { id: number; key: string; keyPrefix: string } {
     if (!name || name.trim().length === 0) {
       throw new Error('Key name is required');
+    }
+
+    if (includesReservedScope(requestedScopes)) {
+      throw new Error(`'${RESTRICTED_AUTHOR_MARKER}' is reserved and cannot be granted`);
     }
 
     // No wildcards in user-created key scopes — prevents users from minting

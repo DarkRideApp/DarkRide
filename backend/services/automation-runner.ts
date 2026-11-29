@@ -22,6 +22,7 @@ import { DocumentStore } from './document-store';
 import { currentAuthorId, resolveToolAccess, type ToolAccess } from './automation-authors';
 import { isScriptCallable, requiredHostScope } from './automation-host-scopes';
 import { scopeMatches } from '../auth/scope-matcher';
+import { runWithCaller } from '../auth/request-caller';
 import type { HookBus } from '@darkrideapp/plugin-sdk';
 
 const { log, error } = createLoggers('automation-runner');
@@ -103,21 +104,36 @@ export class AutomationRunner implements IAutomationRunner {
     return access;
   }
 
-  /** A script's tools run with its author's scopes. */
+  /**
+   * A script's tools run with its author's scopes. The credential rule is
+   * fixed when the run starts: if the code was saved by a restricted token,
+   * every tools call in this run keeps that token's rule and is checked
+   * against the scopes recorded then as well as the author's live access,
+   * whatever is saved in the meantime. Each tool runs with a caller derived
+   * from the author (a restricted token caller, or none), never with the
+   * identity of whoever triggered the run, so direct, queued, scheduled and
+   * passcode runs agree.
+   */
   private buildToolsProxy(automationId: number): Record<string, (params: any) => Promise<any>> {
     if (!this.toolRegistry) return {};
     const registry = this.toolRegistry;
     const authorAtStart = currentAuthorId(this.db, automationId);
+    const accessAtStart = resolveToolAccess(this.db, automationId);
+    const restrictedAtStart = accessAtStart.kind === 'scoped' && !accessAtStart.mayUseUnscoped;
+    const snapshotAtStart = accessAtStart.kind === 'scoped' ? accessAtStart.snapshot : null;
     return new Proxy({} as Record<string, (params: any) => Promise<any>>, {
       get: (_target, prop: string) => {
         return async (params: any) => {
           const access = this.authorAccess(automationId, authorAtStart);
           if (access.kind === 'scoped') {
-            // Code saved by a restricted token gets that token's rule for tools that declare no scope.
-            registry.assertScope(prop, access.current, access.mayUseUnscoped);
-            return registry.executeTool(prop, params, access.snapshot, undefined, undefined, access.mayUseUnscoped);
+            const mayUseUnscoped = access.mayUseUnscoped && !restrictedAtStart;
+            if (snapshotAtStart) registry.assertScope(prop, snapshotAtStart, mayUseUnscoped);
+            registry.assertScope(prop, access.current, mayUseUnscoped);
+            const caller = mayUseUnscoped ? undefined : { via: 'apikey', effectiveScopes: snapshotAtStart ?? access.snapshot };
+            return runWithCaller(caller, () =>
+              registry.executeTool(prop, params, access.snapshot, undefined, undefined, mayUseUnscoped));
           }
-          return registry.executeTool(prop, params);
+          return runWithCaller(undefined, () => registry.executeTool(prop, params));
         };
       },
     });

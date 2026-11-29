@@ -144,6 +144,16 @@ describe('Admin Users endpoints', () => {
     });
   });
 
+  it('PATCH refuses to grant the reserved automation-author marker', async () => {
+    const res = await request(app)
+      .patch(`/v1/admin/users/${adminUserId}`)
+      .set('Cookie', adminCookie)
+      .set('x-csrf-token', adminCsrf)
+      .send({ scopes: ['core.users:admin', '@restricted-token-author'] });
+    expect(res.status).toBe(400);
+    expect(res.body.error).toMatch(/reserved/);
+  });
+
   describe('DELETE /v1/admin/users/:id', () => {
     it('blocks self-deletion', async () => {
       const res = await request(app)

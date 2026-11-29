@@ -39,6 +39,12 @@ describe('ServiceUserManager', () => {
     expect(row.scopes).toEqual(['mcp', 'core.apk:read']);
   });
 
+  it('never stores the reserved automation-author marker', () => {
+    const id = mgr.ensurePluginServiceUser('marker', ['mcp', '@restricted-token-author']);
+    const row = db.select().from(schema.users).where(eq(schema.users.id, id)).get()!;
+    expect(row.scopes).toEqual(['mcp']);
+  });
+
   it('ensureCoreServiceUser uses service: prefix', () => {
     const id = mgr.ensureCoreServiceUser('apk-diff-engine', ['core.apk:read']);
     const row = db.select().from(schema.users).where(eq(schema.users.id, id)).get()!;

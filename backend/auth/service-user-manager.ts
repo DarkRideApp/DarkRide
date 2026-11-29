@@ -1,6 +1,7 @@
 import { eq, and } from 'drizzle-orm';
 import type { BetterSQLite3Database } from 'drizzle-orm/better-sqlite3';
 import { users } from '../db/schema';
+import { RESTRICTED_AUTHOR_MARKER } from './bearer';
 
 export const SERVICE_PROVIDER_ID = 'core.service';
 
@@ -56,6 +57,8 @@ export class ServiceUserManager {
     displayName: string;
     scopes: string[];
   }): number {
+    // The marker is reserved for automation authors and is never granted.
+    opts = { ...opts, scopes: opts.scopes.filter((sc) => sc !== RESTRICTED_AUTHOR_MARKER) };
     const existing = this.db.select().from(users).where(
       and(eq(users.kind, opts.kind), eq(users.serviceOwner, opts.serviceOwner)),
     ).get();

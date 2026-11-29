@@ -1,7 +1,7 @@
 import { eq } from 'drizzle-orm';
 import type { AppDatabase } from '../db/index';
 import { automationAuthors, automations, users } from '../db/schema';
-import { mayReachUnscoped } from '../auth/bearer';
+import { mayReachUnscoped, RESTRICTED_AUTHOR_MARKER } from '../auth/bearer';
 
 /** The database or a transaction on it, so a code write and its author change can land together. */
 type Db = Pick<AppDatabase, 'select' | 'insert' | 'delete'>;
@@ -15,13 +15,8 @@ export interface AuthorIdentity {
   internal?: boolean;
 }
 
-/**
- * Stored in an author's scope snapshot when the code was saved by an API key
- * or OAuth token that may not reach targets declaring no scope (see
- * `mayReachUnscoped`). It contains no `:`, so it never covers a scope.
- * Never taken from a caller's scopes: only `recordAuthor` adds it.
- */
-export const RESTRICTED_AUTHOR_MARKER = '@restricted-token-author';
+/** Never taken from a caller's scopes: only `recordAuthor` adds it. */
+export { RESTRICTED_AUTHOR_MARKER };
 
 export type ToolAccess =
   | { kind: 'trusted' }

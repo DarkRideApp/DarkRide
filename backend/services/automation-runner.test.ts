@@ -7,6 +7,8 @@ import { AutomationCompiler } from './automation-compiler';
 import { PythonBridgeManager } from './python-bridge';
 import { TrafficHookRegistry } from './traffic-hook-registry';
 import { AiToolRegistry } from './ai-tools';
+import { AutomationScheduler } from './automation-scheduler';
+import { assertMayStartAiRun, runWithCaller } from '../auth/request-caller';
 import { recordAuthor, clearAuthor } from './automation-authors';
 import { DeviceFridaImpl } from './device-frida';
 import type { AppDatabase } from '../db/index';
@@ -463,6 +465,7 @@ describe('AutomationRunner', () => {
       const registry = new AiToolRegistry();
       registry.register({ name: 'needs_shell', description: 'd', inputSchema: { type: 'object', properties: {} }, context: ['x'], requiredScope: SHELL, execute: shellTool });
       registry.register({ name: 'open_tool', description: 'd', inputSchema: { type: 'object', properties: {} }, context: ['x'], execute: openTool });
+      registry.register({ name: 'needs_apk', description: 'd', inputSchema: { type: 'object', properties: {} }, context: ['x'], requiredScope: 'core.apk:read', execute: openTool });
       runner.setToolRegistry(registry);
     });
 
@@ -637,6 +640,73 @@ describe('AutomationRunner', () => {
 
         expect(result.success).toBe(true);
         expect(openTool).toHaveBeenCalled();
+      });
+
+      it('keeps the rule the run started with when a session save lands mid-run', async () => {
+        const auto = createAutomation(openScript);
+        const user = addUser(['core.admin:*']);
+        recordAuthor(db, auto.id, { userId: user.id, effectiveScopes: new Set([SHELL]), via: 'apikey' });
+        const proxy = (runner as any).buildToolsProxy(auto.id) as Record<string, (p: any) => Promise<any>>;
+
+        recordAuthor(db, auto.id, { userId: user.id, effectiveScopes: new Set([SHELL, 'core.apk:read']), via: 'session' });
+
+        await expect(proxy.open_tool({})).rejects.toThrow(/core\.admin:\* required for tool open_tool/);
+        expect(openTool).not.toHaveBeenCalled();
+        // Scoped tools are checked against the scopes recorded when the run started, too.
+        await expect(proxy.needs_apk({})).rejects.toThrow(/core\.apk:read required/);
+        await expect(proxy.needs_shell({ x: 1 })).resolves.toEqual({ ok: true });
+      });
+
+      describe('the caller a tool sees', () => {
+        const aiScript = `
+          declare const tools: any;
+          export default async function(device: any) {
+            await tools.starts_ai_run({});
+          }
+        `;
+        let outcomes: string[];
+        beforeEach(() => {
+          outcomes = [];
+          const registry = new AiToolRegistry();
+          registry.register({
+            name: 'starts_ai_run', description: 'd', inputSchema: { type: 'object', properties: {} }, context: ['x'], requiredScope: SHELL,
+            execute: async () => {
+              try { assertMayStartAiRun(); outcomes.push('allowed'); return { ok: true }; } catch (err: any) { outcomes.push('refused'); throw err; }
+            },
+          });
+          runner.setToolRegistry(registry);
+        });
+        const sessionCaller = { via: 'session', effectiveScopes: new Set(['core.admin:*']) };
+        const narrowToken = { via: 'apikey', effectiveScopes: new Set(['core.automations:execute']) };
+
+        it('is a restricted token for a script a restricted token saved, on a direct run started by an admin session', async () => {
+          const auto = createAutomation(aiScript);
+          saveAs(auto.id, 'apikey', [SHELL]);
+          const result = await runWithCaller(sessionCaller, () => runner.runAutomation(auto.id, 'test-device', 'manual'));
+          expect(result.success).toBe(false);
+          expect(outcomes).toEqual(['refused']);
+        });
+
+        it('is a restricted token for such a script on a queued run too', async () => {
+          const auto = createAutomation(aiScript);
+          saveAs(auto.id, 'apikey', [SHELL]);
+          const scheduler = new AutomationScheduler(db, runner);
+          runWithCaller(sessionCaller, () => scheduler.enqueue(auto.id, 'api'));
+          await vi.waitFor(() => expect(outcomes).toEqual(['refused']));
+          scheduler.stop();
+        });
+
+        it('is no caller for a session-saved script, even when a narrow token starts the run', async () => {
+          const auto = createAutomation(aiScript);
+          saveAs(auto.id, 'session', [SHELL]);
+          const direct = await runWithCaller(narrowToken, () => runner.runAutomation(auto.id, 'test-device', 'manual'));
+          expect(direct.success).toBe(true);
+
+          const scheduler = new AutomationScheduler(db, runner);
+          runWithCaller(narrowToken, () => scheduler.enqueue(auto.id, 'api'));
+          await vi.waitFor(() => expect(outcomes).toEqual(['allowed', 'allowed']));
+          scheduler.stop();
+        });
       });
 
       it('runs them again once a browser session saves the code', async () => {
