@@ -29,6 +29,18 @@ DarkRide is a self-hosted Android device automation and instrumentation platform
 
 The backend runs as a single Node.js process. All core + plugin API endpoints register on a shared Express router and are also available over WebSocket via the `restapi` action. Plugins are auto-discovered at boot from `plugins/<name>/` (in-tree workspace plugins) and `data/installed-plugins/node_modules/@*/plugin-*/` (managed installs from the Marketplace).
 
+## Authentication
+
+Every HTTP request and every `/ws` socket resolves to an `AuthUser` (`backend/auth/bearer.ts`): user, how it authenticated (`session`, `apikey` or `oauth`), and its effective scopes.
+
+- **Session cookie** (`darkride_sid`): browsers. Effective scopes are the user's scopes. Mutating HTTP requests need the session's CSRF token.
+- **API key** (`Authorization: Bearer darkride_pat_…`): effective scopes are the key's scopes intersected with the owner's current scopes.
+- **OAuth access token** (`Bearer oauth_at_…`): the `mcp` scope grants the owner's full scope set; other scopes are intersected with it.
+
+`authenticateBearer()` handles both token kinds for the HTTP middleware (`backend/auth/middleware.ts`) and the WebSocket upgrade (`backend/websocket/index.ts`), so the two agree on every failure reason. `lastUsedAt` is written at most once a minute per token.
+
+On `/ws` the cookie is checked first, then the bearer header. A token socket re-runs `authenticateBearer()` every 60 s and is closed with `4001` when it fails, so revocation takes effect within a minute. Every socket is pinged every 10 s and terminated after two missed pongs. A token socket is held to a scope filter: it may call only actions that declare a scope, joins only channels that declare a scope it holds, and receives only a short device-facing allow-list of unfiltered broadcasts (`BEARER_BROADCAST_ALLOW`). The API reference has the exact rules.
+
 ## Database
 
 SQLite via better-sqlite3 (synchronous) with Drizzle ORM. WAL mode enabled for concurrent reads.

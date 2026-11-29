@@ -155,11 +155,13 @@ export function registerTrafficEndpoints(db: AppDatabase, hookRegistry?: Traffic
   // High-frequency channels — only deliver to clients that explicitly
   // subscribed (Traffic page, TrafficInspector, DeviceView, Frida).
   // Pages that don't care (Settings, Plugins, Dashboard, etc.) stop
-  // receiving the bytes during active capture.
-  registerFilteredChannel('traffic-entry');
-  registerFilteredChannel('traffic-request-started');
-  registerFilteredChannel('ws-frame');
-  registerFilteredChannel('ws-connection-closed');
+  // receiving the bytes during active capture. Subscribing needs the
+  // traffic read scope, the same one the traffic REST endpoints need.
+  const TRAFFIC_CHANNEL_OPTS = { requires: ['core.traffic:read'] };
+  registerFilteredChannel('traffic-entry', TRAFFIC_CHANNEL_OPTS);
+  registerFilteredChannel('traffic-request-started', TRAFFIC_CHANNEL_OPTS);
+  registerFilteredChannel('ws-frame', TRAFFIC_CHANNEL_OPTS);
+  registerFilteredChannel('ws-connection-closed', TRAFFIC_CHANNEL_OPTS);
 
   // POST /v1/traffic/intercept — real-time traffic interception for automation hooks
   registerEndpoint('POST', '/v1/traffic/intercept', async (req, res) => {

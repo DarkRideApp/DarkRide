@@ -85,6 +85,9 @@ export function registerAuthEndpoints(
         scopes,
         providerId: user.providerId,
       },
+      // What this caller can actually use: for a session the user's scopes,
+      // for an API key or OAuth token the key's scopes intersected with them.
+      effectiveScopes: [...req.authUser.effectiveScopes],
       csrfToken: req.authUser.csrfToken ?? null,
     });
   });

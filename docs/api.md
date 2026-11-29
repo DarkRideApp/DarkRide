@@ -446,9 +446,33 @@ All REST endpoints can be called over WebSocket using:
 }
 ```
 
+### Authentication
+
+A browser connects with its session cookie (`darkride_sid`). Any other client sends an API key or an OAuth access token in the upgrade request:
+
+```
+Authorization: Bearer darkride_pat_…
+```
+
+The cookie is checked first; the header is used only when there is no valid session. A bad, revoked or expired token, or one whose owner is disabled, opens the socket and closes it at once with code `4001` and the reason (`Invalid API key`, `API key expired`, `API key owner is disabled`, or `Authentication required` for an OAuth token). Tokens are never read from the query string.
+
+A token's effective scopes are the key's scopes intersected with its owner's current scopes. `GET /v1/auth/me` returns them as `effectiveScopes`, so a client can check what its key allows.
+
+**Re-validation.** A token socket re-checks its token every 60 seconds. Revoking the key, letting it expire, or disabling its owner closes the socket with `4001` within one period. If the owner's scopes shrink, the socket's scopes shrink with them, and channel subscriptions they no longer cover are dropped. Cookie sockets are not re-validated.
+
+**Heartbeat.** The server pings every socket every 10 seconds. A socket that misses two pongs in a row is terminated, which releases any streams it was viewing. Browsers and the `ws` library answer pings on their own.
+
+**What a token socket can do.** A token socket is limited to what its scopes name:
+
+- Actions: only those that declare a scope (checked as for any socket), plus `time-sync`, `__ws:subscribe`, `__ws:unsubscribe` and `restapi`. A `restapi` call runs the HTTP endpoint's own scope check. Anything else is answered with `{ "type": "error", "error": "Insufficient scope" }`.
+- Broadcasts: unsubscribed, it receives only `startup-progress`, `device-stream-started`, `device-stream-stopped`, `device-input-state`, `video-reset`, `video-config-change`, `time-sync`, `error`, `device-status`, `busy-timeout-warning` and `system:restarting`.
+- Subscriptions: `__ws:subscribe` joins a channel only when the channel declares a scope the token holds. A refused channel is skipped without a reply. The traffic channels (`traffic-entry`, `traffic-request-started`, `ws-frame`, `ws-connection-closed`) need `core.traffic:read` for every socket.
+
+**Companion app key.** A phone remote-control app needs a key with `core.devices:read` (list devices, view a stream, `time-sync`) and `core.devices:manage` (input, stream quality). Nothing else is needed. A key with only these two scopes receives no traffic or log broadcasts and cannot subscribe to the traffic channels or the live log.
+
 ### Broadcast Messages
 
-The server pushes these messages to all connected clients:
+The server pushes these messages to connected clients. Token sockets receive only the subset listed under Authentication. The four traffic types are delivered only to sockets that subscribed with `core.traffic:read`.
 
 | Type | Description |
 |------|-------------|

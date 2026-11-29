@@ -1,22 +1,11 @@
 import type { Request, Response, NextFunction } from 'express';
-import { createHash } from 'crypto';
-import { eq, and, isNull } from 'drizzle-orm';
-import { sessions, users, apiKeys } from '../db/schema';
-import { oauthAccessTokens } from '../db/oauth-schema';
+import { eq } from 'drizzle-orm';
+import { sessions, users } from '../db/schema';
 import { scopeMatches } from './scope-matcher';
-import { OAuthTokenManager } from './oauth-token-manager';
+import { authenticateBearer, type AuthUser } from './bearer';
 import type { BetterSQLite3Database } from 'drizzle-orm/better-sqlite3';
 
-export interface AuthUser {
-  userId: number;
-  username: string;
-  via: 'session' | 'apikey' | 'oauth';
-  sessionId?: string;
-  apiKeyId?: number;
-  oauthTokenId?: number;
-  effectiveScopes: Set<string>;
-  csrfToken?: string;
-}
+export type { AuthUser };
 
 // Extend Express Request type
 declare global {
@@ -71,94 +60,16 @@ export function createAuthMiddleware(
       }
     }
 
-    // Path 1: API key via Authorization header
-    const authHeader = req.headers.authorization;
-    if (authHeader && authHeader.startsWith('Bearer darkride_pat_')) {
-      const keyPlain = authHeader.substring(7); // strip 'Bearer '
-      const keyHash = createHash('sha256').update(keyPlain).digest('hex');
-
-      const key = db.select().from(apiKeys)
-        .where(and(eq(apiKeys.keyHash, keyHash), isNull(apiKeys.revokedAt)))
-        .get();
-
-      if (!key) {
+    // Path 1 (API key) and Path 1.5 (OAuth access token) via Authorization header.
+    // A bearer header we don't recognise returns null and falls through to the cookie path.
+    const bearer = authenticateBearer(db, req.headers.authorization);
+    if (bearer) {
+      if (!bearer.ok) {
         if (isAllowlisted) { next(); return; }
-        res.status(401).json({ success: false, error: 'Invalid API key' });
+        res.status(401).json({ success: false, error: bearer.error });
         return;
       }
-      if (key.expiresAt && key.expiresAt < new Date()) {
-        if (isAllowlisted) { next(); return; }
-        res.status(401).json({ success: false, error: 'API key expired' });
-        return;
-      }
-
-      const user = db.select().from(users).where(eq(users.id, key.userId)).get();
-      if (!user || !user.enabled) {
-        if (isAllowlisted) { next(); return; }
-        res.status(401).json({ success: false, error: 'API key owner is disabled' });
-        return;
-      }
-
-      // Intersection invariant: effective = key.scopes ∩ user.scopes
-      const userScopes = new Set((Array.isArray(user.scopes) ? user.scopes : JSON.parse(user.scopes as any)) as string[]);
-      const keyScopes = (Array.isArray(key.scopes) ? key.scopes : JSON.parse(key.scopes as any)) as string[];
-      const effective = new Set(
-        keyScopes.filter((ks: string) => scopeMatches(userScopes, ks)),
-      );
-
-      // Update lastUsedAt only if >60s since last update (reduce write churn)
-      if (!key.lastUsedAt || Date.now() - new Date(key.lastUsedAt).getTime() > 60_000) {
-        db.update(apiKeys).set({ lastUsedAt: new Date() }).where(eq(apiKeys.id, key.id)).run();
-      }
-
-      req.authUser = {
-        userId: user.id,
-        username: user.username,
-        via: 'apikey',
-        apiKeyId: key.id,
-        effectiveScopes: effective,
-      };
-      next();
-      return;
-    }
-
-    // Path 1.5: OAuth access token via Authorization header
-    if (authHeader && authHeader.startsWith('Bearer oauth_at_')) {
-      const tokenPlain = authHeader.substring(7); // strip 'Bearer '
-      const tokenMgr = new OAuthTokenManager(db);
-      const tokenRow = tokenMgr.findAccessTokenByPlaintext(tokenPlain);
-      if (!tokenRow) {
-        if (isAllowlisted) { next(); return; }
-        res.status(401).json({ success: false, error: 'Authentication required' });
-        return;
-      }
-
-      const user = db.select().from(users).where(eq(users.id, tokenRow.userId)).get();
-      if (!user || !user.enabled) {
-        if (isAllowlisted) { next(); return; }
-        res.status(401).json({ success: false, error: 'Authentication required' });
-        return;
-      }
-
-      const userScopes = new Set((Array.isArray(user.scopes) ? user.scopes : JSON.parse(user.scopes as any)) as string[]);
-      const tokenScopes: string[] = JSON.parse(tokenRow.scopes || '[]');
-      // `mcp` scope grants the user's full scope set; future scope-specific logic can refine
-      const effective = tokenScopes.includes('mcp')
-        ? userScopes
-        : new Set(tokenScopes.filter((s) => userScopes.has(s)));
-
-      if (!tokenRow.lastUsedAt || Date.now() - tokenRow.lastUsedAt.getTime() > 60_000) {
-        db.update(oauthAccessTokens).set({ lastUsedAt: new Date() })
-          .where(eq(oauthAccessTokens.id, tokenRow.id)).run();
-      }
-
-      req.authUser = {
-        userId: user.id,
-        username: user.username,
-        effectiveScopes: effective,
-        via: 'oauth',
-        oauthTokenId: tokenRow.id,
-      };
+      req.authUser = bearer.authUser;
       next();
       return;
     }
