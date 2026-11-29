@@ -10,9 +10,10 @@
  * scrcpy server behaviour this relies on (v3.3.4, Controller.java /
  * PointersState.java):
  *  - a positional event whose w/h differs from the current video size is
- *    ignored before pointer state is touched, so a synthetic UP is written
- *    at both the last known size and its transpose (one of them matches if
- *    the device rotated); at a square size a single UP is written;
+ *    ignored before pointer state is touched, so every UP (a viewer's own,
+ *    the one after a cancel, and every synthetic one) is written at its size
+ *    and at the transpose (one of them matches if the device rotated); at a
+ *    square size a single UP is written;
  *  - a pointer is only forgotten on ACTION_UP (CANCEL leaves it held), so
  *    a cancel is always followed by an UP;
  *  - down/up of a non-first pointer is turned into POINTER_DOWN/UP by the
@@ -107,6 +108,17 @@ const zeroCounters = (): ViewerCounters => ({
 });
 
 const clamp = (v: number, max: number): number => Math.min(Math.max(v, 0), max - 1);
+
+/**
+ * UP at w x h, plus UP at the transposed h x w when it differs, x,y clamped
+ * into each. scrcpy ignores the copy whose size does not match the current
+ * video, so exactly one lands; at a square size both would, so only one is sent.
+ */
+function upPair(id: bigint, x: number, y: number, w: number, h: number, pressure: number): Buffer {
+  const up = serializeTouch(ACTION_UP, id, clamp(x, w), clamp(y, h), w, h, pressure);
+  if (w === h) return up;
+  return Buffer.concat([up, serializeTouch(ACTION_UP, id, clamp(x, h), clamp(y, w), h, w, pressure)]);
+}
 
 export class ControlChannel {
   private readonly onStateChange: ControlChannelOptions['onStateChange'];
@@ -304,27 +316,25 @@ export class ControlChannel {
         Object.assign(existing, { x: ev.x, y: ev.y, w: ev.w, h: ev.h });
         return 'sent';
       case 'up':
-        sink.write(serializeTouch(ACTION_UP, existing.scrcpyId, ev.x, ev.y, ev.w, ev.h, ev.pressure));
+        // The client's size may be stale (rotation in flight); the transposed
+        // copy lands instead, so the pointer is never forgotten while still down.
+        sink.write(upPair(existing.scrcpyId, ev.x, ev.y, ev.w, ev.h, ev.pressure));
         this.held.delete(key);
         return 'sent';
       case 'cancel': {
-        // lastSize is this event's size, so the follow-up UP is a single message.
+        // CANCEL leaves the pointer held in scrcpy, so an UP pair follows it.
         const cancel = serializeTouch(ACTION_CANCEL, existing.scrcpyId, ev.x, ev.y, ev.w, ev.h, ev.pressure);
-        const up = serializeTouch(ACTION_UP, existing.scrcpyId, ev.x, ev.y, ev.w, ev.h, 0);
-        sink.write(Buffer.concat([cancel, up]));
+        sink.write(Buffer.concat([cancel, upPair(existing.scrcpyId, ev.x, ev.y, ev.w, ev.h, 0)]));
         this.held.delete(key);
         return 'sent';
       }
     }
   }
 
-  /** UP at lastSize, plus UP at the transposed size when it differs; x,y clamped into each. */
+  /** UP pair at lastSize (falling back to the pointer's own size). */
   private syntheticUp(p: HeldPointer): Buffer {
     const { w, h } = this.lastSize ?? { w: p.w, h: p.h };
-    const up = serializeTouch(ACTION_UP, p.scrcpyId, clamp(p.x, w), clamp(p.y, h), w, h, 0);
-    if (w === h) return up;
-    const transposed = serializeTouch(ACTION_UP, p.scrcpyId, clamp(p.x, h), clamp(p.y, w), h, w, 0);
-    return Buffer.concat([up, transposed]);
+    return upPair(p.scrcpyId, p.x, p.y, w, h, 0);
   }
 
   /** Lowest free slot >= 0, assigned on the viewer's first down. */

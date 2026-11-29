@@ -126,7 +126,7 @@ describe('ControlChannel', () => {
     const evs: [InputEvent, Buffer][] = [
       [touch('down', 0, 1, 2), serializeTouch(0, 0n, 1, 2, 450, 900, 1)],
       [touch('move', 0, 3, 4), serializeTouch(2, 0n, 3, 4, 450, 900, 1)],
-      [touch('up', 0, 3, 4), serializeTouch(1, 0n, 3, 4, 450, 900, 0)],
+      [touch('up', 0, 3, 4), Buffer.concat([serializeTouch(1, 0n, 3, 4, 450, 900, 0), serializeTouch(1, 0n, 3, 4, 900, 450, 0)])],
       [{ kind: 'scroll', x: 5, y: 6, w: 450, h: 900, hscroll: 0, vscroll: -1 }, serializeScroll(5, 6, 450, 900, 0, -1)],
       [{ kind: 'key', action: 'down', keycode: 66, repeat: 0, metaState: 0 }, serializeKeycode(0, 66, 0, 0)],
       [{ kind: 'key', action: 'up', keycode: 66, repeat: 0, metaState: 0 }, serializeKeycode(1, 66, 0, 0)],
@@ -221,12 +221,41 @@ describe('ControlChannel', () => {
     sink.writes = [];
     expect(ch.send('v1', touch('cancel', 2, 7, 8))).toBe('sent');
     expect(sink.writes).toHaveLength(1);
-    expect(sink.writes[0].length).toBe(64);
-    const [c, u] = touches(sink.writes[0]);
-    expect([c.action, c.id, c.x, c.y]).toEqual([3, 2n, 7, 8]);
-    expect([u.action, u.id, u.x, u.y, u.w, u.h]).toEqual([1, 2n, 7, 8, 450, 900]);
+    expect(sink.writes[0].length).toBe(96);
+    const msgs = touches(sink.writes[0]);
+    expect(msgs.map((m) => [m.action, m.id, m.x, m.y, m.w, m.h])).toEqual([
+      [3, 2n, 7, 8, 450, 900],
+      [1, 2n, 7, 8, 450, 900],
+      [1, 2n, 7, 8, 900, 450],
+    ]);
     expect(ch.send('v1', touch('up', 2))).toBe('dropped');
     expect(ch.counters('v1').droppedUnheld).toBe(1);
+  });
+
+  it('client up also covers the transposed size', () => {
+    ch = readyChannel();
+    ch.send('v1', touch('down', 1, 400, 800, 450, 900));
+    sink.writes = [];
+    expect(ch.send('v1', touch('up', 1, 420, 880, 450, 900))).toBe('sent');
+    expect(sink.writes).toHaveLength(1);
+    expect(touches(sink.writes[0]).map((m) => [m.action, m.id, m.x, m.y, m.w, m.h])).toEqual([
+      [1, 1n, 420, 880, 450, 900],
+      [1, 1n, 420, 449, 900, 450], // clamped into the transposed size
+    ]);
+    // removed from held after the write
+    expect(ch.send('v1', touch('move', 1))).toBe('dropped');
+    expect(ch.counters('v1').droppedUnheld).toBe(1);
+  });
+
+  it('client up and cancel at a square size skip the transposed copy', () => {
+    ch = readyChannel();
+    ch.send('v1', touch('down', 0, 5, 5, 500, 500));
+    ch.send('v1', touch('down', 1, 5, 5, 500, 500));
+    sink.writes = [];
+    ch.send('v1', touch('up', 0, 5, 5, 500, 500));
+    ch.send('v1', touch('cancel', 1, 5, 5, 500, 500));
+    expect(touches(sink.writes[0]).map((m) => m.action)).toEqual([1]);
+    expect(touches(sink.writes[1]).map((m) => m.action)).toEqual([3, 1]);
   });
 
   it('down on held pointer writes UP first', () => {
