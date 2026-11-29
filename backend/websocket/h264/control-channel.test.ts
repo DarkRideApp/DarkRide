@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach } from 'vitest';
 import { ControlChannel, type ControlSink, type InputState, type InputStateReason } from './control-channel';
-import { serializeTouch, serializeScroll, serializeKeycode, serializeText, serializeSetClipboard } from './scrcpy-control';
+import { serializeTouch, serializeScroll, serializeKeycode, serializeText, serializeSetClipboard, serializeBackOrScreenOn } from './scrcpy-control';
 import type { InputEvent } from './input-events';
 
 class FakeSink implements ControlSink {
@@ -675,7 +675,7 @@ describe('ControlChannel held keys', () => {
     c.send('v1', key('down', 59, 1));
     c.detach('restart');
     const held = c.takeHeld();
-    expect(held.keys).toEqual([{ viewerId: 'v1', keycode: 59, metaState: 1 }]);
+    expect(held.keys).toEqual([{ viewerId: 'v1', kind: 'keycode', keycode: 59, metaState: 1 }]);
     const c2 = makeChannel();
     c2.restoreHeld(held);
     const s2 = new FakeSink();
@@ -690,6 +690,78 @@ describe('ControlChannel held keys', () => {
     sink.writes = [];
     c.restoreHeld({ pointers: [], keys: [{ viewerId: 'v1', keycode: 29, metaState: 0 }, { viewerId: 'v1', keycode: 30, metaState: 0 }], lastSize: null });
     expect(sink.writes).toEqual([keyUpBuf(29)]);
+  });
+
+  it('releaseViewer while ready leaves a keycode another viewer still holds', () => {
+    const c = readyChannel();
+    c.send('v1', key('down', 59));
+    c.send('v2', key('down', 59));
+    c.send('v1', key('down', 29));
+    sink.writes = [];
+    c.releaseViewer('v1');
+    expect(sink.writes).toEqual([keyUpBuf(29)]);
+    // v2's own release (or up) lifts it.
+    c.releaseViewer('v2');
+    expect(sink.writes).toEqual([keyUpBuf(29), keyUpBuf(59)]);
+  });
+
+  const back = (action: 'down' | 'up'): InputEvent => ({ kind: 'back-or-screen-on', action });
+  const backUp = serializeBackOrScreenOn(1);
+
+  it('a back-or-screen-on held across a pause is released on resume', () => {
+    const c = readyChannel();
+    c.send('v1', back('down'));
+    c.detach('restart');
+    const s2 = new FakeSink();
+    c.attach(s2);
+    c.setCaptureReady(true);
+    expect(s2.writes).toEqual([backUp]);
+    expect(c.counters('v1').stuckReleases).toBe(1);
+  });
+
+  it('a viewer leaving releases its back-or-screen-on (ready and paused)', () => {
+    const c = readyChannel();
+    c.send('v1', back('down'));
+    sink.writes = [];
+    c.releaseViewer('v1');
+    expect(sink.writes).toEqual([backUp]);
+
+    c.send('v2', back('down'));
+    c.setCaptureReady(false);
+    sink.writes = [];
+    c.releaseViewer('v2');
+    expect(sink.writes).toHaveLength(0);
+    c.setCaptureReady(true);
+    expect(sink.writes).toEqual([backUp]);
+  });
+
+  it('back-or-screen-on up is written under backpressure and clears it; no synthetic up follows', () => {
+    const c = readyChannel(10);
+    c.send('v1', back('down'));
+    sink.writableLength = 100;
+    expect(c.send('v1', back('up'))).toBe('sent');
+    expect(c.send('v1', back('down'))).toBe('dropped');
+    sink.writableLength = 0;
+    sink.writes = [];
+    c.releaseViewer('v1');
+    c.setCaptureReady(false);
+    c.setCaptureReady(true);
+    expect(sink.writes).toHaveLength(0);
+  });
+
+  it('back-or-screen-on and a keycode 4 key are tracked separately; takeHeld carries both', () => {
+    const c = readyChannel();
+    c.send('v1', back('down'));
+    c.send('v1', key('down', 4));
+    c.detach('restart');
+    const held = c.takeHeld();
+    expect(held.keys).toHaveLength(2);
+    const c2 = makeChannel();
+    c2.restoreHeld(held);
+    const s2 = new FakeSink();
+    c2.attach(s2);
+    c2.setCaptureReady(true);
+    expect(s2.writes).toEqual([backUp, keyUpBuf(4)]);
   });
 
   it('resetCounters zeroes a viewer\'s counters', () => {

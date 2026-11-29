@@ -84,10 +84,15 @@ export interface HeldPointer {
 
 export interface HeldKey {
   viewerId: string;
+  /** What is held: an INJECT_KEYCODE key, or BACK_OR_SCREEN_ON. Absent means 'keycode'. */
+  kind?: 'keycode' | 'back-or-screen-on';
+  /** The keycode; for back-or-screen-on it is KEYCODE_BACK (4), informational only. */
   keycode: number;
   /** metaState of the down, reused for the synthetic up. */
   metaState: number;
 }
+
+const KEYCODE_BACK = 4;
 
 /** Pointers and keys still down on the device, carried across a device-stream restart. */
 export interface HeldPointers {
@@ -134,7 +139,11 @@ function upPair(id: bigint, x: number, y: number, w: number, h: number, pressure
   return Buffer.concat([up, serializeTouch(ACTION_UP, id, clamp(x, h), clamp(y, w), h, w, pressure)]);
 }
 
-const keyUp = (k: HeldKey): Buffer => serializeKeycode(1, k.keycode, 0, k.metaState);
+/** Identity of a held key on the device (shared by every viewer). */
+const keyId = (k: HeldKey): string => (k.kind === 'back-or-screen-on' ? 'back' : `k${k.keycode}`);
+
+const keyUp = (k: HeldKey): Buffer =>
+  k.kind === 'back-or-screen-on' ? serializeBackOrScreenOn(1) : serializeKeycode(1, k.keycode, 0, k.metaState);
 
 export class ControlChannel {
   private readonly onStateChange: ControlChannelOptions['onStateChange'];
@@ -150,7 +159,7 @@ export class ControlChannel {
   private readonly held = new Map<string, HeldPointer>();
   /** Held pointers awaiting release on the next ready (departed viewers, restored pointers). */
   private queued: HeldPointer[] = [];
-  /** Held keys of present viewers, keyed by `${viewerId}\0${keycode}`. */
+  /** Held keys of present viewers, keyed by `${viewerId}\0${keyId}`. */
   private readonly heldKeys = new Map<string, HeldKey>();
   /** Held keys awaiting release on the next ready. */
   private queuedKeys: HeldKey[] = [];
@@ -231,17 +240,15 @@ export class ControlChannel {
         // Ups are never dropped for backpressure: a dropped up leaves the key down.
         if (congested && ev.action === 'down') return dropForBackpressure();
         sink.write(serializeKeycode(ev.action === 'down' ? 0 : 1, ev.keycode, ev.repeat, ev.metaState));
-        const key = `${viewerId}\0${ev.keycode}`;
-        if (ev.action === 'down') {
-          this.heldKeys.set(key, { viewerId, keycode: ev.keycode, metaState: ev.metaState });
-        } else {
-          this.heldKeys.delete(key);
-        }
+        this.trackKey(viewerId, ev.action, { viewerId, kind: 'keycode', keycode: ev.keycode, metaState: ev.metaState });
         return 'sent';
       }
       case 'back-or-screen-on':
+        // Tracked like a key: the up is never dropped for backpressure, and a
+        // held down is lifted on resume, release and stop.
         if (congested && ev.action === 'down') return dropForBackpressure();
         sink.write(serializeBackOrScreenOn(ev.action === 'down' ? 0 : 1));
+        this.trackKey(viewerId, ev.action, { viewerId, kind: 'back-or-screen-on', keycode: KEYCODE_BACK, metaState: 0 });
         return 'sent';
       case 'text':
         if (congested) return dropForBackpressure();
@@ -283,7 +290,13 @@ export class ControlChannel {
     this.slots.delete(viewerId);
     if (this._state === 'ready' && this.sink) {
       for (const p of mine) this.sink.write(this.syntheticUp(p));
-      for (const k of myKeys) this.sink.write(keyUp(k));
+      // A key another present viewer still holds stays down: its own up lifts it.
+      const done = new Set([...this.heldKeys.values()].map(keyId));
+      for (const k of myKeys) {
+        if (done.has(keyId(k))) continue;
+        done.add(keyId(k));
+        this.sink.write(keyUp(k));
+      }
     } else {
       this.queued.push(...mine);
       this.queuedKeys.push(...myKeys);
@@ -323,7 +336,7 @@ export class ControlChannel {
       const live = new Set([...this.held.values()].map((p) => p.scrcpyId));
       this.writeReleases(this.sink, restored, live);
       // A key a current viewer holds is lifted by that viewer's own up.
-      const liveKeys = new Set([...this.heldKeys.values()].map((k) => k.keycode));
+      const liveKeys = new Set([...this.heldKeys.values()].map(keyId));
       this.writeKeyReleases(this.sink, restoredKeys, liveKeys);
     } else {
       this.queued.push(...restored);
@@ -437,12 +450,18 @@ export class ControlChannel {
     this.writeKeyReleases(sink, keys, new Set());
   }
 
-  /** One INJECT_KEYCODE up per distinct keycode, skipping keycodes in `skip`. */
-  private writeKeyReleases(sink: ControlSink, keys: readonly HeldKey[], skip: Set<number>): void {
+  private trackKey(viewerId: string, action: 'down' | 'up', k: HeldKey): void {
+    const key = `${viewerId}\0${keyId(k)}`;
+    if (action === 'down') this.heldKeys.set(key, k);
+    else this.heldKeys.delete(key);
+  }
+
+  /** One synthetic up per distinct held key, skipping key ids in `skip`. */
+  private writeKeyReleases(sink: ControlSink, keys: readonly HeldKey[], skip: Set<string>): void {
     const done = new Set(skip);
     for (const k of keys) {
-      if (done.has(k.keycode)) continue;
-      done.add(k.keycode);
+      if (done.has(keyId(k))) continue;
+      done.add(keyId(k));
       sink.write(keyUp(k));
       this.countersFor(k.viewerId).stuckReleases++;
     }

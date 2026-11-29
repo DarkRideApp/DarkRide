@@ -1765,6 +1765,11 @@ function stopStream(deviceId: string, reason: StreamStopReason = 'stopped'): voi
   log(`keyframe-stats for ${deviceId}: received=${stream.keyframeStats.requestsReceived} sent=${stream.keyframeStats.requestsSent} coalesced=${stream.keyframeStats.requestsCoalesced}`);
 }
 
+/** True when nothing produces video for the stream any more (see endWithoutScrcpy). */
+function isDeadStream(stream: DeviceStream): boolean {
+  return stream.videoKind === 'none' && !stream.scrcpyProcess && !stream.pollTimer && !stream.minicapProcess;
+}
+
 /** Idle stop: 30 s after the last viewer leaves, if nobody came back. */
 function scheduleIdleStop(deviceId: string): void {
   setTimeout(() => {
@@ -1921,6 +1926,14 @@ export function registerLiveStreamEndpoints(deviceManager: DeviceManager, iosDev
     deviceManager.noteHumanInput(deviceId);
 
     let stream = activeStreams.get(deviceId);
+    // A stream left with no video (scrcpy closed with nobody watching, no
+    // poller, no minicap) would show the joiner a blank screen until the idle
+    // stop. Replace it with a fresh one instead.
+    if (stream && isDeadStream(stream)) {
+      log(`Stream for ${deviceId} has no video source — restarting it for the joining viewer`);
+      stopStream(deviceId, 'stopped');
+      stream = undefined;
+    }
     if (!stream) {
       try {
         // Guard against concurrent starts — if another viewer already

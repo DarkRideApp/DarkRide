@@ -659,19 +659,34 @@ describe('scrcpy lifecycle → input state', () => {
     expect(stream.pollTimer).toBeNull();
   });
 
-  it('close with no viewers sets videoKind so a joiner in the idle window is not told h264/scrcpy', async () => {
+  it('a viewer joining a dead stream (closed with no viewers) gets a fresh stream with video', async () => {
+    vi.useFakeTimers();
     const { stream, video } = liveScrcpyStream('d-idlejoin');
     stream.viewers.clear();
     attachScrcpyVideoCloseHandler('d-idlejoin', stream, video, PROPS as any, { relaunch: async () => true, kill: async () => {} });
     video.emit('close');
     expect(stream.videoKind).toBe('none');
+    __setStartStreamOverridesForTest({
+      getDeviceProperties: async () => ({ ...PROPS }),
+      tryStartMinicap: async () => false,
+      startMinitouch: async () => false,
+      tryStartScrcpy: async () => true,
+    });
     const ws = fakeWs();
     await handler('device-stream-start')({ deviceId: 'd-idlejoin', viewerId: 'late' }, ws);
-    const msgs = ws.msgs();
-    const i = msgs.findIndex((m: any) => m.type === 'device-stream-started');
-    expect(msgs[i]).toMatchObject({ video: 'none', input: 'none' });
-    expect(msgs[i].backend).not.toBe('scrcpy');
-    expect(msgs[i + 1]).toMatchObject({ state: 'unavailable', reason: 'stopped' });
+    const fresh: any = activeStreams.get('d-idlejoin');
+    expect(fresh).not.toBe(stream);
+    expect(fresh.viewers.get('late')).toBe(ws);
+    expect(ws.ofType('device-stream-stopped')).toHaveLength(0); // the dead stream had no viewers
+    expect(ws.ofType('device-stream-started')[0]).toMatchObject({ backend: 'scrcpy', video: 'h264', input: 'scrcpy' });
+    vi.clearAllTimers();
+  });
+
+  it('a stream that still has a video source is joined, not replaced', async () => {
+    const stream = seedStream('d-alive', { videoKind: 'jpeg', pollTimer: setInterval(() => {}, 60_000) });
+    const ws = fakeWs();
+    await handler('device-stream-start')({ deviceId: 'd-alive', viewerId: 'v1' }, ws);
+    expect(activeStreams.get('d-alive')).toBe(stream);
   });
 
   it('a late exit from a previous run is ignored', () => {
@@ -802,6 +817,18 @@ describe('stopStream and device-stream-restart', () => {
     expect(ctrl.writes[1][1]).toBe(1); // up
     expect(ctrl.writes[1].readInt32BE(2)).toBe(59);
     expect(ctrl.writes[1].readInt32BE(10)).toBe(1);
+    expect(ctrl.end).toHaveBeenCalled();
+  });
+
+  it('stopStream while ready lifts a held back-or-screen-on', () => {
+    const stream = seedStream('d-stopback');
+    const ctrl = makeReady(stream);
+    const ws = fakeWs();
+    stream.viewers.set('v1', ws);
+    input({ deviceId: 'd-stopback', viewerId: 'v1', events: [{ kind: 'back-or-screen-on', action: 'down' }] }, ws);
+    stopStream('d-stopback');
+    expect(ctrl.writes).toHaveLength(2);
+    expect([...ctrl.writes[1]]).toEqual([4, 1]); // BACK_OR_SCREEN_ON up
     expect(ctrl.end).toHaveBeenCalled();
   });
 
