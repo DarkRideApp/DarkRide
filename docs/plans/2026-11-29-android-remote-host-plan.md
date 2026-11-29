@@ -57,7 +57,7 @@ Host → client (JSON text; clients must ignore unknown `type`s and unknown fiel
 ```jsonc
 { "type": "startup-progress", "phase": "...", "message": "..." }                           // existing, first message
 { "type": "device-stream-started", "deviceId", "banner", "liveVideo", "backend": "scrcpy"|"minicap"|"polling"|"wda-polling", "video": "h264"|"jpeg"|"none", "input": "scrcpy"|"legacy"|"none", "screenWidth", "screenHeight" }
-{ "type": "device-input-state", "deviceId", "state": "ready"|"paused"|"unavailable", "reason": "restart"|"starting"|"backend-minicap"|"backend-polling"|"fallback-polling"|"no-control-socket"|"stopped"|"no-stream"|null }
+{ "type": "device-input-state", "deviceId", "state": "ready"|"paused"|"unavailable", "reason": "restart"|"starting"|"backend-wda"|"backend-minicap"|"backend-polling"|"fallback-polling"|"no-control-socket"|"stopped"|"no-stream"|null }
 { "type": "device-stream-stopped", "deviceId", "reason": "device-offline"|"restarted"|"idle"|"stopped" }
 { "type": "video-reset", "deviceId", "reason": "congestion"|"manual", "newBitrate" }      // existing
 { "type": "video-config-change", ... }                                                      // existing
@@ -65,7 +65,7 @@ Host → client (JSON text; clients must ignore unknown `type`s and unknown fiel
 { "type": "error", "error": "<text>", ... }                                                 // existing; "Insufficient scope" carries required/missing
 ```
 
-`device-input-state` is the authority for enabling input; `started.input` is a hint. It is sent after every `device-stream-started` and on every change. Binary frames (wire v2) may arrive before `device-stream-started` (cached CONFIG is sent on join). frameIds start at 1 per viewer, wrap `0xFFFFFFFF → 1`, and restart at 1 after every scrcpy restart.
+`device-input-state` is the authority for enabling input; `started.input` is a hint. It is sent after every `device-stream-started` and on every change. Binary frames (wire v2) may arrive before `device-stream-started` (cached CONFIG is sent on join). frameIds start at 1 per viewer, wrap `0xFFFFFFFF → 1`, and may restart at 1 after a scrcpy restart; clients treat a large backward jump as a reset. iOS streams send `device-input-state {unavailable, backend-wda}`.
 
 Clock: `offset = hostNow − (t0 + t1)/2`; host→display latency = `displayedAtClient + offset − frameSentAtHost`.
 
@@ -177,7 +177,7 @@ export const MAX_CLIPBOARD_BYTES = 65536;
 
 ```ts
 export type InputState = 'ready' | 'paused' | 'unavailable';
-export type InputStateReason = 'restart'|'starting'|'backend-minicap'|'backend-polling'|'fallback-polling'|'no-control-socket'|'stopped'|'no-stream';
+export type InputStateReason = 'restart'|'starting'|'backend-wda'|'backend-minicap'|'backend-polling'|'fallback-polling'|'no-control-socket'|'stopped'|'no-stream';
 export interface ControlSink { write(buf: Buffer): boolean; readonly writableLength: number; }   // net.Socket satisfies this
 export interface ViewerCounters { events: number; rejected: number; droppedPaused: number; droppedUnheld: number; droppedBackpressure: number; stuckReleases: number; firstInputAt: number | null; }
 export class ControlChannel {
@@ -201,10 +201,11 @@ Rules:
 - `ready` ⇔ sink attached ∧ captureReady. On entering `ready`, before emitting the state change, write UP for every held pointer (counted as `stuckReleases`). Initial state `unavailable` / `starting`.
 - Pointer namespacing: scrcpy id = `BigInt(slot * 16 + pointerId)`; `slot` assigned per viewer on its first touch (lowest free, ≥ 0), freed by `releaseViewer`.
 - `lastSize`: the `w,h` of the most recent positional event from any viewer. Every synthetic UP (resume, `releaseViewer`, cancel follow-up, down-on-held) uses `lastSize` with the pointer's last x,y clamped into it.
-- `down` for an already-held (viewer, pointerId) writes UP for it first. `move`/`up`/`cancel` for a pointer not held → dropped, `droppedUnheld++`.
+- `down` for an already-held (viewer, pointerId) writes the synthetic UP and the DOWN as one concatenated write. `move`/`up`/`cancel` for a pointer not held → dropped, `droppedUnheld++`.
 - `cancel` → one `write` of `serializeTouch(3,…) ‖ serializeTouch(1,…)` (CANCEL then UP, concatenated), then removed from held.
 - Each event is exactly one `sink.write` (whole message, never split).
-- If `sink.writableLength > maxBuffered` → drop, `droppedBackpressure++`.
+- If `sink.writableLength > maxBuffered`: drop only `move`, `scroll` and `down` (a dropped `down` is not recorded as held), `droppedBackpressure++`. `up`, `cancel`, synthetic UPs and key `up` are always written.
+- Every synthetic UP is one write of UP at `lastSize` concatenated with UP at the transposed size `(h, w)`, x,y clamped into each (scrcpy ignores the one whose size does not match the current video).
 
 - [ ] **Step 1: Failing tests** with a fake sink (records buffers, settable `writableLength`):
   - `starts unavailable with reason starting`
@@ -213,14 +214,17 @@ Rules:
   - `each event is exactly one sink.write of the serialized message`
   - `two viewers same pointerId map to distinct scrcpy ids`
   - `resume releases held pointers once capture is ready` — down(v1,p0) → detach('restart') → attach(new) → setCaptureReady(true): first write on new sink is UP for that id; `stuckReleases` = 1; then state change `ready`
-  - `release uses lastSize after a size change` — down at 450x900, move at 900x450 (rotation), releaseViewer → UP carries w=900,h=450
+  - `release uses lastSize after a size change` — down at 450x900, move at 900x450 (rotation), releaseViewer → first UP carries w=900,h=450, second UP w=450,h=900
   - `cancel writes CANCEL then UP and clears held` — one write, 64 bytes, actions 3 then 1
   - `down on held pointer writes UP first`
   - `move for unheld pointer is dropped and counted`
   - `viewer removal releases its pointers` (two UPs, slot reused by next viewer)
   - `releaseViewer while paused → UP on next ready`
   - `sendResetVideo writes 0x11 only when attached and capture ready`
-  - `backpressure over maxBuffered drops and counts`
+  - `backpressure over maxBuffered drops moves and downs and counts`
+  - `backpressure never drops up/cancel`
+  - `synthetic release also covers the transposed size`
+  - `restoreHeld after ready releases immediately`
   - `takeHeld/restoreHeld moves held pointers to a new channel, released on its first ready`
 - [ ] **Step 2:** Run → FAIL. **Step 3:** Implement. **Step 4:** PASS.
 - [ ] **Step 5:** Commit `feat(stream): per-device scrcpy control channel with pointer tracking`.
@@ -259,7 +263,7 @@ Rules:
 
 **Interfaces:**
 - Consumes: Tasks 1–4.
-- Produces: the Wire contract; exported test seams `buildScrcpyServerArgs`, `attachScrcpyControlSocket`, `triggerStreamResetForTest`, `__activeStreamsForTest`.
+- Produces: the Wire contract; exported test seams `buildScrcpyServerArgs`, `attachScrcpyControlSocket`, `attachScrcpyVideoCloseHandler`, `createKeyframeCoordinator`, `triggerStreamResetForTest`.
 
 Refactors (do first, behaviour-neutral, existing tests stay green):
 - Extract `export function buildScrcpyServerArgs(o: { version: string; maxSize: number; maxFps: number; bitrate: number; iframeIntervalS: number }): string[]` from the inline spawn args in `tryStartScrcpy`, and add `'clipboard_autosync=false'`.
@@ -270,12 +274,19 @@ Lifecycle wiring (exact sites):
 - `attachScrcpyH264Pipeline`: `controlChannel.setCaptureReady(false)` where `captureReady` resets; `setCaptureReady(true)` where it flips true on the first H.264 chunk.
 - `triggerStreamReset`: `controlChannel.detach('restart')` next to the control-socket destroy.
 - scrcpy unexpected-exit auto-restart branch: `detach('restart')`.
-- Terminal outcomes → `markUnavailable(reason)`: control connect failure (`'no-control-socket'`); relaunch returning `ok === false` (route it into the existing catch/fallback path, then `'fallback-polling'`); the "giving up" and "not restarting" branches (`'fallback-polling'`); `startPollingFallback` (`'fallback-polling'`); `startDeviceStream` when minicap wins (`'backend-minicap'`) or polling wins (`'backend-polling'`); `stopStream` (`'stopped'`).
-- `videoKind`: set in `startDeviceStream` (`'h264'` scrcpy, `'jpeg'` minicap/polling), changed only by fallback to polling. `device-stream-started` at all four sites (iOS start, Android start, iOS restart, Android restart) adds `video` and `input` derived from `videoKind` (`h264`→`scrcpy`, `jpeg`→`legacy`, iOS → `none`/`none`), and is immediately followed by `device-input-state` (current state + reason) to that socket.
-- Keyframe coordinator write path and the pre-emptive touch-down keyframe in `device-touch` call `controlChannel.sendResetVideo()`.
+- Input-state on death/fallback (replaces any inference from `intentionalRestart`):
+  - `startPollingFallback` never changes input state (polling after an unexpected death is interim; the next scrcpy run clears it).
+  - `attachScrcpyExitHandler` first returns if `activeStreams.get(deviceId) !== stream`; it nulls `stream.scrcpyProcess` and leaves the channel alone.
+  - In the scrcpy video-socket close handler, add a final `else` (reached when the exit handler already nulled `scrcpyProcess` and the stream is still active): `markUnavailable('fallback-polling')`, `videoKind = 'jpeg'`.
+  - Also `markUnavailable`: giving-up branch (`'fallback-polling'`); not-restarting branch (`'stopped'` when there are no viewers, else `'fallback-polling'`); both relaunch sites on `!ok` or throw (`'fallback-polling'`, and start polling when viewers > 0); control connect failure (`'no-control-socket'`); `startDeviceStream` when minicap wins (`'backend-minicap'`) or polling wins (`'backend-polling'`); `stopStream` (`'stopped'`).
+  - Every `markUnavailable` site first nulls `stream.scrcpyControlSocket`. `ControlChannel.detach()` is a no-op in `unavailable`. `markUnavailable` keeps held pointers (released on the next ready). `unavailable` lasts until the next `attach()`. Each successful `tryStartScrcpy` sets `videoKind = 'h264'`.
+  - Tests for both event orders: `exit then close ends unavailable/fallback-polling`, `close then exit ends unavailable/fallback-polling`.
+- `videoKind`: set in `startDeviceStream` (`'h264'` scrcpy, `'jpeg'` minicap/polling), changed only by fallback to polling. `device-stream-started` at all four sites (iOS start, Android start, iOS restart, Android restart) derives `backend` (`h264`→`scrcpy`; `jpeg`→`minicap` if `minicapProcess` else `polling`; iOS `wda-polling`), `video` and `input` (`h264`→`scrcpy`, `jpeg`→`legacy`, iOS `none`/`none`) from `videoKind`, and is immediately followed by `device-input-state` (current state + reason) to that socket.
+- Only the keyframe coordinator's write callback (built in `startDeviceStream`) calls `controlChannel.sendResetVideo()`; `device-touch` keeps calling `keyframeCoordinator.request()` (its rate limit still applies). Extract it as `export function createKeyframeCoordinator(stream: DeviceStream)`.
 - `onStateChange` → send `device-input-state` to every viewer socket of that stream.
-- `stopStream(deviceId, reason: 'device-offline'|'restarted'|'idle'|'stopped' = 'stopped')`: first send `device-stream-stopped` to every viewer socket; if the channel is ready and holds pointers, release them and `end()` the control socket instead of `destroy()`. `onDeviceOffline` passes `'device-offline'`; the 30 s idle stop passes `'idle'`.
-- `device-stream-restart`: `const held = old.controlChannel.takeHeld()` before `stopStream(…, 'restarted')`; `new.controlChannel.restoreHeld(held)`; re-add every other viewer (viewers map, broadcaster, close handler) and send each `device-stream-started` + `device-input-state`.
+- `stopStream(deviceId, reason: 'device-offline'|'restarted'|'idle'|'stopped' = 'stopped')`: first send `device-stream-stopped` to every viewer socket; if the channel is ready and holds pointers, write their UPs, `end()` the control socket instead of `destroy()`, and defer the scrcpy kill/`pkill` until the socket's `finish` event or 100 ms, whichever is first. The existing `device-stream-stopped` replies to a client's own stop gain `reason: 'stopped'`. `onDeviceOffline` passes `'device-offline'`; the 30 s idle stop passes `'idle'`.
+- `device-stream-restart`: if the old channel is `ready`, `stopStream` releases held pointers on the old socket (above) and nothing is carried; only when it is `paused`, `const held = old.controlChannel.takeHeld()` before `stopStream(…, 'restarted')` and `new.controlChannel.restoreHeld(held)` after (if the new channel is already `ready`, `restoreHeld` writes the UPs at once); re-add every other viewer (viewers map, broadcaster, close handler) and send each `device-stream-started` + `device-input-state`.
+- `device-stream-stop`: `controlChannel.releaseViewer(viewerId)` (and log `input-summary`) before removing the viewer; with no viewerId, release every viewer bound to that socket. Test: `stream stop releases the viewer's held pointers`.
 - `device-stream-start`: if `viewerId` is already bound to a different socket in `stream.viewers` → `controlChannel.releaseViewer(viewerId)` and rebind. Close handlers release (and log `input-summary`) only for viewerIds whose bound socket is the closing socket.
 
 `device-input` handler (`requires: ['core.devices:manage']`, synchronous):
@@ -288,7 +299,9 @@ Lifecycle wiring (exact sites):
 
 `time-sync` handler: reply `{type:'time-sync', t0, hostNow: Date.now()}`; ignore non-finite `t0`.
 
-Tests use `registerLiveStreamEndpoints(fakeDm)` with `fakeDm = { onDeviceOffline(){}, recordInteraction(){}, noteHumanInput: vi.fn(), getDeviceStatus: async () => ({ platform: 'android' }) }`, look handlers up with `getWebsocketHandler('device-input')` (pattern: `host-shell-handlers.test.ts`), and seed streams through `__activeStreamsForTest()` instead of starting real ones (no adb).
+Test seams: export `attachScrcpyVideoCloseHandler(deviceId, stream, socket, props, deps = { relaunch: tryStartScrcpy, kill: killDeviceProcess })` (the close/relaunch closure from `tryStartScrcpy`) and `createKeyframeCoordinator`; route the relaunch through `_startStreamOverrides?.tryStartScrcpy ?? tryStartScrcpy`. `activeStreams` is already exported; seed it directly. The `device-stream-restart` test uses `__setStartStreamOverridesForTest` with fake timers.
+
+Tests use `registerLiveStreamEndpoints(fakeDm)` with `fakeDm = { onDeviceOffline(){}, recordInteraction(){}, noteHumanInput: vi.fn(), getDeviceStatus: async () => ({ platform: 'android' }) }`, look handlers up with `getWebsocketHandler('device-input')` (pattern: `host-shell-handlers.test.ts`), and seed `activeStreams` directly instead of starting real ones (no adb).
 
 - [ ] **Step 1: Failing tests:**
   - `buildScrcpyServerArgs includes control=true and clipboard_autosync=false`
@@ -323,7 +336,7 @@ Tests use `registerLiveStreamEndpoints(fakeDm)` with `fakeDm = { onDeviceOffline
 - Modify: `backend/auth/middleware.ts` — Path 1 and Path 1.5 call `authenticateBearer`; responses, status codes and `lastUsedAt` throttling unchanged; `AuthUser` interface moves to `bearer.ts` and is re-exported.
 - Modify: `backend/websocket/index.ts` — upgrade auth: cookie first, else `Authorization` bearer; bearer sockets: `setInterval(revalidate, opts.bearerRevalidateMs ?? 60_000)` closing `4001`, cleared on close; heartbeat for all sockets: `ping` every `opts.heartbeatMs ?? 10_000`, `terminate()` after 2 missed pongs; broadcast filter + subscribe guard for bearer sockets.
 - Modify: `backend/api/auth.ts` — `GET /v1/auth/me` adds `effectiveScopes`.
-- Modify: `backend/api/traffic.ts:159-162` — the four `registerFilteredChannel(...)` calls (`traffic-entry`, `traffic-request-started`, `ws-frame`, `ws-connection-closed`) pass `{ requires: ['core.traffic:read'] }` (the option already exists in `backend/websocket/channel-registry.ts`; confirm `__ws:subscribe` enforces it, and enforce it if not).
+- Modify: `backend/api/traffic.ts:159-162` — the four `registerFilteredChannel(...)` calls (`traffic-entry`, `traffic-request-started`, `ws-frame`, `ws-connection-closed`) pass `{ requires: ['core.traffic:read'] }` (the option exists in `backend/websocket/channel-registry.ts` and `__ws:subscribe` already enforces it).
 - Modify: `backend/websocket/live-stream.ts` — `device-stream-set-tier` requires `core.devices:manage`.
 - Test: `backend/auth/bearer.test.ts`, new `backend/websocket/ws-auth.test.ts`; existing `middleware.test.ts` must stay green unchanged.
 - Docs: `docs/ARCHITECTURE.md` auth section; `docs/api.md` (API keys: WS bearer use, the companion app needs `core.devices:read` + `core.devices:manage`, re-validation, heartbeat).
@@ -332,15 +345,19 @@ Tests use `registerLiveStreamEndpoints(fakeDm)` with `fakeDm = { onDeviceOffline
 - Produces:
 
 ```ts
-export interface AuthUser { userId: number; username: string; via: 'session' | 'apikey' | 'oauth'; apiKeyId?: number; oauthTokenId?: number; sessionId?: string; effectiveScopes: Set<string> }
+export interface AuthUser { userId: number; username: string; via: 'session' | 'apikey' | 'oauth'; apiKeyId?: number; oauthTokenId?: number; sessionId?: string; csrfToken?: string; effectiveScopes: Set<string> }  // copy every field of the existing middleware AuthUser
 export type BearerResult =
   | { ok: true; authUser: AuthUser }
   | { ok: false; error: 'Invalid API key' | 'API key expired' | 'API key owner is disabled' | 'Authentication required' };
 export function authenticateBearer(db: AppDatabase, authorizationHeader: string | undefined): BearerResult | null; // null = not a bearer header we handle; performs the throttled lastUsedAt update
-export const BEARER_BROADCAST_ALLOW: ReadonlySet<string>; // 'startup-progress','device-stream-started','device-stream-stopped','device-input-state','video-reset','video-config-change','time-sync','error','device-status','busy-timeout-warning','system:restarting', plus every response type of an action the socket itself sent
+export const BEARER_BROADCAST_ALLOW: ReadonlySet<string>; // 'startup-progress','device-stream-started','device-stream-stopped','device-input-state','video-reset','video-config-change','time-sync','error','device-status','busy-timeout-warning','system:restarting'
 ```
 
-Broadcast filter: messages to a bearer socket whose `type` is not in `BEARER_BROADCAST_ALLOW` are not delivered, unless sent as a direct reply to that socket's own request (route the filter only through `broadcastToAll` / channel fan-out, not direct `socket.send` replies). `__ws:subscribe` to a channel whose `requires` the socket's scopes don't satisfy → `{type:'error', error:'Insufficient scope'}`, not subscribed (applies to cookie sockets too).
+Bearer socket rules (`via` apikey or oauth):
+- `broadcastToAll` delivers to a bearer socket only if the type is in `BEARER_BROADCAST_ALLOW`, or is a filtered channel the socket subscribed to. Direct `socket.send` replies are not filtered.
+- Actions: a bearer socket may call only actions that declare a non-empty `requires` (checked as today), plus `time-sync`, `__ws:subscribe`, `__ws:unsubscribe` and `restapi` (which runs the HTTP endpoint's own scope check). Anything else → `{type:'error', error:'Insufficient scope'}`.
+- `__ws:subscribe`: already enforces `requires` silently (`index.ts`); keep it silent. Additionally deny bearer sockets any channel whose `requires` is empty.
+- Heartbeat and re-validation intervals are `unref()`'d and cleared on both `close` and `error`.
 
 - [ ] **Step 1: Failing tests:**
   - bearer: valid PAT → scopes = key ∩ user, `via apikey`, `apiKeyId`; revoked → `Invalid API key`; expired → `API key expired`; disabled owner; valid OAuth → `oauthTokenId` set, `mcp` scope expansion unchanged; `Bearer foo` → null; `lastUsedAt` updated at most once per 60 s
@@ -352,7 +369,9 @@ Broadcast filter: messages to a bearer socket whose `type` is not in `BEARER_BRO
     - `cookie sockets are not re-validated`
     - `socket that stops answering pings is terminated` (client with `autoPong: false`)
     - `bearer socket does not receive unlisted broadcast types`
-    - `bearer socket cannot subscribe to traffic-entry without the traffic scope`
+    - `bearer socket cannot subscribe to traffic-entry without the traffic scope` (asserts `subscriptions.has('traffic-entry') === false` and no delivery; no error reply)
+    - `bearer socket cannot livelog/subscribe`
+    - `bearer socket with core.traffic:read receives subscribed traffic-entry`
   - `/v1/auth/me returns effectiveScopes of the key for bearer callers`
   - `device-stream-set-tier with read-only scope is refused`
 - [ ] **Step 2:** Run → FAIL. **Step 3:** Implement. **Step 4:** PASS; `npm test` green.
@@ -364,5 +383,5 @@ Broadcast filter: messages to a bearer socket whose `type` is not in `BEARER_BRO
 - Modify: `CHANGELOG.md` (Unreleased: `device-input`; `/ws` bearer auth + heartbeat; busy reason; `device-stream-stopped`; `set-tier` now needs `core.devices:manage`; bearer broadcast filter; traffic channels now require the traffic scope)
 
 - [ ] **Step 1:** `npm test && npm run lint` → green.
-- [ ] **Step 2:** On-device smoke on a dev host with one Android 13+ scrcpy device (needs the human's OK if the only such host is production). A throwaway `ws` client (not committed) with a PAT: start stream; `touch down/up` at centre; with Developer options → Pointer location on, a `cancel` then a tap shows one pointer; `text` "hello" into a focused field; `clipboard` "héllo👋" with paste into the same field; tier change mid-drag → after resume, Pointer location shows no stuck pointer. Paste the `input-summary` lines into the PR body.
+- [ ] **Step 2:** On-device smoke on a dev host with one Android 13+ scrcpy device (needs the human's OK if the only such host is production). A throwaway `ws` client (not committed) with a PAT: start stream; `touch down/up` at centre; with Developer options → Pointer location on, a `cancel` then a tap shows one pointer; `text` "hello" into a focused field; `clipboard` "héllo👋" with paste into the same field; tier change mid-drag and mid two-finger pinch → after resume, Pointer location shows no stuck pointer. Paste the `input-summary` lines into the PR body.
 - [ ] **Step 3:** Commit `docs: changelog for device-input and WS bearer auth`.
