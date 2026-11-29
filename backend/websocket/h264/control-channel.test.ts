@@ -604,3 +604,99 @@ describe('ControlChannel', () => {
     expect(snap.events).toBe(0);
   });
 });
+
+describe('ControlChannel held keys', () => {
+  const key = (action: 'down' | 'up', keycode: number, metaState = 0): InputEvent =>
+    ({ kind: 'key', action, keycode, repeat: 0, metaState });
+  const keyUpBuf = (keycode: number, metaState = 0) => serializeKeycode(1, keycode, 0, metaState);
+
+  it('a key held across a pause is released on resume', () => {
+    const c = readyChannel();
+    c.send('v1', key('down', 59, 1));
+    c.detach('restart');
+    const s2 = new FakeSink();
+    c.attach(s2);
+    expect(s2.writes).toHaveLength(0);
+    c.setCaptureReady(true);
+    expect(c.state).toBe('ready');
+    expect(s2.writes).toEqual([keyUpBuf(59, 1)]);
+    expect(c.counters('v1').stuckReleases).toBe(1);
+    // Released once only.
+    c.setCaptureReady(false);
+    c.setCaptureReady(true);
+    expect(s2.writes).toHaveLength(1);
+  });
+
+  it('a viewer leaving releases its keys (now when ready)', () => {
+    const c = readyChannel();
+    c.send('v1', key('down', 29));
+    c.send('v2', key('down', 30));
+    sink.writes = [];
+    c.releaseViewer('v1');
+    expect(sink.writes).toEqual([keyUpBuf(29)]);
+  });
+
+  it('a viewer leaving while paused has its keys released on the next ready', () => {
+    const c = readyChannel();
+    c.send('v1', key('down', 29));
+    c.setCaptureReady(false);
+    sink.writes = [];
+    c.releaseViewer('v1');
+    expect(sink.writes).toHaveLength(0);
+    c.setCaptureReady(true);
+    expect(sink.writes).toEqual([keyUpBuf(29)]);
+  });
+
+  it('a key up removes the key; no synthetic up follows', () => {
+    const c = readyChannel();
+    c.send('v1', key('down', 29));
+    c.send('v1', key('up', 29));
+    sink.writes = [];
+    c.releaseViewer('v1');
+    c.setCaptureReady(false);
+    c.setCaptureReady(true);
+    expect(sink.writes).toHaveLength(0);
+  });
+
+  it('a key up is written under backpressure and removes the key; a dropped down is not tracked', () => {
+    const c = readyChannel(10);
+    c.send('v1', key('down', 29));
+    sink.writableLength = 100;
+    expect(c.send('v1', key('up', 29))).toBe('sent');
+    expect(c.send('v1', key('down', 30))).toBe('dropped');
+    sink.writableLength = 0;
+    sink.writes = [];
+    c.releaseViewer('v1');
+    expect(sink.writes).toHaveLength(0);
+  });
+
+  it('takeHeld/restoreHeld carries keys to a new channel, released on its ready', () => {
+    const c = readyChannel();
+    c.send('v1', key('down', 59, 1));
+    c.detach('restart');
+    const held = c.takeHeld();
+    expect(held.keys).toEqual([{ viewerId: 'v1', keycode: 59, metaState: 1 }]);
+    const c2 = makeChannel();
+    c2.restoreHeld(held);
+    const s2 = new FakeSink();
+    c2.attach(s2);
+    c2.setCaptureReady(true);
+    expect(s2.writes).toEqual([keyUpBuf(59, 1)]);
+  });
+
+  it('restoreHeld into a ready channel writes key ups at once, skipping keys a current viewer holds', () => {
+    const c = readyChannel();
+    c.send('v2', key('down', 30));
+    sink.writes = [];
+    c.restoreHeld({ pointers: [], keys: [{ viewerId: 'v1', keycode: 29, metaState: 0 }, { viewerId: 'v1', keycode: 30, metaState: 0 }], lastSize: null });
+    expect(sink.writes).toEqual([keyUpBuf(29)]);
+  });
+
+  it('resetCounters zeroes a viewer\'s counters', () => {
+    const c = readyChannel();
+    c.send('v1', key('down', 29));
+    c.resetCounters('v1');
+    expect(c.counters('v1').events).toBe(0);
+    expect(c.counters('v1').firstInputAt).toBeNull();
+  });
+});

@@ -21,6 +21,10 @@
  *  - before the first video frame there is no display mapping, so input is
  *    only 'ready' once a sink is attached AND capture has produced a frame.
  *
+ * Keys get the same guarantee: every key a viewer holds down is lifted by
+ * the viewer's own key up, or by a synthetic INJECT_KEYCODE up (with the
+ * metaState of its down) when the viewer leaves or input is next ready.
+ *
  * Every event is written as exactly one sink.write, so a message is never
  * split across writes.
  */
@@ -50,8 +54,9 @@ export interface ControlSink {
  *  - events: every send() call for the viewer, whatever its outcome;
  *    the dropped* counters are subsets of it.
  *  - rejected: events that failed validation upstream (noteRejected).
- *  - stuckReleases: synthetic UPs written for this viewer's pointers when
- *    input became ready again (resume, or restoreHeld into a ready channel).
+ *  - stuckReleases: synthetic UPs written for this viewer's pointers and
+ *    keys when input became ready again (resume, or restoreHeld into a ready
+ *    channel).
  *    Releases done by releaseViewer while ready are not counted here.
  *  - firstInputAt: Date.now() of the first send() call, or null.
  * Counters survive releaseViewer so they can be read after a viewer leaves.
@@ -77,9 +82,18 @@ export interface HeldPointer {
   h: number;
 }
 
-/** Pointers still down on the device, carried across a device-stream restart. */
+export interface HeldKey {
+  viewerId: string;
+  keycode: number;
+  /** metaState of the down, reused for the synthetic up. */
+  metaState: number;
+}
+
+/** Pointers and keys still down on the device, carried across a device-stream restart. */
 export interface HeldPointers {
   pointers: readonly HeldPointer[];
+  /** Absent in older snapshots; treated as none. */
+  keys?: readonly HeldKey[];
   lastSize: { w: number; h: number } | null;
 }
 
@@ -120,6 +134,8 @@ function upPair(id: bigint, x: number, y: number, w: number, h: number, pressure
   return Buffer.concat([up, serializeTouch(ACTION_UP, id, clamp(x, h), clamp(y, w), h, w, pressure)]);
 }
 
+const keyUp = (k: HeldKey): Buffer => serializeKeycode(1, k.keycode, 0, k.metaState);
+
 export class ControlChannel {
   private readonly onStateChange: ControlChannelOptions['onStateChange'];
   private readonly maxBuffered: number;
@@ -134,6 +150,10 @@ export class ControlChannel {
   private readonly held = new Map<string, HeldPointer>();
   /** Held pointers awaiting release on the next ready (departed viewers, restored pointers). */
   private queued: HeldPointer[] = [];
+  /** Held keys of present viewers, keyed by `${viewerId}\0${keycode}`. */
+  private readonly heldKeys = new Map<string, HeldKey>();
+  /** Held keys awaiting release on the next ready. */
+  private queuedKeys: HeldKey[] = [];
   private readonly slots = new Map<string, number>();
   private readonly viewerCounters = new Map<string, ViewerCounters>();
 
@@ -207,10 +227,18 @@ export class ControlChannel {
         sink.write(serializeScroll(ev.x, ev.y, ev.w, ev.h, ev.hscroll, ev.vscroll));
         this.lastSize = { w: ev.w, h: ev.h };
         return 'sent';
-      case 'key':
+      case 'key': {
+        // Ups are never dropped for backpressure: a dropped up leaves the key down.
         if (congested && ev.action === 'down') return dropForBackpressure();
         sink.write(serializeKeycode(ev.action === 'down' ? 0 : 1, ev.keycode, ev.repeat, ev.metaState));
+        const key = `${viewerId}\0${ev.keycode}`;
+        if (ev.action === 'down') {
+          this.heldKeys.set(key, { viewerId, keycode: ev.keycode, metaState: ev.metaState });
+        } else {
+          this.heldKeys.delete(key);
+        }
         return 'sent';
+      }
       case 'back-or-screen-on':
         if (congested && ev.action === 'down') return dropForBackpressure();
         sink.write(serializeBackOrScreenOn(ev.action === 'down' ? 0 : 1));
@@ -234,8 +262,8 @@ export class ControlChannel {
   }
 
   /**
-   * Lifts every pointer the viewer holds (now if ready, otherwise on the next
-   * ready) and frees its slot immediately.
+   * Lifts every pointer and key the viewer holds (now if ready, otherwise on
+   * the next ready) and frees its slot immediately.
    */
   releaseViewer(viewerId: string): void {
     const mine: HeldPointer[] = [];
@@ -245,20 +273,40 @@ export class ControlChannel {
         this.held.delete(key);
       }
     }
+    const myKeys: HeldKey[] = [];
+    for (const [key, k] of this.heldKeys) {
+      if (k.viewerId === viewerId) {
+        myKeys.push(k);
+        this.heldKeys.delete(key);
+      }
+    }
     this.slots.delete(viewerId);
     if (this._state === 'ready' && this.sink) {
       for (const p of mine) this.sink.write(this.syntheticUp(p));
+      for (const k of myKeys) this.sink.write(keyUp(k));
     } else {
       this.queued.push(...mine);
+      this.queuedKeys.push(...myKeys);
     }
   }
 
-  /** Removes and returns every pointer this channel still has to release. */
+  /** Removes and returns every pointer and key this channel still has to release. */
   takeHeld(): HeldPointers {
     const pointers = [...this.queued, ...this.held.values()];
+    const keys = [...this.queuedKeys, ...this.heldKeys.values()];
     this.held.clear();
     this.queued = [];
-    return { pointers, lastSize: this.lastSize };
+    this.heldKeys.clear();
+    this.queuedKeys = [];
+    return { pointers, keys, lastSize: this.lastSize };
+  }
+
+  /**
+   * Starts a fresh counter set for the viewer (e.g. when its viewerId moves
+   * to a new socket), so a later summary covers only the new binding.
+   */
+  resetCounters(viewerId: string): void {
+    this.viewerCounters.delete(viewerId);
   }
 
   /**
@@ -270,11 +318,16 @@ export class ControlChannel {
   restoreHeld(h: HeldPointers): void {
     if (this.lastSize === null && h.lastSize !== null) this.lastSize = { ...h.lastSize };
     const restored = h.pointers.map((p) => ({ ...p }));
+    const restoredKeys = (h.keys ?? []).map((k) => ({ ...k }));
     if (this._state === 'ready' && this.sink) {
       const live = new Set([...this.held.values()].map((p) => p.scrcpyId));
       this.writeReleases(this.sink, restored, live);
+      // A key a current viewer holds is lifted by that viewer's own up.
+      const liveKeys = new Set([...this.heldKeys.values()].map((k) => k.keycode));
+      this.writeKeyReleases(this.sink, restoredKeys, liveKeys);
     } else {
       this.queued.push(...restored);
+      this.queuedKeys.push(...restoredKeys);
     }
   }
 
@@ -375,9 +428,24 @@ export class ControlChannel {
     const sink = this.sink;
     if (!sink) return;
     const all = [...this.queued, ...this.held.values()];
+    const keys = [...this.queuedKeys, ...this.heldKeys.values()];
     this.held.clear();
     this.queued = [];
+    this.heldKeys.clear();
+    this.queuedKeys = [];
     this.writeReleases(sink, all, new Set());
+    this.writeKeyReleases(sink, keys, new Set());
+  }
+
+  /** One INJECT_KEYCODE up per distinct keycode, skipping keycodes in `skip`. */
+  private writeKeyReleases(sink: ControlSink, keys: readonly HeldKey[], skip: Set<number>): void {
+    const done = new Set(skip);
+    for (const k of keys) {
+      if (done.has(k.keycode)) continue;
+      done.add(k.keycode);
+      sink.write(keyUp(k));
+      this.countersFor(k.viewerId).stuckReleases++;
+    }
   }
 
   /** One synthetic UP write per distinct scrcpy id, skipping ids in `skip`. */

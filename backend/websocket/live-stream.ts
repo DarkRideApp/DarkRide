@@ -866,6 +866,24 @@ function markInputUnavailable(stream: DeviceStream, reason: InputStateReason): v
   stream.controlChannel.markUnavailable(reason);
 }
 
+/**
+ * scrcpy closed and will not be relaunched. With viewers, polling takes
+ * over. With none, nothing streams until the idle stop, so a viewer joining
+ * in that window is told there is no video rather than h264/scrcpy.
+ */
+function endWithoutScrcpy(deviceId: string, stream: DeviceStream): void {
+  if (stream.viewers.size === 0) {
+    markInputUnavailable(stream, 'stopped');
+    stream.videoKind = 'none';
+    return;
+  }
+  fallBackToPolling(stream);
+  if (!stream.pollTimer) {
+    startPollingFallback(deviceId, stream);
+    stream.hasLiveVideo = true;
+  }
+}
+
 /** scrcpy is gone for good on this stream: viewers get JPEG polling and legacy input. */
 function fallBackToPolling(stream: DeviceStream): void {
   markInputUnavailable(stream, 'fallback-polling');
@@ -882,6 +900,9 @@ function attachScrcpyExitHandler(deviceId: string, stream: DeviceStream, proc: C
     log(`scrcpy-server exited for ${deviceId} (code ${code})`);
     // A stopped or replaced stream: its viewers belong to someone else now.
     if (activeStreams.get(deviceId) !== stream) return;
+    // A late exit from a previous run (the close handler already let go of it,
+    // or a relaunch replaced it) must not read as the current run dying.
+    if (stream.scrcpyProcess !== proc) return;
     // Input state is left to the video socket's close handler: polling started
     // here is interim if that handler relaunches scrcpy.
     stream.scrcpyProcess = null;
@@ -1138,6 +1159,7 @@ export function attachScrcpyVideoCloseHandler(
     // triggerStreamReset already paused input.
     if (stream.intentionalRestart) {
       stream.intentionalRestart = false;
+      stream.scrcpyProcess = null; // its late exit is now ignored
       log(`scrcpy intentional restart on ${deviceId} — relaunching at tier ${stream.bitrateState.tier}`);
       relaunchLater(500, 'intentional restart');
       return;
@@ -1180,15 +1202,11 @@ export function attachScrcpyVideoCloseHandler(
     } else if (stream.scrcpyProcess) {
       log(`scrcpy closed for ${deviceId} — no viewers or restart limit reached, not restarting`);
       stream.scrcpyProcess = null;
-      if (stream.viewers.size === 0) {
-        markInputUnavailable(stream, 'stopped');
-      } else {
-        fallBackToPolling(stream);
-      }
+      endWithoutScrcpy(deviceId, stream);
     } else if (isActive()) {
       // The exit handler got here first (it nulled scrcpyProcess and started
       // interim polling); nothing will relaunch scrcpy, so polling is final.
-      fallBackToPolling(stream);
+      endWithoutScrcpy(deviceId, stream);
     }
   });
 }
@@ -1456,10 +1474,15 @@ function logInputSummary(stream: DeviceStream, viewerId: string): void {
   log(`input-summary ${stream.deviceId} viewer=${viewerId} events=${c.events} rejected=${c.rejected} dropped=${dropped} released=${c.stuckReleases} dur=${dur.toFixed(1)}`);
 }
 
-/** Lift the viewer's pointers (now, or on the next ready) and log its summary. */
+/**
+ * Lift the viewer's pointers and keys (now, or on the next ready), log its
+ * summary, and start its counters afresh so a later summary for the same
+ * viewerId (rebind, rejoin) does not count these events again.
+ */
 function releaseViewerInput(stream: DeviceStream, viewerId: string): void {
   stream.controlChannel.releaseViewer(viewerId);
   logInputSummary(stream, viewerId);
+  stream.controlChannel.resetCounters(viewerId);
 }
 
 /**
@@ -1661,7 +1684,7 @@ function stopStream(deviceId: string, reason: StreamStopReason = 'stopped'): voi
   stream.broadcaster?.reset();
   stream.broadcaster = null;
 
-  // Lift every pointer still down while the control socket is usable, then
+  // Lift every pointer and key still down while the control socket is usable, then
   // let the socket flush (end, not destroy) before scrcpy is killed.
   for (const viewerId of stream.viewers.keys()) logInputSummary(stream, viewerId);
   const controlSocket = stream.scrcpyControlSocket;
@@ -1669,7 +1692,7 @@ function stopStream(deviceId: string, reason: StreamStopReason = 'stopped'): voi
   let lifted = false;
   if (stream.controlChannel.state === 'ready') {
     const held = stream.controlChannel.takeHeld();
-    if (held.pointers.length > 0) {
+    if (held.pointers.length > 0 || (held.keys?.length ?? 0) > 0) {
       stream.controlChannel.restoreHeld(held); // ready: writes the UPs now
       lifted = true;
     }
@@ -1716,6 +1739,13 @@ function stopStream(deviceId: string, reason: StreamStopReason = 'stopped'): voi
       clearTimeout(timer);
       killScrcpy();
     };
+    // The kill (and the pkill -f scrcpy) waits at most 100 ms. That has to
+    // land before a following device-stream-restart spawns its new scrcpy, or
+    // the pkill would take the new server down too. It does with a wide
+    // margin: the new start first runs the wake keyevent, the device
+    // properties and minicap attempts, then tryStartScrcpy's own
+    // killDeviceProcess (4 adb kills plus pidof polling), the jar stat/push
+    // and three forward commands, each an adb round trip, before it spawns.
     const timer = setTimeout(finish, STOP_RELEASE_FLUSH_MS);
     controlSocket.once('finish', finish);
     try { controlSocket.end(); } catch { finish(); }
@@ -1743,15 +1773,27 @@ function scheduleIdleStop(deviceId: string): void {
   }, 30_000);
 }
 
+/** deviceIds that already have a close listener on a socket. */
+const socketCloseListeners = new WeakMap<WebSocket, Set<string>>();
+
 /**
- * Once per socket per stream: on close, drop (and release the input of) only
- * the viewerIds still bound to this socket. A viewerId rebound to a newer
- * socket is left alone.
+ * On close, drop (and release the input of) only the viewerIds still bound
+ * to this socket, on whichever stream is the device's active one by then. A
+ * viewerId rebound to a newer socket is left alone. Because the listener
+ * resolves the stream at close time, one listener per (socket, device) is
+ * enough: a socket carried across any number of restarts keeps one listener.
  */
 function registerViewerSocketClose(deviceId: string, stream: DeviceStream, socket: WebSocket): void {
-  if (stream.registeredSocketHandlers.has(socket)) return;
   stream.registeredSocketHandlers.add(socket);
+  let devices = socketCloseListeners.get(socket);
+  if (!devices) {
+    devices = new Set();
+    socketCloseListeners.set(socket, devices);
+  }
+  if (devices.has(deviceId)) return;
+  devices.add(deviceId);
   socket.on('close', () => {
+    socketCloseListeners.get(socket)?.delete(deviceId);
     const s = activeStreams.get(deviceId);
     if (!s) return;
     for (const [vid, sock] of s.viewers) {
@@ -1946,9 +1988,13 @@ export function registerLiveStreamEndpoints(deviceManager: DeviceManager, iosDev
     const stream = activeStreams.get(deviceId);
     if (stream) {
       if (viewerId) {
-        if (stream.viewers.has(viewerId)) releaseViewerInput(stream, viewerId);
-        stream.viewers.delete(viewerId);
-        stream.broadcaster?.removeViewer(viewerId);
+        // Same rule as the close handler: a socket can only stop a viewerId
+        // bound to it (not one that has since moved to a newer socket).
+        if (stream.viewers.get(viewerId) === socket) {
+          releaseViewerInput(stream, viewerId);
+          stream.viewers.delete(viewerId);
+          stream.broadcaster?.removeViewer(viewerId);
+        }
       } else {
         // Fallback: remove all entries for this socket (legacy clients)
         for (const [vid, sock] of stream.viewers) {

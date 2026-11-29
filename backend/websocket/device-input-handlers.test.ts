@@ -447,6 +447,34 @@ describe('device-input', () => {
     expect(ws.ofType('device-stream-stopped')).toEqual([{ type: 'device-stream-stopped', deviceId: 'd-stop', reason: 'stopped' }]);
   });
 
+  it('stream stop with a viewerId bound to another socket does nothing', () => {
+    const stream = seedStream('d-stopother');
+    const ctrl = makeReady(stream);
+    const owner = fakeWs();
+    const stranger = fakeWs();
+    stream.viewers.set('v1', owner);
+    input({ deviceId: 'd-stopother', viewerId: 'v1', events: [down()] }, owner);
+    handler('device-stream-stop')({ deviceId: 'd-stopother', viewerId: 'v1' }, stranger);
+    expect(stream.viewers.get('v1')).toBe(owner);
+    expect(ctrl.writes).toHaveLength(1); // no release
+    input({ deviceId: 'd-stopother', viewerId: 'v1', events: [up()] }, owner);
+    expect(ctrl.writes).toHaveLength(2);
+  });
+
+  it('rebind starts the viewer\'s counters afresh', async () => {
+    const stream = seedStream('d-rebindcount');
+    makeReady(stream);
+    const ws1 = fakeWs();
+    await handler('device-stream-start')({ deviceId: 'd-rebindcount', viewerId: 'v1' }, ws1);
+    input({ deviceId: 'd-rebindcount', viewerId: 'v1', events: [down(), up()] }, ws1);
+    expect(stream.controlChannel.counters('v1').events).toBe(2);
+    const ws2 = fakeWs();
+    await handler('device-stream-start')({ deviceId: 'd-rebindcount', viewerId: 'v1' }, ws2);
+    expect(stream.controlChannel.counters('v1').events).toBe(0);
+    input({ deviceId: 'd-rebindcount', viewerId: 'v1', events: [down()] }, ws2);
+    expect(stream.controlChannel.counters('v1').events).toBe(1);
+  });
+
   it('stream stop without viewerId releases every viewer bound to that socket', () => {
     const stream = seedStream('d-stop2');
     const ctrl = makeReady(stream);
@@ -619,15 +647,43 @@ describe('scrcpy lifecycle → input state', () => {
     vi.clearAllTimers();
   });
 
-  it('exit first with no viewers ends fallback-polling with no poller (brief-literal)', () => {
+  it('exit first with no viewers ends unavailable/stopped with no video', () => {
     const { stream, video } = liveScrcpyStream('d-exit0');
     stream.viewers.clear();
     attachScrcpyVideoCloseHandler('d-exit0', stream, video, PROPS as any, { relaunch: async () => true, kill: async () => {} });
     attachScrcpyExitHandlerForTest('d-exit0', stream, stream.scrcpyProcess);
     stream.scrcpyProcess.emit('exit', 1);
     video.emit('close');
-    expect(stream.controlChannel.reason).toBe('fallback-polling');
+    expect(stream.controlChannel.reason).toBe('stopped');
+    expect(stream.videoKind).toBe('none');
     expect(stream.pollTimer).toBeNull();
+  });
+
+  it('close with no viewers sets videoKind so a joiner in the idle window is not told h264/scrcpy', async () => {
+    const { stream, video } = liveScrcpyStream('d-idlejoin');
+    stream.viewers.clear();
+    attachScrcpyVideoCloseHandler('d-idlejoin', stream, video, PROPS as any, { relaunch: async () => true, kill: async () => {} });
+    video.emit('close');
+    expect(stream.videoKind).toBe('none');
+    const ws = fakeWs();
+    await handler('device-stream-start')({ deviceId: 'd-idlejoin', viewerId: 'late' }, ws);
+    const msgs = ws.msgs();
+    const i = msgs.findIndex((m: any) => m.type === 'device-stream-started');
+    expect(msgs[i]).toMatchObject({ video: 'none', input: 'none' });
+    expect(msgs[i].backend).not.toBe('scrcpy');
+    expect(msgs[i + 1]).toMatchObject({ state: 'unavailable', reason: 'stopped' });
+  });
+
+  it('a late exit from a previous run is ignored', () => {
+    const { stream } = liveScrcpyStream('d-lateexit');
+    const oldProc = stream.scrcpyProcess;
+    attachScrcpyExitHandlerForTest('d-lateexit', stream, oldProc);
+    const newProc = fakeProc();
+    stream.scrcpyProcess = newProc; // a relaunch replaced the process
+    oldProc.emit('exit', 137);
+    expect(stream.scrcpyProcess).toBe(newProc);
+    expect(stream.pollTimer).toBeNull();
+    expect(stream.controlChannel.state).toBe('ready');
   });
 
   it('control socket connect failure is reported as no-control-socket (attach then first frame stays unavailable)', () => {
@@ -732,6 +788,46 @@ describe('stopStream and device-stream-restart', () => {
     expect(proc.kill).not.toHaveBeenCalled();
     await vi.advanceTimersByTimeAsync(100);
     expect(proc.kill).toHaveBeenCalledTimes(1);
+  });
+
+  it('stopStream while ready lifts a held key', () => {
+    const stream = seedStream('d-stopkey');
+    const ctrl = makeReady(stream);
+    const ws = fakeWs();
+    stream.viewers.set('v1', ws);
+    input({ deviceId: 'd-stopkey', viewerId: 'v1', events: [{ kind: 'key', action: 'down', keycode: 59, repeat: 0, metaState: 1 }] }, ws);
+    stopStream('d-stopkey');
+    expect(ctrl.writes).toHaveLength(2);
+    expect(ctrl.writes[1][0]).toBe(0); // INJECT_KEYCODE
+    expect(ctrl.writes[1][1]).toBe(1); // up
+    expect(ctrl.writes[1].readInt32BE(2)).toBe(59);
+    expect(ctrl.writes[1].readInt32BE(10)).toBe(1);
+    expect(ctrl.end).toHaveBeenCalled();
+  });
+
+  it('repeated restarts keep one close listener per carried socket', async () => {
+    vi.useFakeTimers();
+    const old = seedStream('d-restarts', { videoKind: 'h264' });
+    const a = fakeWs();
+    const b = fakeWs();
+    old.viewers.set('A', a);
+    old.viewers.set('B', b);
+    __setStartStreamOverridesForTest({
+      getDeviceProperties: async () => ({ ...PROPS }),
+      tryStartMinicap: async () => false,
+      startMinitouch: async () => false,
+      tryStartScrcpy: async () => true,
+    });
+    for (let i = 0; i < 3; i++) {
+      await handler('device-stream-restart')({ deviceId: 'd-restarts', viewerId: 'A' }, a);
+    }
+    expect(a.listenerCount('close')).toBe(1);
+    expect(b.listenerCount('close')).toBe(1);
+    const fresh: any = activeStreams.get('d-restarts');
+    expect(fresh.viewers.get('B')).toBe(b);
+    b.emit('close');
+    expect(fresh.viewers.has('B')).toBe(false);
+    vi.clearAllTimers();
   });
 
   it('stopStream kills scrcpy on the control socket finish when that comes first', async () => {
