@@ -587,6 +587,49 @@ describe('scrcpy lifecycle → input state', () => {
     expect(relaunch).not.toHaveBeenCalled();
   });
 
+  it('a stream stopped during the relaunch kill is not relaunched and its viewers hear nothing more', async () => {
+    vi.useFakeTimers();
+    __setStartStreamOverridesForTest({
+      getDeviceProperties: async () => ({ ...PROPS }),
+      tryStartMinicap: async () => false,
+      startMinitouch: async () => false,
+      tryStartScrcpy: async () => true,
+    });
+    const ws = fakeWs();
+    await handler('device-stream-start')({ deviceId: 'd-killstop', viewerId: 'v1' }, ws);
+    const stream: any = activeStreams.get('d-killstop');
+    stream.scrcpyProcess = fakeProc();
+    stream.scrcpyLastStartAt = Date.now();
+    makeReady(stream);
+    const video = fakeVideoSocket();
+    const relaunch = vi.fn(async () => true);
+    attachScrcpyVideoCloseHandler('d-killstop', stream, video, PROPS as any, {
+      relaunch,
+      kill: async () => { stopStream('d-killstop'); },
+    });
+    video.emit('close');
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(relaunch).not.toHaveBeenCalled();
+    const after = ws.send.mock.calls.length;
+    // A late state change on the dead stream's channel reaches no one.
+    stream.controlChannel.attach(fakeControlSocket());
+    stream.controlChannel.setCaptureReady(true);
+    expect(ws.send.mock.calls.length).toBe(after);
+    expect(ws.ofType('device-input-state').at(-1)).toMatchObject({ state: 'unavailable', reason: 'stopped' });
+    vi.clearAllTimers();
+  });
+
+  it('exit first with no viewers ends fallback-polling with no poller (brief-literal)', () => {
+    const { stream, video } = liveScrcpyStream('d-exit0');
+    stream.viewers.clear();
+    attachScrcpyVideoCloseHandler('d-exit0', stream, video, PROPS as any, { relaunch: async () => true, kill: async () => {} });
+    attachScrcpyExitHandlerForTest('d-exit0', stream, stream.scrcpyProcess);
+    stream.scrcpyProcess.emit('exit', 1);
+    video.emit('close');
+    expect(stream.controlChannel.reason).toBe('fallback-polling');
+    expect(stream.pollTimer).toBeNull();
+  });
+
   it('control socket connect failure is reported as no-control-socket (attach then first frame stays unavailable)', () => {
     // Exercised through the channel directly: the connect-failure site calls
     // markUnavailable('no-control-socket'); a later first frame cannot make it ready.

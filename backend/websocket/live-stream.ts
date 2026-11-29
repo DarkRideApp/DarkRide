@@ -1113,6 +1113,7 @@ export function attachScrcpyVideoCloseHandler(
       let ok = false;
       try {
         await deps.kill(deviceId, 'scrcpy');
+        if (!isActive()) return; // stopped during the (multi-second) kill
         ok = await deps.relaunch(deviceId, stream, props);
         if (ok) log(`scrcpy ${what} successful for ${deviceId}`);
       } catch (err: any) {
@@ -1371,10 +1372,17 @@ export function createKeyframeCoordinator(stream: DeviceStream): KeyframeCoordin
   }, KEYFRAME_MIN_INTERVAL_MS);
 }
 
-/** Input-state changes go to every viewer socket of the stream. */
+/**
+ * Input-state changes go to every viewer socket of the stream, while it is the
+ * device's active stream. A stopped stream keeps its viewers map, and after a
+ * restart those sockets belong to the new stream, so a late change on the old
+ * channel must not reach them. stopStream's own 'stopped' goes out before the
+ * stream leaves activeStreams.
+ */
 function createControlChannel(stream: DeviceStream): ControlChannel {
   return new ControlChannel({
     onStateChange: (state, reason) => {
+      if (activeStreams.get(stream.deviceId) !== stream) return;
       broadcastJson(stream, { type: 'device-input-state', deviceId: stream.deviceId, state, reason });
     },
   });
