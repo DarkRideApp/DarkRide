@@ -12,7 +12,8 @@ import { createLoggers } from '../logs';
 import { StreamBroadcaster } from './h264/stream-broadcaster';
 import { newAdapterState, onReset, onTick, bitrateForTier, AdapterState } from './h264/bitrate-adapter';
 import { KeyframeCoordinator } from './h264/keyframe-coordinator';
-import { ControlChannel } from './h264/control-channel';
+import { ControlChannel, type InputStateReason } from './h264/control-channel';
+import { validateInputEvent, MAX_EVENTS_PER_MESSAGE } from './h264/input-events';
 
 const execAsync = promisify(exec);
 const execFileAsync = promisify(execFile);
@@ -855,6 +856,22 @@ function attachMinicapExitHandler(deviceId: string, stream: DeviceStream, proc: 
   });
 }
 
+/** Null (and destroy) the control socket, then report input as unavailable. */
+function markInputUnavailable(stream: DeviceStream, reason: InputStateReason): void {
+  const controlSocket = stream.scrcpyControlSocket;
+  stream.scrcpyControlSocket = null;
+  if (controlSocket) {
+    try { controlSocket.destroy(); } catch { /* ignore */ }
+  }
+  stream.controlChannel.markUnavailable(reason);
+}
+
+/** scrcpy is gone for good on this stream: viewers get JPEG polling and legacy input. */
+function fallBackToPolling(stream: DeviceStream): void {
+  markInputUnavailable(stream, 'fallback-polling');
+  stream.videoKind = 'jpeg';
+}
+
 /**
  * Persistent exit handler for scrcpy-server. Same contract as
  * attachMinicapExitHandler — fires only on deaths that happen after the
@@ -863,6 +880,10 @@ function attachMinicapExitHandler(deviceId: string, stream: DeviceStream, proc: 
 function attachScrcpyExitHandler(deviceId: string, stream: DeviceStream, proc: ChildProcess): void {
   proc.on('exit', (code) => {
     log(`scrcpy-server exited for ${deviceId} (code ${code})`);
+    // A stopped or replaced stream: its viewers belong to someone else now.
+    if (activeStreams.get(deviceId) !== stream) return;
+    // Input state is left to the video socket's close handler: polling started
+    // here is interim if that handler relaunches scrcpy.
     stream.scrcpyProcess = null;
     if (stream.intentionalRestart) {
       // Controlled restart triggered by triggerStreamReset (bitrate upstep or
@@ -1083,28 +1104,41 @@ export function attachScrcpyVideoCloseHandler(
   props: DeviceProperties,
   deps: ScrcpyCloseDeps = defaultScrcpyCloseDeps,
 ): void {
+  const isActive = () => activeStreams.get(deviceId) === stream;
+  /** Relaunch after `delayMs`; on failure, fall back to polling for good. */
+  const relaunchLater = (delayMs: number, what: string) => {
+    setTimeout(async () => {
+      // Stopped or replaced meanwhile (stopStream, device-stream-restart).
+      if (!isActive()) return;
+      let ok = false;
+      try {
+        await deps.kill(deviceId, 'scrcpy');
+        ok = await deps.relaunch(deviceId, stream, props);
+        if (ok) log(`scrcpy ${what} successful for ${deviceId}`);
+      } catch (err: any) {
+        error(`scrcpy ${what} failed for ${deviceId}: ${err.message}`);
+      }
+      if (ok || !isActive()) return;
+      fallBackToPolling(stream);
+      if (stream.viewers.size > 0 && !stream.pollTimer) {
+        log(`scrcpy ${what} failed — falling back to adb polling on ${deviceId}`);
+        startPollingFallback(deviceId, stream);
+        stream.hasLiveVideo = true;
+      }
+    }, delayMs);
+  };
+
   socket.on('close', () => {
     stream.hasLiveVideo = false;
     const runtime = Date.now() - stream.scrcpyLastStartAt;
 
     // Controlled restart (bitrate upstep / backpressure reset) — relaunch
     // scrcpy without rate-limit gating, regardless of scrcpyProcess state.
+    // triggerStreamReset already paused input.
     if (stream.intentionalRestart) {
       stream.intentionalRestart = false;
       log(`scrcpy intentional restart on ${deviceId} — relaunching at tier ${stream.bitrateState.tier}`);
-      setTimeout(async () => {
-        try {
-          await deps.kill(deviceId, 'scrcpy');
-          const ok = await deps.relaunch(deviceId, stream, props);
-          if (ok) log(`scrcpy intentional restart successful for ${deviceId}`);
-        } catch (err: any) {
-          error(`scrcpy intentional restart failed for ${deviceId}: ${err.message}`);
-          if (stream.viewers.size > 0 && !stream.pollTimer) {
-            log(`scrcpy intentional restart failed — falling back to adb polling on ${deviceId}`);
-            startPollingFallback(deviceId, stream);
-          }
-        }
-      }, 500);
+      relaunchLater(500, 'intentional restart');
       return;
     }
 
@@ -1120,6 +1154,7 @@ export function attachScrcpyVideoCloseHandler(
       if (stream.scrcpyRestartCount >= MAX_SCRCPY_RESTARTS) {
         error(`scrcpy keeps dying quickly for ${deviceId} (${stream.scrcpyRestartCount} rapid restarts) — giving up`);
         stream.scrcpyProcess = null;
+        fallBackToPolling(stream);
         // scrcpy has terminally failed — fall back to adb polling so the
         // picture keeps flowing rather than emitting a hard failure event.
         if (stream.viewers.size > 0 && !stream.pollTimer) {
@@ -1132,20 +1167,27 @@ export function attachScrcpyVideoCloseHandler(
 
       log(`scrcpy closed for ${deviceId} after ${runtime}ms with ${stream.viewers.size} viewers — restarting (rapid restarts: ${stream.scrcpyRestartCount}/${MAX_SCRCPY_RESTARTS})`);
       stream.scrcpyProcess = null;
-      setTimeout(async () => {
-        try {
-          await deps.kill(deviceId, 'scrcpy');
-          const ok = await deps.relaunch(deviceId, stream, props);
-          if (ok) {
-            log(`scrcpy restarted successfully for ${deviceId}`);
-          }
-        } catch (err: any) {
-          error(`scrcpy restart failed for ${deviceId}: ${err.message}`);
-        }
-      }, 1500);
+      // Pause input until the next run's first frame. Drop the old control
+      // socket now so a late close from it cannot pause the next run.
+      const controlSocket = stream.scrcpyControlSocket;
+      stream.scrcpyControlSocket = null;
+      if (controlSocket) {
+        try { controlSocket.destroy(); } catch { /* ignore */ }
+      }
+      stream.controlChannel.detach('restart');
+      relaunchLater(1500, 'restart');
     } else if (stream.scrcpyProcess) {
       log(`scrcpy closed for ${deviceId} — no viewers or restart limit reached, not restarting`);
       stream.scrcpyProcess = null;
+      if (stream.viewers.size === 0) {
+        markInputUnavailable(stream, 'stopped');
+      } else {
+        fallBackToPolling(stream);
+      }
+    } else if (isActive()) {
+      // The exit handler got here first (it nulled scrcpyProcess and started
+      // interim polling); nothing will relaunch scrcpy, so polling is final.
+      fallBackToPolling(stream);
     }
   });
 }
@@ -1269,11 +1311,13 @@ async function tryStartScrcpy(deviceId: string, stream: DeviceStream, props: Dev
       // gap detection continues to observe drops; Step-3 backpressure
       // changes are unaffected.
       error(`scrcpy control socket connect failed for ${deviceId}: ${err.message} — continuing without recovery`);
+      markInputUnavailable(stream, 'no-control-socket');
     }
 
     stream.scrcpyProcess = scrcpyProcess;
     stream.scrcpyPort = scrcpyPort;
     stream.hasLiveVideo = true;
+    stream.videoKind = 'h264';
 
     // Track when scrcpy started for restart rate-limiting
     stream.scrcpyLastStartAt = Date.now();
@@ -1325,6 +1369,89 @@ export function createKeyframeCoordinator(stream: DeviceStream): KeyframeCoordin
   return new KeyframeCoordinator(() => {
     if (stream.controlChannel.sendResetVideo()) stream.keyframeStats.requestsSent++;
   }, KEYFRAME_MIN_INTERVAL_MS);
+}
+
+/** Input-state changes go to every viewer socket of the stream. */
+function createControlChannel(stream: DeviceStream): ControlChannel {
+  return new ControlChannel({
+    onStateChange: (state, reason) => {
+      broadcastJson(stream, { type: 'device-input-state', deviceId: stream.deviceId, state, reason });
+    },
+  });
+}
+
+/** Each distinct viewer socket once (one socket may carry several viewerIds). */
+function viewerSockets(stream: { viewers: Map<string, WebSocket> }): Set<WebSocket> {
+  return new Set(stream.viewers.values());
+}
+
+function sendJson(ws: WebSocket, msg: object): void {
+  if (ws.readyState === 1) ws.send(JSON.stringify(msg));
+}
+
+function broadcastJson(stream: DeviceStream, msg: object): void {
+  for (const ws of viewerSockets(stream)) sendJson(ws, msg);
+}
+
+function inputStateMessage(stream: DeviceStream): object {
+  return {
+    type: 'device-input-state',
+    deviceId: stream.deviceId,
+    state: stream.controlChannel.state,
+    reason: stream.controlChannel.reason,
+  };
+}
+
+/** device-stream-started, derived from what the viewers will decode. */
+function startedMessage(stream: DeviceStream): object {
+  const kind = stream.videoKind;
+  return {
+    type: 'device-stream-started',
+    deviceId: stream.deviceId,
+    banner: stream.banner,
+    liveVideo: stream.hasLiveVideo,
+    backend: kind === 'h264' ? 'scrcpy' : stream.minicapProcess ? 'minicap' : 'polling',
+    video: kind,
+    input: kind === 'h264' ? 'scrcpy' : kind === 'jpeg' ? 'legacy' : 'none',
+    screenWidth: stream.screenWidth,
+    screenHeight: stream.screenHeight,
+  };
+}
+
+/** device-stream-started, immediately followed by the current input state. */
+function sendStarted(ws: WebSocket, stream: DeviceStream): void {
+  sendJson(ws, startedMessage(stream));
+  sendJson(ws, inputStateMessage(stream));
+}
+
+function sendIosStarted(ws: WebSocket, deviceId: string, screenWidth: number, screenHeight: number): void {
+  sendJson(ws, {
+    type: 'device-stream-started',
+    deviceId,
+    banner: null,
+    liveVideo: true,
+    backend: 'wda-polling',
+    video: 'none',
+    input: 'none',
+    screenWidth,
+    screenHeight,
+  });
+  sendJson(ws, { type: 'device-input-state', deviceId, state: 'unavailable', reason: 'backend-wda' });
+}
+
+/** `input-summary` for a viewer that sent input. */
+function logInputSummary(stream: DeviceStream, viewerId: string): void {
+  const c = stream.controlChannel.counters(viewerId);
+  if (c.events === 0) return;
+  const dropped = c.droppedPaused + c.droppedUnheld + c.droppedBackpressure;
+  const dur = c.firstInputAt === null ? 0 : (Date.now() - c.firstInputAt) / 1000;
+  log(`input-summary ${stream.deviceId} viewer=${viewerId} events=${c.events} rejected=${c.rejected} dropped=${dropped} released=${c.stuckReleases} dur=${dur.toFixed(1)}`);
+}
+
+/** Lift the viewer's pointers (now, or on the next ready) and log its summary. */
+function releaseViewerInput(stream: DeviceStream, viewerId: string): void {
+  stream.controlChannel.releaseViewer(viewerId);
+  logInputSummary(stream, viewerId);
 }
 
 /**
@@ -1383,7 +1510,7 @@ async function startDeviceStream(deviceId: string, deviceManager: DeviceManager)
     manualTier: null,
     scrcpyControlSocket: null,
     keyframeCoordinator: null as any, // assigned immediately below
-    controlChannel: new ControlChannel({ onStateChange: () => {} }),
+    controlChannel: null as any, // assigned immediately below
     videoKind: 'none',
     scrcpyGeneration: 0,
     keyframeStats: {
@@ -1394,6 +1521,7 @@ async function startDeviceStream(deviceId: string, deviceManager: DeviceManager)
     },
   };
   stream.keyframeCoordinator = createKeyframeCoordinator(stream);
+  stream.controlChannel = createControlChannel(stream);
 
   // Start minitouch and minicap in parallel — minitouch is independent
   const _tryStartMinicap = _startStreamOverrides?.tryStartMinicap ?? tryStartMinicap;
@@ -1410,6 +1538,8 @@ async function startDeviceStream(deviceId: string, deviceManager: DeviceManager)
 
   if (minicapOk) {
     stream.hasLiveVideo = true;
+    stream.videoKind = 'jpeg';
+    markInputUnavailable(stream, 'backend-minicap');
     log(`Started stream for device ${deviceId} (minicap + ${touchBackend})`);
   } else {
     // Minicap failed — try scrcpy as fallback
@@ -1418,10 +1548,13 @@ async function startDeviceStream(deviceId: string, deviceManager: DeviceManager)
     const scrcpyOk = await _tryStartScrcpy(deviceId, stream, props);
 
     if (scrcpyOk) {
+      stream.videoKind = 'h264';
       log(`Started stream for device ${deviceId} (scrcpy + ${touchBackend})`);
     } else {
       startPollingFallback(deviceId, stream);
       stream.hasLiveVideo = true;
+      stream.videoKind = 'jpeg';
+      markInputUnavailable(stream, 'backend-polling');
       log(`Started stream for device ${deviceId} (adb polling + ${touchBackend})`);
     }
   }
@@ -1493,12 +1626,20 @@ function handleMinicapData(stream: DeviceStream, chunk: Buffer): void {
   }
 }
 
+export type StreamStopReason = 'device-offline' | 'restarted' | 'idle' | 'stopped';
+
+/** How long stopStream waits for released pointers to flush before killing scrcpy. */
+const STOP_RELEASE_FLUSH_MS = 100;
+
 /**
- * Stop streaming for a device and clean up resources.
+ * Stop streaming for a device and clean up resources. Viewers are told why;
+ * any pointer still down on the device is lifted before scrcpy is killed.
  */
-function stopStream(deviceId: string): void {
+function stopStream(deviceId: string, reason: StreamStopReason = 'stopped'): void {
   const stream = activeStreams.get(deviceId);
   if (!stream) return;
+
+  broadcastJson(stream, { type: 'device-stream-stopped', deviceId, reason });
 
   // Track that this device had a stream — next start will run killDeviceProcess
   previouslyStreamed.add(deviceId);
@@ -1511,10 +1652,21 @@ function stopStream(deviceId: string): void {
   stream.scrcpyProcess = null;
   stream.broadcaster?.reset();
   stream.broadcaster = null;
-  if (stream.scrcpyControlSocket) {
-    try { stream.scrcpyControlSocket.destroy(); } catch { /* ignore */ }
-    stream.scrcpyControlSocket = null;
+
+  // Lift every pointer still down while the control socket is usable, then
+  // let the socket flush (end, not destroy) before scrcpy is killed.
+  for (const viewerId of stream.viewers.keys()) logInputSummary(stream, viewerId);
+  const controlSocket = stream.scrcpyControlSocket;
+  stream.scrcpyControlSocket = null; // its close listener must not detach
+  let lifted = false;
+  if (stream.controlChannel.state === 'ready') {
+    const held = stream.controlChannel.takeHeld();
+    if (held.pointers.length > 0) {
+      stream.controlChannel.restoreHeld(held); // ready: writes the UPs now
+      lifted = true;
+    }
   }
+  stream.controlChannel.markUnavailable('stopped');
   stream.keyframeCoordinator.reset();
 
   if (stream.pollTimer) {
@@ -1534,25 +1686,124 @@ function stopStream(deviceId: string): void {
   stream.minitouchSocket?.destroy();
   stream.minicapProcess?.kill();
   stream.minitouchProcess?.kill();
-  scrcpyProcess?.kill();
 
   // Kill device-side processes explicitly — on Windows the adb shell
   // child may not propagate SIGHUP, leaving orphans holding the socket.
   // Try both shell user and root (su) kills for processes started via su -c.
   execAsync(`adb -s ${deviceId} shell pkill -9 -f minitouch`, { timeout: 3000 }).catch(() => {});
   execAsync(`adb -s ${deviceId} shell pkill -9 -f minicap`, { timeout: 3000 }).catch(() => {});
-  execAsync(`adb -s ${deviceId} shell pkill -9 -f scrcpy`, { timeout: 3000 }).catch(() => {});
   execAsync(`adb -s ${deviceId} shell su -c 'pkill -9 -f minitouch'`, { timeout: 3000 }).catch(() => {});
   execAsync(`adb -s ${deviceId} shell su -c 'pkill -9 -f minicap'`, { timeout: 3000 }).catch(() => {});
-  execAsync(`adb -s ${deviceId} shell su -c 'pkill -9 -f scrcpy'`, { timeout: 3000 }).catch(() => {});
+
+  const killScrcpy = () => {
+    scrcpyProcess?.kill();
+    execAsync(`adb -s ${deviceId} shell pkill -9 -f scrcpy`, { timeout: 3000 }).catch(() => {});
+    execAsync(`adb -s ${deviceId} shell su -c 'pkill -9 -f scrcpy'`, { timeout: 3000 }).catch(() => {});
+  };
+  if (controlSocket && lifted) {
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      killScrcpy();
+    };
+    const timer = setTimeout(finish, STOP_RELEASE_FLUSH_MS);
+    controlSocket.once('finish', finish);
+    try { controlSocket.end(); } catch { finish(); }
+  } else {
+    if (controlSocket) {
+      try { controlSocket.destroy(); } catch { /* ignore */ }
+    }
+    killScrcpy();
+  }
 
   // Port forwards are intentionally NOT removed — they're lightweight and
   // reusable across stream restarts. Cleaned up on device disconnect via
   // clearDeviceStreamCache().
 
   activeStreams.delete(deviceId);
-  log(`Stopped stream for device ${deviceId}`);
+  log(`Stopped stream for device ${deviceId} (${reason})`);
   log(`keyframe-stats for ${deviceId}: received=${stream.keyframeStats.requestsReceived} sent=${stream.keyframeStats.requestsSent} coalesced=${stream.keyframeStats.requestsCoalesced}`);
+}
+
+/** Idle stop: 30 s after the last viewer leaves, if nobody came back. */
+function scheduleIdleStop(deviceId: string): void {
+  setTimeout(() => {
+    const cur = activeStreams.get(deviceId);
+    if (cur && cur.viewers.size === 0) stopStream(deviceId, 'idle');
+  }, 30_000);
+}
+
+/**
+ * Once per socket per stream: on close, drop (and release the input of) only
+ * the viewerIds still bound to this socket. A viewerId rebound to a newer
+ * socket is left alone.
+ */
+function registerViewerSocketClose(deviceId: string, stream: DeviceStream, socket: WebSocket): void {
+  if (stream.registeredSocketHandlers.has(socket)) return;
+  stream.registeredSocketHandlers.add(socket);
+  socket.on('close', () => {
+    const s = activeStreams.get(deviceId);
+    if (!s) return;
+    for (const [vid, sock] of s.viewers) {
+      if (sock !== socket) continue;
+      releaseViewerInput(s, vid);
+      s.viewers.delete(vid);
+      s.broadcaster?.removeViewer(vid);
+    }
+    s.registeredSocketHandlers.delete(socket);
+    log(`Socket closed for device ${deviceId} (${s.viewers.size} viewers)`);
+    if (s.viewers.size === 0) scheduleIdleStop(deviceId);
+  });
+}
+
+function registerIosSocketClose(deviceId: string, iosStream: IosStream, socket: WebSocket): void {
+  if (iosStream.registeredSocketHandlers.has(socket)) return;
+  iosStream.registeredSocketHandlers.add(socket);
+  socket.on('close', () => {
+    const s = activeIosStreams.get(deviceId);
+    if (!s) return;
+    for (const [vid, sock] of s.viewers) {
+      if (sock === socket) s.viewers.delete(vid);
+    }
+    s.registeredSocketHandlers.delete(socket);
+    log(`iOS socket closed for device ${deviceId} (${s.viewers.size} viewers)`);
+    if (s.viewers.size === 0) {
+      setTimeout(() => {
+        const cur = activeIosStreams.get(deviceId);
+        if (cur && cur.viewers.size === 0) stopIosStream(deviceId);
+      }, 30_000);
+    }
+  });
+}
+
+/** device-input complaints: at most one reply of each kind per socket per second. */
+const DEVICE_INPUT_REPLY_INTERVAL_MS = 1000;
+const REJECT_LOG_INTERVAL_MS = 10_000;
+const noStreamRepliedAt = new WeakMap<WebSocket, number>();
+const unknownViewerRepliedAt = new WeakMap<WebSocket, number>();
+const rejectLoggedAt = new WeakMap<DeviceStream, Map<string, number>>();
+
+function allowReply(map: WeakMap<WebSocket, number>, socket: WebSocket, now: number): boolean {
+  const last = map.get(socket);
+  if (last !== undefined && now - last < DEVICE_INPUT_REPLY_INTERVAL_MS) return false;
+  map.set(socket, now);
+  return true;
+}
+
+function noteRejectedEvent(stream: DeviceStream, viewerId: string, reason: string): void {
+  stream.controlChannel.noteRejected(viewerId);
+  let perViewer = rejectLoggedAt.get(stream);
+  if (!perViewer) {
+    perViewer = new Map();
+    rejectLoggedAt.set(stream, perViewer);
+  }
+  const now = Date.now();
+  const last = perViewer.get(viewerId);
+  if (last !== undefined && now - last < REJECT_LOG_INTERVAL_MS) return;
+  perViewer.set(viewerId, now);
+  log(`device-input ${stream.deviceId} viewer=${viewerId} rejected event: ${reason}`);
 }
 
 /**
@@ -1565,7 +1816,7 @@ export function registerLiveStreamEndpoints(deviceManager: DeviceManager, iosDev
   // allocatedPorts holds the deviceId → port mapping forever, and the ADB
   // forward keeps the local port busy, so the 9200–9399 range fills up.
   deviceManager.onDeviceOffline(deviceId => {
-    stopStream(deviceId);
+    stopStream(deviceId, 'device-offline');
     clearDeviceStreamCache(deviceId);
   });
 
@@ -1612,35 +1863,8 @@ export function registerLiveStreamEndpoints(deviceManager: DeviceManager, iosDev
       iosStream.viewers.set(viewerId, socket);
       log(`iOS viewer connected to device ${deviceId} (${iosStream.viewers.size} viewers)`);
 
-      socket.send(JSON.stringify({
-        type: 'device-stream-started',
-        deviceId,
-        banner: null,
-        liveVideo: true,
-        backend: 'wda-polling',
-        screenWidth: iosStream.screenWidth,
-        screenHeight: iosStream.screenHeight,
-      }));
-
-      // Register socket close handler
-      if (!iosStream.registeredSocketHandlers.has(socket)) {
-        iosStream.registeredSocketHandlers.add(socket);
-        socket.on('close', () => {
-          const s = activeIosStreams.get(deviceId);
-          if (!s) return;
-          for (const [vid, sock] of s.viewers) {
-            if (sock === socket) s.viewers.delete(vid);
-          }
-          s.registeredSocketHandlers.delete(socket);
-          log(`iOS socket closed for device ${deviceId} (${s.viewers.size} viewers)`);
-          if (s.viewers.size === 0) {
-            setTimeout(() => {
-              const cur = activeIosStreams.get(deviceId);
-              if (cur && cur.viewers.size === 0) stopIosStream(deviceId);
-            }, 30_000);
-          }
-        });
-      }
+      sendIosStarted(socket, deviceId, iosStream.screenWidth, iosStream.screenHeight);
+      registerIosSocketClose(deviceId, iosStream, socket);
       return;
     }
 
@@ -1666,40 +1890,20 @@ export function registerLiveStreamEndpoints(deviceManager: DeviceManager, iosDev
       }
     }
 
+    // A client keeps its viewerId across reconnects: a viewerId still bound
+    // to an older socket has its pointers lifted and moves to this one.
+    const bound = stream.viewers.get(viewerId);
+    if (bound && bound !== socket) {
+      releaseViewerInput(stream, viewerId);
+      stream.broadcaster?.removeViewer(viewerId);
+      log(`Viewer ${viewerId} rebound to a new socket on ${deviceId}`);
+    }
     stream.viewers.set(viewerId, socket);
     stream.broadcaster?.addViewer(viewerId, socket);
     log(`Viewer connected to device ${deviceId} (${stream.viewers.size} viewers)`);
 
-    socket.send(JSON.stringify({
-      type: 'device-stream-started',
-      deviceId,
-      banner: stream.banner,
-      liveVideo: stream.hasLiveVideo,
-      backend: stream.scrcpyProcess ? 'scrcpy' : stream.minicapProcess ? 'minicap' : 'polling',
-      screenWidth: stream.screenWidth,
-      screenHeight: stream.screenHeight,
-    }));
-
-    // Register a socket close handler only once per socket per stream
-    if (!stream.registeredSocketHandlers.has(socket)) {
-      stream.registeredSocketHandlers.add(socket);
-      socket.on('close', () => {
-        const s = activeStreams.get(deviceId);
-        if (!s) return;
-        for (const [vid, sock] of s.viewers) {
-          if (sock === socket) s.viewers.delete(vid);
-          if (sock === socket && s.broadcaster) s.broadcaster.removeViewer(vid);
-        }
-        s.registeredSocketHandlers.delete(socket);
-        log(`Socket closed for device ${deviceId} (${s.viewers.size} viewers)`);
-        if (s.viewers.size === 0) {
-          setTimeout(() => {
-            const cur = activeStreams.get(deviceId);
-            if (cur && cur.viewers.size === 0) stopStream(deviceId);
-          }, 30_000);
-        }
-      });
-    }
+    sendStarted(socket, stream);
+    registerViewerSocketClose(deviceId, stream, socket);
   }, { requires: ['core.devices:read'] });
 
   // Stop streaming for a device
@@ -1727,34 +1931,31 @@ export function registerLiveStreamEndpoints(deviceManager: DeviceManager, iosDev
           if (cur && cur.viewers.size === 0) stopIosStream(deviceId);
         }, 30_000);
       }
-      socket.send(JSON.stringify({ type: 'device-stream-stopped', deviceId }));
+      socket.send(JSON.stringify({ type: 'device-stream-stopped', deviceId, reason: 'stopped' }));
       return;
     }
 
     const stream = activeStreams.get(deviceId);
     if (stream) {
       if (viewerId) {
+        if (stream.viewers.has(viewerId)) releaseViewerInput(stream, viewerId);
         stream.viewers.delete(viewerId);
         stream.broadcaster?.removeViewer(viewerId);
       } else {
         // Fallback: remove all entries for this socket (legacy clients)
         for (const [vid, sock] of stream.viewers) {
           if (sock === socket) {
+            releaseViewerInput(stream, vid);
             stream.viewers.delete(vid);
             stream.broadcaster?.removeViewer(vid);
           }
         }
       }
       log(`Viewer stopped stream for device ${deviceId} (${stream.viewers.size} viewers)`);
-      if (stream.viewers.size === 0) {
-        setTimeout(() => {
-          const cur = activeStreams.get(deviceId);
-          if (cur && cur.viewers.size === 0) stopStream(deviceId);
-        }, 30_000);
-      }
+      if (stream.viewers.size === 0) scheduleIdleStop(deviceId);
     }
 
-    socket.send(JSON.stringify({ type: 'device-stream-stopped', deviceId }));
+    socket.send(JSON.stringify({ type: 'device-stream-stopped', deviceId, reason: 'stopped' }));
   }, { requires: ['core.devices:read'] });
 
   // Pause frame delivery (tab hidden)
@@ -1813,35 +2014,8 @@ export function registerLiveStreamEndpoints(deviceManager: DeviceManager, iosDev
         }
         const iosStream = startIosStream(deviceId);
         iosStream.viewers.set(viewerId, socket);
-        socket.send(JSON.stringify({
-          type: 'device-stream-started',
-          deviceId,
-          banner: null,
-          liveVideo: true,
-          backend: 'wda-polling',
-          screenWidth: 0,
-          screenHeight: 0,
-        }));
-
-        // Register socket close handler so viewers are cleaned up
-        if (!iosStream.registeredSocketHandlers.has(socket)) {
-          iosStream.registeredSocketHandlers.add(socket);
-          socket.on('close', () => {
-            const s = activeIosStreams.get(deviceId);
-            if (!s) return;
-            for (const [vid, sock] of s.viewers) {
-              if (sock === socket) s.viewers.delete(vid);
-            }
-            s.registeredSocketHandlers.delete(socket);
-            log(`iOS socket closed for device ${deviceId} (${s.viewers.size} viewers)`);
-            if (s.viewers.size === 0) {
-              setTimeout(() => {
-                const cur = activeIosStreams.get(deviceId);
-                if (cur && cur.viewers.size === 0) stopIosStream(deviceId);
-              }, 30_000);
-            }
-          });
-        }
+        sendIosStarted(socket, deviceId, 0, 0);
+        registerIosSocketClose(deviceId, iosStream, socket);
       }
       return;
     }
@@ -1852,8 +2026,18 @@ export function registerLiveStreamEndpoints(deviceManager: DeviceManager, iosDev
     const existingStream = activeStreams.get(deviceId);
     const savedTier = existingStream?.bitrateState?.tier ?? 1;
 
+    // Every other viewer moves to the new stream.
+    const carried: [string, WebSocket][] = existingStream
+      ? [...existingStream.viewers].filter(([vid, ws]) => vid !== viewerId && ws.readyState === 1)
+      : [];
+    // A ready channel lifts its pointers in stopStream. A paused one cannot
+    // write, so its pointers move to the new channel, released on its ready.
+    const held = existingStream?.controlChannel.state === 'paused'
+      ? existingStream.controlChannel.takeHeld()
+      : null;
+
     // Tear down existing stream completely
-    stopStream(deviceId);
+    stopStream(deviceId, 'restarted');
 
     // Start fresh
     try {
@@ -1867,45 +2051,66 @@ export function registerLiveStreamEndpoints(deviceManager: DeviceManager, iosDev
       stream.bitrateState = { tier: savedTier, lastRestartAtMs: Date.now(), healthySinceMs: null };
       pendingStarts.delete(deviceId);
 
-      stream.viewers.set(viewerId, socket);
-      stream.broadcaster?.addViewer(viewerId, socket);
-
-      socket.send(JSON.stringify({
-        type: 'device-stream-started',
-        deviceId,
-        banner: stream.banner,
-        liveVideo: stream.hasLiveVideo,
-        backend: stream.scrcpyProcess ? 'scrcpy' : stream.minicapProcess ? 'minicap' : 'polling',
-        screenWidth: stream.screenWidth,
-        screenHeight: stream.screenHeight,
-      }));
-
-      // Register socket close handler
-      if (!stream.registeredSocketHandlers.has(socket)) {
-        stream.registeredSocketHandlers.add(socket);
-        socket.on('close', () => {
-          const s = activeStreams.get(deviceId);
-          if (!s) return;
-          for (const [vid, sock] of s.viewers) {
-            if (sock === socket) {
-              s.viewers.delete(vid);
-              s.broadcaster?.removeViewer(vid);
-            }
-          }
-          s.registeredSocketHandlers.delete(socket);
-          if (s.viewers.size === 0) {
-            setTimeout(() => {
-              const cur = activeStreams.get(deviceId);
-              if (cur && cur.viewers.size === 0) stopStream(deviceId);
-            }, 30_000);
-          }
-        });
+      const joining: [string, WebSocket][] = [[viewerId, socket], ...carried];
+      for (const [vid, ws] of joining) {
+        stream.viewers.set(vid, ws);
+        stream.broadcaster?.addViewer(vid, ws);
+        registerViewerSocketClose(deviceId, stream, ws);
       }
+      for (const ws of new Set(joining.map(([, ws]) => ws))) sendStarted(ws, stream);
+      if (held) stream.controlChannel.restoreHeld(held);
     } catch (err: any) {
       pendingStarts.delete(deviceId);
       error(`Failed to restart stream for ${deviceId}: ${err.message}`);
       socket.send(JSON.stringify({ type: 'error', error: `Failed to restart stream: ${err.message}` }));
     }
+  }, { requires: ['core.devices:read'] });
+
+  // Native-client input over the scrcpy control socket. Synchronous from
+  // parse to the last write, so one message's events are never interleaved
+  // with another's.
+  registerWebsocketEndpoint('device-input', (message, socket) => {
+    const { deviceId, viewerId, events } = message ?? {};
+    const now = Date.now();
+    const stream = typeof deviceId === 'string' ? activeStreams.get(deviceId) : undefined;
+    if (!stream || pendingStarts.has(deviceId)) {
+      if (allowReply(noStreamRepliedAt, socket, now)) {
+        const reason = typeof deviceId === 'string' && activeIosStreams.has(deviceId) ? 'backend-wda' : 'no-stream';
+        sendJson(socket, { type: 'device-input-state', deviceId, state: 'unavailable', reason });
+      }
+      return;
+    }
+    if (typeof viewerId !== 'string' || stream.viewers.get(viewerId) !== socket) {
+      if (allowReply(unknownViewerRepliedAt, socket, now)) {
+        sendJson(socket, { type: 'error', error: 'device-input: unknown viewer' });
+      }
+      return;
+    }
+    if (!Array.isArray(events)) {
+      sendJson(socket, { type: 'error', error: 'device-input: events must be an array' });
+      return;
+    }
+    if (events.length === 0) return;
+    if (events.length > MAX_EVENTS_PER_MESSAGE) {
+      sendJson(socket, { type: 'error', error: 'device-input: too many events' });
+      return;
+    }
+    for (const raw of events) {
+      const result = validateInputEvent(raw);
+      if (result.ok) {
+        stream.controlChannel.send(viewerId, result.event);
+      } else {
+        noteRejectedEvent(stream, viewerId, result.reason);
+      }
+    }
+    deviceManager.noteHumanInput(deviceId);
+  }, { requires: ['core.devices:manage'] });
+
+  // Clock offset for latency measurement: echo the client's t0 with host time.
+  registerWebsocketEndpoint('time-sync', (message, socket) => {
+    const t0 = message?.t0;
+    if (typeof t0 !== 'number' || !Number.isFinite(t0)) return;
+    sendJson(socket, { type: 'time-sync', t0, hostNow: Date.now() });
   }, { requires: ['core.devices:read'] });
 
   registerWebsocketEndpoint('device-stream-set-tier', (message) => {

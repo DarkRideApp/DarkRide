@@ -1,0 +1,834 @@
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { EventEmitter } from 'events';
+
+// Hermetic: no adb. Every exec/execFile fails fast and spawn throws, so the
+// boot cleanup, stopStream's pkills and startDeviceStream's wake call are inert.
+vi.mock('child_process', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('child_process')>();
+  const fail = (...args: any[]) => {
+    const cb = args[args.length - 1];
+    if (typeof cb === 'function') queueMicrotask(() => cb(new Error('adb stubbed in test'), '', ''));
+    return new EventEmitter() as any;
+  };
+  return {
+    ...actual,
+    exec: fail,
+    execFile: fail,
+    spawn: vi.fn(() => { throw new Error('spawn stubbed in test'); }),
+  };
+});
+
+import { getWebsocketHandler, clearWebsocketHandlers } from './handlers';
+import {
+  registerLiveStreamEndpoints,
+  activeStreams,
+  stopStream,
+  attachScrcpyH264Pipeline,
+  attachScrcpyControlSocket,
+  attachScrcpyVideoCloseHandler,
+  attachScrcpyExitHandlerForTest,
+  createKeyframeCoordinator,
+  triggerStreamResetForTest,
+  __setPendingForTest,
+  __setStartStreamOverridesForTest,
+} from './live-stream';
+import { ControlChannel } from './h264/control-channel';
+import { newAdapterState } from './h264/bitrate-adapter';
+import { RESET_VIDEO_BYTE } from './h264/scrcpy-control';
+
+// ---- fakes ----------------------------------------------------------------
+
+function fakeWs() {
+  const ws = new EventEmitter() as any;
+  ws.readyState = 1;
+  ws.OPEN = 1;
+  ws.send = vi.fn();
+  /** Parsed JSON text messages, in order. */
+  ws.msgs = () => ws.send.mock.calls
+    .map((c: any[]) => c[0])
+    .filter((m: unknown) => typeof m === 'string')
+    .map((m: string) => JSON.parse(m));
+  ws.ofType = (t: string) => ws.msgs().filter((m: any) => m.type === t);
+  return ws;
+}
+
+/** A control socket: ControlSink plus the net.Socket surface live-stream uses. */
+function fakeControlSocket() {
+  const s = new EventEmitter() as any;
+  s.writes = [] as Buffer[];
+  s.writableLength = 0;
+  s.writable = true;
+  s.write = vi.fn((b: Buffer) => { s.writes.push(Buffer.from(b)); return true; });
+  s.destroy = vi.fn(() => { queueMicrotask(() => s.emit('close')); });
+  s.end = vi.fn(() => { queueMicrotask(() => s.emit('finish')); });
+  return s;
+}
+
+function fakeVideoSocket() {
+  return new EventEmitter() as any;
+}
+
+function fakeProc() {
+  const p = new EventEmitter() as any;
+  p.kill = vi.fn();
+  return p;
+}
+
+const PROPS = { arch: 'arm64-v8a', apiLevel: 34, screenWidth: 1080, screenHeight: 2400, binariesPushed: true };
+
+/** A DeviceStream with the same input-state broadcast wiring as startDeviceStream. */
+function seedStream(deviceId: string, over: Record<string, any> = {}) {
+  const stream: any = {
+    deviceId,
+    minicapProcess: null,
+    minicapSocket: null,
+    minitouchProcess: null,
+    minitouchSocket: null,
+    scrcpyProcess: null,
+    broadcaster: null,
+    captureReady: false,
+    adbGesture: null,
+    scrcpyPort: 0,
+    hasLiveVideo: true,
+    screenWidth: 1080,
+    screenHeight: 2400,
+    viewers: new Map(),
+    registeredSocketHandlers: new Set(),
+    banner: null,
+    minicapPort: 0,
+    minitouchPort: 0,
+    buffer: Buffer.alloc(0),
+    readingBanner: false,
+    frameSize: 0,
+    frameData: null,
+    framePos: 0,
+    pausedViewers: new Set(),
+    scrcpyRestartCount: 0,
+    scrcpyLastStartAt: 0,
+    pollTimer: null,
+    bitrateState: newAdapterState(),
+    bitrateUpstepTimer: null,
+    intentionalRestart: false,
+    manualTier: null,
+    scrcpyControlSocket: null,
+    keyframeCoordinator: null,
+    keyframeStats: { requestsReceived: 0, requestsSent: 0, requestsCoalesced: 0, lastReason: null },
+    videoKind: 'h264',
+    scrcpyGeneration: 0,
+    ...over,
+  };
+  stream.controlChannel = new ControlChannel({
+    onStateChange: (state, reason) => {
+      for (const ws of new Set(stream.viewers.values()) as Set<any>) {
+        ws.send(JSON.stringify({ type: 'device-input-state', deviceId, state, reason }));
+      }
+    },
+  });
+  stream.keyframeCoordinator = createKeyframeCoordinator(stream);
+  activeStreams.set(deviceId, stream);
+  return stream;
+}
+
+/** Attach a control sink and mark capture live: input is ready. */
+function makeReady(stream: any) {
+  const ctrl = fakeControlSocket();
+  attachScrcpyControlSocket(stream, ctrl);
+  stream.controlChannel.setCaptureReady(true);
+  expect(stream.controlChannel.state).toBe('ready');
+  return ctrl;
+}
+
+const down = (pointerId = 0, x = 100, y = 200) => ({ kind: 'touch', action: 'down', pointerId, x, y, w: 1080, h: 2400 });
+const up = (pointerId = 0, x = 100, y = 200) => ({ kind: 'touch', action: 'up', pointerId, x, y, w: 1080, h: 2400 });
+
+const TOUCH = 2;
+const ACTION_DOWN = 0;
+const ACTION_UP = 1;
+const isTouch = (b: Buffer, action: number) => b[0] === TOUCH && b[1] === action;
+
+let fakeDm: any;
+const handler = (name: string) => getWebsocketHandler(name)!.handler;
+const input = (msg: any, ws: any) => handler('device-input')({ action: 'device-input', ...msg }, ws);
+
+beforeEach(() => {
+  clearWebsocketHandlers();
+  fakeDm = {
+    onDeviceOffline() {},
+    recordInteraction() {},
+    noteHumanInput: vi.fn(),
+    getDeviceStatus: async () => ({ platform: 'android', isRooted: false }),
+  };
+  registerLiveStreamEndpoints(fakeDm);
+});
+
+afterEach(() => {
+  vi.useRealTimers();
+  __setStartStreamOverridesForTest(null);
+  for (const [id, s] of activeStreams) {
+    if (s.pollTimer) clearInterval(s.pollTimer);
+    s.keyframeCoordinator?.reset?.();
+    activeStreams.delete(id);
+  }
+});
+
+// ---- device-stream-started + device-input-state ---------------------------
+
+describe('device-stream-started', () => {
+  it('device-stream-started advertises video=h264,input=scrcpy for an h264 stream and jpeg/legacy for minicap', async () => {
+    seedStream('d-h264', { videoKind: 'h264' });
+    const ws = fakeWs();
+    await handler('device-stream-start')({ deviceId: 'd-h264', viewerId: 'v1' }, ws);
+    expect(ws.ofType('device-stream-started')[0]).toMatchObject({ backend: 'scrcpy', video: 'h264', input: 'scrcpy' });
+
+    seedStream('d-minicap', { videoKind: 'jpeg', minicapProcess: fakeProc() });
+    const ws2 = fakeWs();
+    await handler('device-stream-start')({ deviceId: 'd-minicap', viewerId: 'v2' }, ws2);
+    expect(ws2.ofType('device-stream-started')[0]).toMatchObject({ backend: 'minicap', video: 'jpeg', input: 'legacy' });
+
+    seedStream('d-poll', { videoKind: 'jpeg' });
+    const ws3 = fakeWs();
+    await handler('device-stream-start')({ deviceId: 'd-poll', viewerId: 'v3' }, ws3);
+    expect(ws3.ofType('device-stream-started')[0]).toMatchObject({ backend: 'polling', video: 'jpeg', input: 'legacy' });
+  });
+
+  it('join during restart advertises scrcpy + paused', async () => {
+    const stream = seedStream('d-restarting', { videoKind: 'h264', scrcpyProcess: null });
+    makeReady(stream);
+    triggerStreamResetForTest(stream, 'manual');
+    expect(stream.controlChannel.state).toBe('paused');
+    const ws = fakeWs();
+    await handler('device-stream-start')({ deviceId: 'd-restarting', viewerId: 'v1' }, ws);
+    const msgs = ws.msgs();
+    const i = msgs.findIndex((m: any) => m.type === 'device-stream-started');
+    expect(msgs[i]).toMatchObject({ backend: 'scrcpy', video: 'h264', input: 'scrcpy' });
+    expect(msgs[i + 1]).toEqual({ type: 'device-input-state', deviceId: 'd-restarting', state: 'paused', reason: 'restart' });
+  });
+
+  it('joining viewer receives device-input-state right after started', async () => {
+    const stream = seedStream('d-join');
+    makeReady(stream);
+    const ws = fakeWs();
+    await handler('device-stream-start')({ deviceId: 'd-join', viewerId: 'v1' }, ws);
+    const msgs = ws.msgs();
+    const i = msgs.findIndex((m: any) => m.type === 'device-stream-started');
+    expect(i).toBeGreaterThanOrEqual(0);
+    expect(msgs[i + 1]).toEqual({ type: 'device-input-state', deviceId: 'd-join', state: 'ready', reason: null });
+  });
+
+  it('iOS streams advertise wda-polling/none/none and send unavailable/backend-wda', async () => {
+    vi.useFakeTimers();
+    clearWebsocketHandlers();
+    const ios: any = {
+      isOnline: () => true,
+      wdaStatus: async () => ({ running: true }),
+      launchWda: async () => {},
+      wdaScreenshot: async () => ({ image: null }),
+    };
+    fakeDm.getDeviceStatus = async () => ({ platform: 'ios' });
+    registerLiveStreamEndpoints(fakeDm, ios);
+    const ws = fakeWs();
+    await handler('device-stream-start')({ deviceId: 'ios-1', viewerId: 'v1' }, ws);
+    const msgs = ws.msgs();
+    const i = msgs.findIndex((m: any) => m.type === 'device-stream-started');
+    expect(msgs[i]).toMatchObject({ backend: 'wda-polling', video: 'none', input: 'none' });
+    expect(msgs[i + 1]).toEqual({ type: 'device-input-state', deviceId: 'ios-1', state: 'unavailable', reason: 'backend-wda' });
+
+    const ws2 = fakeWs();
+    await handler('device-stream-restart')({ deviceId: 'ios-1', viewerId: 'v2' }, ws2);
+    const m2 = ws2.msgs();
+    const j = m2.findIndex((m: any) => m.type === 'device-stream-started');
+    expect(m2[j]).toMatchObject({ backend: 'wda-polling', video: 'none', input: 'none' });
+    expect(m2[j + 1]).toEqual({ type: 'device-input-state', deviceId: 'ios-1', state: 'unavailable', reason: 'backend-wda' });
+    ws.emit('close');
+    ws2.emit('close');
+    vi.clearAllTimers();
+  });
+});
+
+// ---- device-input -----------------------------------------------------------
+
+describe('device-input', () => {
+  it('device-input touch down writes 32-byte INJECT_TOUCH to the control socket', () => {
+    const stream = seedStream('d-in1');
+    const ctrl = makeReady(stream);
+    const ws = fakeWs();
+    stream.viewers.set('v1', ws);
+    input({ deviceId: 'd-in1', viewerId: 'v1', events: [down()] }, ws);
+    expect(ctrl.writes).toHaveLength(1);
+    expect(ctrl.writes[0]).toHaveLength(32);
+    expect(isTouch(ctrl.writes[0], ACTION_DOWN)).toBe(true);
+  });
+
+  it('the handler is synchronous (no promise returned)', () => {
+    const stream = seedStream('d-sync');
+    makeReady(stream);
+    const ws = fakeWs();
+    stream.viewers.set('v1', ws);
+    const r = input({ deviceId: 'd-sync', viewerId: 'v1', events: [down()] }, ws);
+    expect(r).toBeUndefined();
+  });
+
+  it('device-input does not request a keyframe and calls noteHumanInput once', () => {
+    const stream = seedStream('d-in2');
+    const ctrl = makeReady(stream);
+    const ws = fakeWs();
+    stream.viewers.set('v1', ws);
+    const req = vi.spyOn(stream.keyframeCoordinator, 'request');
+    input({ deviceId: 'd-in2', viewerId: 'v1', events: [down(0), down(1), up(0), up(1)] }, ws);
+    expect(req).not.toHaveBeenCalled();
+    expect(ctrl.writes.some((b: Buffer) => b.length === 1 && b[0] === RESET_VIDEO_BYTE)).toBe(false);
+    expect(fakeDm.noteHumanInput).toHaveBeenCalledTimes(1);
+    expect(fakeDm.noteHumanInput).toHaveBeenCalledWith('d-in2');
+  });
+
+  it('65 events → one error, nothing written', () => {
+    const stream = seedStream('d-in3');
+    const ctrl = makeReady(stream);
+    const ws = fakeWs();
+    stream.viewers.set('v1', ws);
+    input({ deviceId: 'd-in3', viewerId: 'v1', events: Array.from({ length: 65 }, () => down()) }, ws);
+    expect(ctrl.writes).toHaveLength(0);
+    expect(ws.ofType('error')).toEqual([{ type: 'error', error: 'device-input: too many events' }]);
+  });
+
+  it('64 events are accepted', () => {
+    const stream = seedStream('d-in3b');
+    const ctrl = makeReady(stream);
+    const ws = fakeWs();
+    stream.viewers.set('v1', ws);
+    const evs = Array.from({ length: 32 }, (_, i) => [down(i % 10), up(i % 10)]).flat();
+    input({ deviceId: 'd-in3b', viewerId: 'v1', events: evs }, ws);
+    expect(ctrl.writes).toHaveLength(64);
+    expect(ws.ofType('error')).toHaveLength(0);
+  });
+
+  it('[] → nothing, no error', () => {
+    const stream = seedStream('d-in4');
+    const ctrl = makeReady(stream);
+    const ws = fakeWs();
+    stream.viewers.set('v1', ws);
+    input({ deviceId: 'd-in4', viewerId: 'v1', events: [] }, ws);
+    expect(ctrl.writes).toHaveLength(0);
+    expect(ws.send).not.toHaveBeenCalled();
+    expect(fakeDm.noteHumanInput).not.toHaveBeenCalled();
+  });
+
+  it('events that are not an array → error, nothing written', () => {
+    const stream = seedStream('d-in4b');
+    const ctrl = makeReady(stream);
+    const ws = fakeWs();
+    stream.viewers.set('v1', ws);
+    input({ deviceId: 'd-in4b', viewerId: 'v1', events: { 0: down() } }, ws);
+    expect(ctrl.writes).toHaveLength(0);
+    expect(ws.ofType('error')).toHaveLength(1);
+  });
+
+  it('invalid event skipped, valid sibling written', () => {
+    const stream = seedStream('d-in5');
+    const ctrl = makeReady(stream);
+    const ws = fakeWs();
+    stream.viewers.set('v1', ws);
+    input({ deviceId: 'd-in5', viewerId: 'v1', events: [{ kind: 'touch', action: 'press' }, down()] }, ws);
+    expect(ctrl.writes).toHaveLength(1);
+    expect(isTouch(ctrl.writes[0], ACTION_DOWN)).toBe(true);
+    expect(stream.controlChannel.counters('v1').rejected).toBe(1);
+  });
+
+  it('unknown viewer → error, nothing written', () => {
+    vi.useFakeTimers();
+    const stream = seedStream('d-in6');
+    const ctrl = makeReady(stream);
+    const ws = fakeWs();
+    const other = fakeWs();
+    stream.viewers.set('v1', other);
+    input({ deviceId: 'd-in6', viewerId: 'v1', events: [down()] }, ws); // bound to another socket
+    input({ deviceId: 'd-in6', viewerId: 'nobody', events: [down()] }, ws);
+    expect(ctrl.writes).toHaveLength(0);
+    expect(ws.ofType('error')).toEqual([{ type: 'error', error: 'device-input: unknown viewer' }]);
+    vi.advanceTimersByTime(1001);
+    input({ deviceId: 'd-in6', viewerId: 'nobody', events: [down()] }, ws);
+    expect(ws.ofType('error')).toHaveLength(2);
+    expect(fakeDm.noteHumanInput).not.toHaveBeenCalled();
+  });
+
+  it('no stream → device-input-state unavailable/no-stream, rate limited', () => {
+    vi.useFakeTimers();
+    const ws = fakeWs();
+    input({ deviceId: 'd-none', viewerId: 'v1', events: [down()] }, ws);
+    input({ deviceId: 'd-none', viewerId: 'v1', events: [down()] }, ws);
+    expect(ws.ofType('device-input-state')).toEqual([
+      { type: 'device-input-state', deviceId: 'd-none', state: 'unavailable', reason: 'no-stream' },
+    ]);
+    vi.advanceTimersByTime(1001);
+    input({ deviceId: 'd-none', viewerId: 'v1', events: [down()] }, ws);
+    expect(ws.ofType('device-input-state')).toHaveLength(2);
+    // A different socket has its own limit.
+    const ws2 = fakeWs();
+    input({ deviceId: 'd-none', viewerId: 'v1', events: [down()] }, ws2);
+    expect(ws2.ofType('device-input-state')).toHaveLength(1);
+  });
+
+  it('start still pending → no-stream, nothing written', () => {
+    const stream = seedStream('d-pend');
+    const ctrl = makeReady(stream);
+    const ws = fakeWs();
+    stream.viewers.set('v1', ws);
+    __setPendingForTest('d-pend', new Promise(() => {}));
+    try {
+      input({ deviceId: 'd-pend', viewerId: 'v1', events: [down()] }, ws);
+    } finally {
+      __setPendingForTest('d-pend', null);
+    }
+    expect(ctrl.writes).toHaveLength(0);
+    expect(ws.ofType('device-input-state')[0]).toMatchObject({ state: 'unavailable', reason: 'no-stream' });
+  });
+
+  it('two back-to-back messages write in order', () => {
+    const stream = seedStream('d-in7');
+    const ctrl = makeReady(stream);
+    const ws = fakeWs();
+    stream.viewers.set('v1', ws);
+    input({ deviceId: 'd-in7', viewerId: 'v1', events: [down()] }, ws);
+    input({ deviceId: 'd-in7', viewerId: 'v1', events: [up()] }, ws);
+    expect(ctrl.writes).toHaveLength(2);
+    expect(isTouch(ctrl.writes[0], ACTION_DOWN)).toBe(true);
+    expect(isTouch(ctrl.writes[1], ACTION_UP)).toBe(true);
+  });
+
+  it('same viewerId from new socket releases old pointers before new down', async () => {
+    const stream = seedStream('d-rebind');
+    const ctrl = makeReady(stream);
+    const ws1 = fakeWs();
+    await handler('device-stream-start')({ deviceId: 'd-rebind', viewerId: 'v1' }, ws1);
+    input({ deviceId: 'd-rebind', viewerId: 'v1', events: [down()] }, ws1);
+
+    const ws2 = fakeWs();
+    await handler('device-stream-start')({ deviceId: 'd-rebind', viewerId: 'v1' }, ws2);
+    expect(stream.viewers.get('v1')).toBe(ws2);
+    input({ deviceId: 'd-rebind', viewerId: 'v1', events: [down()] }, ws2);
+
+    expect(ctrl.writes).toHaveLength(3);
+    expect(isTouch(ctrl.writes[0], ACTION_DOWN)).toBe(true);
+    expect(isTouch(ctrl.writes[1], ACTION_UP)).toBe(true);
+    expect(isTouch(ctrl.writes[2], ACTION_DOWN)).toBe(true);
+    // The old socket can no longer drive this viewer.
+    input({ deviceId: 'd-rebind', viewerId: 'v1', events: [up()] }, ws1);
+    expect(ctrl.writes).toHaveLength(3);
+  });
+
+  it('old socket closing after rebind releases nothing', async () => {
+    const stream = seedStream('d-rebind2');
+    const ctrl = makeReady(stream);
+    const ws1 = fakeWs();
+    const ws2 = fakeWs();
+    await handler('device-stream-start')({ deviceId: 'd-rebind2', viewerId: 'v1' }, ws1);
+    await handler('device-stream-start')({ deviceId: 'd-rebind2', viewerId: 'v1' }, ws2);
+    input({ deviceId: 'd-rebind2', viewerId: 'v1', events: [down()] }, ws2);
+    const before = ctrl.writes.length;
+    ws1.emit('close');
+    expect(ctrl.writes).toHaveLength(before);
+    expect(stream.viewers.get('v1')).toBe(ws2);
+    // The bound socket closing does release.
+    ws2.emit('close');
+    expect(ctrl.writes).toHaveLength(before + 1);
+    expect(isTouch(ctrl.writes[before], ACTION_UP)).toBe(true);
+  });
+
+  it('stream stop releases the viewer\'s held pointers', () => {
+    const stream = seedStream('d-stop');
+    const ctrl = makeReady(stream);
+    const ws = fakeWs();
+    stream.viewers.set('v1', ws);
+    input({ deviceId: 'd-stop', viewerId: 'v1', events: [down()] }, ws);
+    handler('device-stream-stop')({ deviceId: 'd-stop', viewerId: 'v1' }, ws);
+    expect(ctrl.writes).toHaveLength(2);
+    expect(isTouch(ctrl.writes[1], ACTION_UP)).toBe(true);
+    expect(stream.viewers.has('v1')).toBe(false);
+    expect(ws.ofType('device-stream-stopped')).toEqual([{ type: 'device-stream-stopped', deviceId: 'd-stop', reason: 'stopped' }]);
+  });
+
+  it('stream stop without viewerId releases every viewer bound to that socket', () => {
+    const stream = seedStream('d-stop2');
+    const ctrl = makeReady(stream);
+    const ws = fakeWs();
+    const other = fakeWs();
+    stream.viewers.set('a', ws);
+    stream.viewers.set('b', ws);
+    stream.viewers.set('c', other);
+    input({ deviceId: 'd-stop2', viewerId: 'a', events: [down()] }, ws);
+    input({ deviceId: 'd-stop2', viewerId: 'b', events: [down()] }, ws);
+    input({ deviceId: 'd-stop2', viewerId: 'c', events: [down()] }, other);
+    handler('device-stream-stop')({ deviceId: 'd-stop2' }, ws);
+    expect(ctrl.writes.slice(3).every((b: Buffer) => isTouch(b, ACTION_UP))).toBe(true);
+    expect(ctrl.writes).toHaveLength(5);
+    expect([...stream.viewers.keys()]).toEqual(['c']);
+  });
+});
+
+// ---- scrcpy lifecycle -------------------------------------------------------
+
+describe('scrcpy lifecycle → input state', () => {
+  function liveScrcpyStream(id: string) {
+    const stream = seedStream(id, { scrcpyProcess: fakeProc(), scrcpyLastStartAt: Date.now() });
+    stream.viewers.set('v1', fakeWs());
+    makeReady(stream);
+    const video = fakeVideoSocket();
+    return { stream, video };
+  }
+
+  it('unexpected scrcpy death then respawn stays paused, not unavailable', async () => {
+    vi.useFakeTimers();
+    const { stream, video } = liveScrcpyStream('d-death');
+    const relaunch = vi.fn(async () => true);
+    attachScrcpyVideoCloseHandler('d-death', stream, video, PROPS as any, { relaunch, kill: async () => {} });
+    attachScrcpyExitHandlerForTest('d-death', stream, stream.scrcpyProcess);
+    const proc = stream.scrcpyProcess;
+    video.emit('close');
+    expect(stream.controlChannel.state).toBe('paused');
+    expect(stream.controlChannel.reason).toBe('restart');
+    proc.emit('exit', 1); // interim polling: input state untouched
+    expect(stream.controlChannel.state).toBe('paused');
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(relaunch).toHaveBeenCalledTimes(1);
+    expect(stream.controlChannel.state).toBe('paused');
+    expect(stream.controlChannel.reason).toBe('restart');
+  });
+
+  it('close then exit ends unavailable/fallback-polling (relaunch fails)', async () => {
+    vi.useFakeTimers();
+    const { stream, video } = liveScrcpyStream('d-ce');
+    attachScrcpyVideoCloseHandler('d-ce', stream, video, PROPS as any, { relaunch: async () => false, kill: async () => {} });
+    attachScrcpyExitHandlerForTest('d-ce', stream, stream.scrcpyProcess);
+    const proc = stream.scrcpyProcess;
+    video.emit('close');
+    proc.emit('exit', 1);
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(stream.controlChannel.state).toBe('unavailable');
+    expect(stream.controlChannel.reason).toBe('fallback-polling');
+    expect(stream.videoKind).toBe('jpeg');
+    expect(stream.pollTimer).not.toBeNull();
+  });
+
+  it('exit then close ends unavailable/fallback-polling', () => {
+    vi.useFakeTimers();
+    const { stream, video } = liveScrcpyStream('d-ec');
+    const relaunch = vi.fn(async () => true);
+    attachScrcpyVideoCloseHandler('d-ec', stream, video, PROPS as any, { relaunch, kill: async () => {} });
+    attachScrcpyExitHandlerForTest('d-ec', stream, stream.scrcpyProcess);
+    stream.scrcpyProcess.emit('exit', 1);
+    expect(stream.controlChannel.state).toBe('ready'); // exit handler leaves the channel alone
+    video.emit('close');
+    expect(stream.controlChannel.state).toBe('unavailable');
+    expect(stream.controlChannel.reason).toBe('fallback-polling');
+    expect(stream.videoKind).toBe('jpeg');
+    expect(stream.scrcpyControlSocket).toBeNull();
+    expect(relaunch).not.toHaveBeenCalled();
+  });
+
+  it('relaunch failure ends unavailable/fallback-polling', async () => {
+    vi.useFakeTimers();
+    const { stream, video } = liveScrcpyStream('d-relfail');
+    attachScrcpyVideoCloseHandler('d-relfail', stream, video, PROPS as any, {
+      relaunch: async () => { throw new Error('boom'); },
+      kill: async () => {},
+    });
+    triggerStreamResetForTest(stream, 'manual');
+    expect(stream.controlChannel.state).toBe('paused');
+    video.emit('close');
+    await vi.advanceTimersByTimeAsync(500);
+    expect(stream.controlChannel.state).toBe('unavailable');
+    expect(stream.controlChannel.reason).toBe('fallback-polling');
+    expect(stream.videoKind).toBe('jpeg');
+    expect(stream.pollTimer).not.toBeNull();
+  });
+
+  it('relaunch returning false after a controlled restart ends unavailable/fallback-polling', async () => {
+    vi.useFakeTimers();
+    const { stream, video } = liveScrcpyStream('d-relfalse');
+    attachScrcpyVideoCloseHandler('d-relfalse', stream, video, PROPS as any, { relaunch: async () => false, kill: async () => {} });
+    triggerStreamResetForTest(stream, 'manual');
+    video.emit('close');
+    await vi.advanceTimersByTimeAsync(500);
+    expect(stream.controlChannel.reason).toBe('fallback-polling');
+    expect(stream.pollTimer).not.toBeNull();
+  });
+
+  it('giving up after rapid restarts ends unavailable/fallback-polling', () => {
+    const { stream, video } = liveScrcpyStream('d-giveup');
+    stream.scrcpyRestartCount = 2;
+    attachScrcpyVideoCloseHandler('d-giveup', stream, video, PROPS as any, { relaunch: async () => true, kill: async () => {} });
+    video.emit('close');
+    expect(stream.controlChannel.state).toBe('unavailable');
+    expect(stream.controlChannel.reason).toBe('fallback-polling');
+    expect(stream.videoKind).toBe('jpeg');
+  });
+
+  it('close with no viewers ends unavailable/stopped', () => {
+    const { stream, video } = liveScrcpyStream('d-noview');
+    stream.viewers.clear();
+    attachScrcpyVideoCloseHandler('d-noview', stream, video, PROPS as any, { relaunch: async () => true, kill: async () => {} });
+    video.emit('close');
+    expect(stream.controlChannel.state).toBe('unavailable');
+    expect(stream.controlChannel.reason).toBe('stopped');
+  });
+
+  it('a stopped stream\'s late close and exit touch nothing', () => {
+    const { stream, video } = liveScrcpyStream('d-late');
+    const relaunch = vi.fn(async () => true);
+    attachScrcpyVideoCloseHandler('d-late', stream, video, PROPS as any, { relaunch, kill: async () => {} });
+    const proc = stream.scrcpyProcess;
+    attachScrcpyExitHandlerForTest('d-late', stream, proc);
+    stopStream('d-late');
+    const reason = stream.controlChannel.reason;
+    proc.emit('exit', 1);
+    video.emit('close');
+    expect(stream.controlChannel.reason).toBe(reason);
+    expect(stream.pollTimer).toBeNull();
+    expect(relaunch).not.toHaveBeenCalled();
+  });
+
+  it('control socket connect failure is reported as no-control-socket (attach then first frame stays unavailable)', () => {
+    // Exercised through the channel directly: the connect-failure site calls
+    // markUnavailable('no-control-socket'); a later first frame cannot make it ready.
+    const stream = seedStream('d-noctrl');
+    attachScrcpyH264Pipeline(stream, fakeVideoSocket());
+    stream.controlChannel.markUnavailable('no-control-socket');
+    stream.controlChannel.setCaptureReady(true);
+    expect(stream.controlChannel.state).toBe('unavailable');
+  });
+});
+
+describe('keyframes and the per-run generation', () => {
+  it('keyframe request before first frame after restart is dropped', () => {
+    const stream = seedStream('d-kf');
+    const v1 = fakeVideoSocket();
+    attachScrcpyH264Pipeline(stream, v1);
+    const c1 = fakeControlSocket();
+    attachScrcpyControlSocket(stream, c1);
+    v1.emit('data', Buffer.from([0, 0, 0, 1, 0x67]));
+    expect(stream.controlChannel.state).toBe('ready');
+    expect(stream.keyframeCoordinator.request()).toBe('sent');
+    expect(c1.writes.filter((b: Buffer) => b[0] === RESET_VIDEO_BYTE)).toHaveLength(1);
+
+    triggerStreamResetForTest(stream, 'manual');
+    const v2 = fakeVideoSocket();
+    attachScrcpyH264Pipeline(stream, v2);
+    const c2 = fakeControlSocket();
+    attachScrcpyControlSocket(stream, c2);
+    expect(stream.controlChannel.state).toBe('paused');
+    stream.keyframeCoordinator.request();
+    expect(c2.writes).toHaveLength(0);
+
+    v2.emit('data', Buffer.from([0, 0, 0, 1, 0x67]));
+    expect(stream.controlChannel.state).toBe('ready');
+    stream.keyframeCoordinator.reset();
+    stream.keyframeCoordinator.request();
+    expect(c2.writes.filter((b: Buffer) => b.length === 1 && b[0] === RESET_VIDEO_BYTE)).toHaveLength(1);
+  });
+
+  it('a previous run\'s first frame never marks the new run ready', () => {
+    const stream = seedStream('d-gen');
+    const oldVideo = fakeVideoSocket();
+    attachScrcpyH264Pipeline(stream, oldVideo); // run 1: no frame yet
+    const newVideo = fakeVideoSocket();
+    attachScrcpyH264Pipeline(stream, newVideo); // run 2
+    const ctrl = fakeControlSocket();
+    attachScrcpyControlSocket(stream, ctrl);
+
+    oldVideo.emit('data', Buffer.from([0, 0, 0, 1, 0x67])); // late, stale
+    expect(stream.controlChannel.state).toBe('paused');
+    expect(stream.captureReady).toBe(false);
+    stream.keyframeCoordinator.request();
+    expect(ctrl.writes).toHaveLength(0);
+
+    newVideo.emit('data', Buffer.from([0, 0, 0, 1, 0x67]));
+    expect(stream.controlChannel.state).toBe('ready');
+    expect(stream.captureReady).toBe(true);
+  });
+
+  it('device-touch keeps requesting keyframes through the coordinator', async () => {
+    const stream = seedStream('d-touch', { minitouchSocket: { write: vi.fn() } });
+    const ctrl = makeReady(stream);
+    await handler('device-touch')({ deviceId: 'd-touch', eventType: 'down', x: 1, y: 1 }, fakeWs());
+    expect(ctrl.writes.filter((b: Buffer) => b.length === 1 && b[0] === RESET_VIDEO_BYTE)).toHaveLength(1);
+  });
+});
+
+// ---- stop / restart ---------------------------------------------------------
+
+describe('stopStream and device-stream-restart', () => {
+  it('stopStream sends device-stream-stopped with reason to every viewer', () => {
+    const stream = seedStream('d-stopall', { videoKind: 'jpeg' });
+    const a = fakeWs();
+    const b = fakeWs();
+    stream.viewers.set('a1', a);
+    stream.viewers.set('a2', a); // one socket, two viewers: one message
+    stream.viewers.set('b1', b);
+    stopStream('d-stopall', 'idle');
+    expect(a.ofType('device-stream-stopped')).toEqual([{ type: 'device-stream-stopped', deviceId: 'd-stopall', reason: 'idle' }]);
+    expect(b.ofType('device-stream-stopped')).toEqual([{ type: 'device-stream-stopped', deviceId: 'd-stopall', reason: 'idle' }]);
+    expect(stream.controlChannel.state).toBe('unavailable');
+    expect(stream.controlChannel.reason).toBe('stopped');
+    expect(activeStreams.has('d-stopall')).toBe(false);
+  });
+
+  it('stopStream lifts held pointers, ends the control socket and defers the scrcpy kill', async () => {
+    vi.useFakeTimers();
+    const proc = fakeProc();
+    const stream = seedStream('d-stopheld', { scrcpyProcess: proc });
+    const ctrl = makeReady(stream);
+    ctrl.end = vi.fn(); // never finishes: the 100 ms timer must fire the kill
+    const ws = fakeWs();
+    stream.viewers.set('v1', ws);
+    input({ deviceId: 'd-stopheld', viewerId: 'v1', events: [down()] }, ws);
+    stopStream('d-stopheld');
+    expect(ctrl.writes).toHaveLength(2);
+    expect(isTouch(ctrl.writes[1], ACTION_UP)).toBe(true);
+    expect(ctrl.end).toHaveBeenCalled();
+    expect(ctrl.destroy).not.toHaveBeenCalled();
+    expect(proc.kill).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(100);
+    expect(proc.kill).toHaveBeenCalledTimes(1);
+  });
+
+  it('stopStream kills scrcpy on the control socket finish when that comes first', async () => {
+    const proc = fakeProc();
+    const stream = seedStream('d-stopfin', { scrcpyProcess: proc });
+    makeReady(stream);
+    const ws = fakeWs();
+    stream.viewers.set('v1', ws);
+    input({ deviceId: 'd-stopfin', viewerId: 'v1', events: [down()] }, ws);
+    stopStream('d-stopfin');
+    expect(proc.kill).not.toHaveBeenCalled();
+    await Promise.resolve(); // fake end() emits finish on a microtask
+    expect(proc.kill).toHaveBeenCalledTimes(1);
+  });
+
+  it('stopStream with nothing held destroys the control socket and kills at once', () => {
+    const proc = fakeProc();
+    const stream = seedStream('d-stopnone', { scrcpyProcess: proc });
+    const ctrl = makeReady(stream);
+    stopStream('d-stopnone');
+    expect(ctrl.destroy).toHaveBeenCalled();
+    expect(proc.kill).toHaveBeenCalledTimes(1);
+  });
+
+  it('device-stream-restart keeps other viewers and releases held pointers on new ready', async () => {
+    vi.useFakeTimers();
+    const old = seedStream('d-restart', { videoKind: 'h264' });
+    const oldCtrl = makeReady(old);
+    const a = fakeWs();
+    const b = fakeWs();
+    old.viewers.set('A', a);
+    old.viewers.set('B', b);
+    input({ deviceId: 'd-restart', viewerId: 'A', events: [down()] }, a);
+    expect(oldCtrl.writes).toHaveLength(1);
+    // The control socket dies with the finger still down: paused, pointer held.
+    oldCtrl.emit('close');
+    expect(old.controlChannel.state).toBe('paused');
+
+    __setStartStreamOverridesForTest({
+      getDeviceProperties: async () => ({ ...PROPS }),
+      tryStartMinicap: async () => false,
+      startMinitouch: async () => false,
+      tryStartScrcpy: async () => true,
+    });
+    await handler('device-stream-restart')({ deviceId: 'd-restart', viewerId: 'A' }, a);
+
+    const fresh: any = activeStreams.get('d-restart');
+    expect(fresh).toBeDefined();
+    expect(fresh).not.toBe(old);
+    expect(fresh.viewers.get('A')).toBe(a);
+    expect(fresh.viewers.get('B')).toBe(b);
+    for (const ws of [a, b]) {
+      expect(ws.ofType('device-stream-stopped')).toEqual([{ type: 'device-stream-stopped', deviceId: 'd-restart', reason: 'restarted' }]);
+      const msgs = ws.msgs();
+      const i = msgs.findIndex((m: any) => m.type === 'device-stream-started');
+      expect(msgs[i]).toMatchObject({ backend: 'scrcpy', video: 'h264', input: 'scrcpy' });
+      expect(msgs[i + 1]).toMatchObject({ type: 'device-input-state', deviceId: 'd-restart' });
+    }
+
+    // New run becomes ready: the carried pointer is lifted first.
+    const newCtrl = fakeControlSocket();
+    attachScrcpyControlSocket(fresh, newCtrl);
+    fresh.controlChannel.setCaptureReady(true);
+    expect(newCtrl.writes.length).toBeGreaterThanOrEqual(1);
+    expect(isTouch(newCtrl.writes[0], ACTION_UP)).toBe(true);
+    // ...and B's state change was broadcast.
+    expect(b.ofType('device-input-state').at(-1)).toMatchObject({ state: 'ready', reason: null });
+
+    // B's socket closing is handled by the new stream.
+    b.emit('close');
+    expect(fresh.viewers.has('B')).toBe(false);
+    vi.clearAllTimers();
+  });
+
+  it('device-stream-restart from a ready stream releases on the old socket and carries nothing', async () => {
+    vi.useFakeTimers();
+    const old = seedStream('d-restart2', { videoKind: 'h264' });
+    const oldCtrl = makeReady(old);
+    const a = fakeWs();
+    old.viewers.set('A', a);
+    input({ deviceId: 'd-restart2', viewerId: 'A', events: [down()] }, a);
+    __setStartStreamOverridesForTest({
+      getDeviceProperties: async () => ({ ...PROPS }),
+      tryStartMinicap: async () => false,
+      startMinitouch: async () => false,
+      tryStartScrcpy: async () => true,
+    });
+    await handler('device-stream-restart')({ deviceId: 'd-restart2', viewerId: 'A' }, a);
+    expect(isTouch(oldCtrl.writes[1], ACTION_UP)).toBe(true);
+    const fresh: any = activeStreams.get('d-restart2');
+    const newCtrl = fakeControlSocket();
+    attachScrcpyControlSocket(fresh, newCtrl);
+    fresh.controlChannel.setCaptureReady(true);
+    expect(newCtrl.writes).toHaveLength(0);
+    vi.clearAllTimers();
+  });
+
+  it('startDeviceStream reports backend-minicap / backend-polling as unavailable', async () => {
+    vi.useFakeTimers();
+    __setStartStreamOverridesForTest({
+      getDeviceProperties: async () => ({ ...PROPS }),
+      tryStartMinicap: async () => true,
+      startMinitouch: async () => false,
+      tryStartScrcpy: async () => false,
+    });
+    const ws = fakeWs();
+    await handler('device-stream-start')({ deviceId: 'd-mc', viewerId: 'v1' }, ws);
+    expect(ws.ofType('device-stream-started')[0]).toMatchObject({ video: 'jpeg', input: 'legacy' });
+    expect(ws.ofType('device-input-state').at(-1)).toMatchObject({ state: 'unavailable', reason: 'backend-minicap' });
+
+    __setStartStreamOverridesForTest({
+      getDeviceProperties: async () => ({ ...PROPS }),
+      tryStartMinicap: async () => false,
+      startMinitouch: async () => false,
+      tryStartScrcpy: async () => false,
+    });
+    const ws2 = fakeWs();
+    await handler('device-stream-start')({ deviceId: 'd-pl', viewerId: 'v1' }, ws2);
+    expect(ws2.ofType('device-stream-started')[0]).toMatchObject({ backend: 'polling', video: 'jpeg', input: 'legacy' });
+    expect(ws2.ofType('device-input-state').at(-1)).toMatchObject({ state: 'unavailable', reason: 'backend-polling' });
+    vi.clearAllTimers();
+  });
+});
+
+// ---- time-sync --------------------------------------------------------------
+
+describe('time-sync', () => {
+  it('time-sync echoes t0 with hostNow', () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(1_700_000_000_000);
+    const ws = fakeWs();
+    handler('time-sync')({ action: 'time-sync', t0: 123.5 }, ws);
+    expect(ws.msgs()).toEqual([{ type: 'time-sync', t0: 123.5, hostNow: 1_700_000_000_000 }]);
+  });
+
+  it('ignores a non-finite t0', () => {
+    const ws = fakeWs();
+    handler('time-sync')({ action: 'time-sync', t0: 'now' }, ws);
+    handler('time-sync')({ action: 'time-sync' }, ws);
+    handler('time-sync')({ action: 'time-sync', t0: Infinity }, ws);
+    expect(ws.send).not.toHaveBeenCalled();
+  });
+});

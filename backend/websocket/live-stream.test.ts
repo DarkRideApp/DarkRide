@@ -738,3 +738,67 @@ describe('join keyframe gating (capture-ready)', () => {
     }
   });
 });
+
+describe('scrcpy server args and control socket', () => {
+  it('buildScrcpyServerArgs includes control=true and clipboard_autosync=false', async () => {
+    const { buildScrcpyServerArgs } = await import('./live-stream');
+    const args = buildScrcpyServerArgs({ version: '3.3.4', maxSize: 900, maxFps: 30, bitrate: 4_000_000, iframeIntervalS: 10 });
+    expect(args).toContain('control=true');
+    expect(args).toContain('clipboard_autosync=false');
+    expect(args).toContain('raw_stream=true');
+    expect(args).toContain('max_size=900');
+    expect(args).toContain('max_fps=30');
+    expect(args).toContain('video_bit_rate=4000000');
+    expect(args).toContain('video_codec_options=i-frame-interval=10');
+    expect(args.slice(0, 5)).toEqual(['CLASSPATH=/data/local/tmp/scrcpy-server.jar', 'app_process', '/', 'com.genymobile.scrcpy.Server', '3.3.4']);
+  });
+
+  it('attachScrcpyControlSocket: unsolicited close → paused/restart; close after reset destroy does not double-detach', async () => {
+    const { EventEmitter } = await import('events');
+    const { attachScrcpyControlSocket, triggerStreamResetForTest } = await import('./live-stream');
+    const mkSock = () => {
+      const s = new EventEmitter() as any;
+      s.write = vi.fn(() => true);
+      s.writableLength = 0;
+      s.destroy = vi.fn();
+      return s;
+    };
+    const mkStream = () => {
+      const stream: any = {
+        deviceId: 'dev_ctrl',
+        viewers: new Map(),
+        broadcaster: null,
+        scrcpyControlSocket: null,
+        scrcpyProcess: null,
+        bitrateState: newAdapterState(),
+        keyframeCoordinator: { reset: () => {} },
+        controlChannel: new ControlChannel({ onStateChange: () => {} }),
+      };
+      return stream;
+    };
+
+    // Unsolicited close.
+    const s1 = mkStream();
+    const sock1 = mkSock();
+    attachScrcpyControlSocket(s1, sock1);
+    expect(s1.scrcpyControlSocket).toBe(sock1);
+    expect(sock1.listenerCount('data')).toBe(1);
+    s1.controlChannel.setCaptureReady(true);
+    expect(s1.controlChannel.state).toBe('ready');
+    sock1.emit('close');
+    expect(s1.scrcpyControlSocket).toBeNull();
+    expect(s1.controlChannel.state).toBe('paused');
+    expect(s1.controlChannel.reason).toBe('restart');
+
+    // Close after the reset already destroyed it: one detach only.
+    const s2 = mkStream();
+    const sock2 = mkSock();
+    attachScrcpyControlSocket(s2, sock2);
+    const detach = vi.spyOn(s2.controlChannel, 'detach');
+    triggerStreamResetForTest(s2, 'manual');
+    expect(sock2.destroy).toHaveBeenCalled();
+    expect(detach).toHaveBeenCalledTimes(1);
+    sock2.emit('close');
+    expect(detach).toHaveBeenCalledTimes(1);
+  });
+});
