@@ -19,7 +19,10 @@
  *  - down/up of a non-first pointer is turned into POINTER_DOWN/UP by the
  *    server, so we only ever send DOWN/UP/MOVE/CANCEL;
  *  - before the first video frame there is no display mapping, so input is
- *    only 'ready' once a sink is attached AND capture has produced a frame.
+ *    only 'ready' once a sink is attached AND capture has produced a frame;
+ *  - PointersState holds at most 10 pointers (MAX_POINTERS) for every id
+ *    together, and ignores a down beyond that, so the channel caps held
+ *    pointers across all viewers at the same number.
  *
  * Keys get the same guarantee: every key a viewer holds down is lifted by
  * the viewer's own key up, or by a synthetic INJECT_KEYCODE up (with the
@@ -58,6 +61,8 @@ export interface ControlSink {
  *    keys when input became ready again (resume, or restoreHeld into a ready
  *    channel).
  *    Releases done by releaseViewer while ready are not counted here.
+ *  - droppedPointerLimit: downs of a new pointer refused because
+ *    MAX_HELD_POINTERS were already held across all viewers.
  *  - firstInputAt: Date.now() of the first send() call, or null.
  * Counters survive releaseViewer so they can be read after a viewer leaves.
  */
@@ -67,6 +72,7 @@ export interface ViewerCounters {
   droppedPaused: number;
   droppedUnheld: number;
   droppedBackpressure: number;
+  droppedPointerLimit: number;
   stuckReleases: number;
   firstInputAt: number | null;
 }
@@ -109,6 +115,8 @@ export interface ControlChannelOptions {
 }
 
 const DEFAULT_MAX_BUFFERED = 262144;
+/** scrcpy's PointersState.MAX_POINTERS: pointers held at once, all viewers together. */
+export const MAX_HELD_POINTERS = 10;
 const SLOT_WIDTH = 16;
 
 const ACTION_DOWN = 0;
@@ -122,6 +130,7 @@ const zeroCounters = (): ViewerCounters => ({
   droppedPaused: 0,
   droppedUnheld: 0,
   droppedBackpressure: 0,
+  droppedPointerLimit: 0,
   stuckReleases: 0,
   firstInputAt: null,
 });
@@ -368,6 +377,11 @@ export class ControlChannel {
     if (ev.action === 'down') {
       if (congested) {
         c.droppedBackpressure++;
+        return 'dropped';
+      }
+      // scrcpy would ignore it; its later move/up are then dropped as unheld.
+      if (!existing && this.held.size >= MAX_HELD_POINTERS) {
+        c.droppedPointerLimit++;
         return 'dropped';
       }
       this.lastSize = { w: ev.w, h: ev.h };

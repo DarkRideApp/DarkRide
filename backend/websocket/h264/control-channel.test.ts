@@ -586,8 +586,45 @@ describe('ControlChannel', () => {
       droppedPaused: 0,
       droppedUnheld: 0,
       droppedBackpressure: 0,
+      droppedPointerLimit: 0,
       stuckReleases: 0,
       firstInputAt: null,
+    });
+  });
+
+  describe('pointer limit across viewers', () => {
+    it('drops a down beyond 10 held pointers and counts it; its move and up are unheld', () => {
+      const c = readyChannel();
+      for (let i = 0; i < 6; i++) expect(c.send('a', touch('down', i))).toBe('sent');
+      for (let i = 0; i < 4; i++) expect(c.send('b', touch('down', i))).toBe('sent');
+      const before = sink.writes.length;
+
+      expect(c.send('b', touch('down', 4))).toBe('dropped');
+      expect(c.send('c', touch('down', 0))).toBe('dropped');
+      expect(c.send('b', touch('move', 4))).toBe('dropped');
+      expect(c.send('b', touch('up', 4))).toBe('dropped');
+
+      expect(sink.writes.length).toBe(before);
+      expect(c.counters('b').droppedPointerLimit).toBe(1);
+      expect(c.counters('c').droppedPointerLimit).toBe(1);
+      expect(c.counters('b').droppedUnheld).toBe(2);
+    });
+
+    it('a re-down of a pointer already held is not refused at the limit', () => {
+      const c = readyChannel();
+      for (let i = 0; i < 10; i++) c.send('a', touch('down', i));
+      expect(c.send('a', touch('down', 3))).toBe('sent');
+      expect(c.counters('a').droppedPointerLimit).toBe(0);
+    });
+
+    it('frees a place when a pointer goes up or its viewer leaves', () => {
+      const c = readyChannel();
+      for (let i = 0; i < 10; i++) c.send('a', touch('down', i));
+      c.send('a', touch('up', 0));
+      expect(c.send('b', touch('down', 0))).toBe('sent');
+      expect(c.send('b', touch('down', 1))).toBe('dropped');
+      c.releaseViewer('a');
+      expect(c.send('b', touch('down', 1))).toBe('sent');
     });
   });
 

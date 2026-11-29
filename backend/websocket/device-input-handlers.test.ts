@@ -18,7 +18,8 @@ vi.mock('child_process', async (importOriginal) => {
   };
 });
 
-import { getWebsocketHandler, clearWebsocketHandlers } from './handlers';
+import { getWebsocketHandler, clearWebsocketHandlers, notifySocketScopesChanged } from './handlers';
+import { currentCaller, runWithCaller } from '../auth/request-caller';
 import {
   registerLiveStreamEndpoints,
   activeStreams,
@@ -31,6 +32,8 @@ import {
   triggerStreamResetForTest,
   __setPendingForTest,
   __setStartStreamOverridesForTest,
+  __clearCarriedInputForTest,
+  hasActiveViewers,
 } from './live-stream';
 import { ControlChannel } from './h264/control-channel';
 import { newAdapterState } from './h264/bitrate-adapter';
@@ -164,6 +167,7 @@ beforeEach(() => {
 afterEach(() => {
   vi.useRealTimers();
   __setStartStreamOverridesForTest(null);
+  __clearCarriedInputForTest();
   for (const [id, s] of activeStreams) {
     if (s.pollTimer) clearInterval(s.pollTimer);
     s.keyframeCoordinator?.reset?.();
@@ -975,6 +979,226 @@ describe('stopStream and device-stream-restart', () => {
     await handler('device-stream-start')({ deviceId: 'd-pl', viewerId: 'v1' }, ws2);
     expect(ws2.ofType('device-stream-started')[0]).toMatchObject({ backend: 'polling', video: 'jpeg', input: 'legacy' });
     expect(ws2.ofType('device-input-state').at(-1)).toMatchObject({ state: 'unavailable', reason: 'backend-polling' });
+    vi.clearAllTimers();
+  });
+});
+
+// ---- held input across streams, failed restarts -----------------------------
+
+const SCRCPY_START = {
+  getDeviceProperties: async () => ({ ...PROPS }),
+  tryStartMinicap: async () => false,
+  startMinitouch: async () => false,
+  tryStartScrcpy: async () => true,
+};
+
+/** Attach a control socket to a fresh stream and let it reach ready; returns the socket. */
+function readyFresh(deviceId: string) {
+  const fresh: any = activeStreams.get(deviceId);
+  const ctrl = fakeControlSocket();
+  attachScrcpyControlSocket(fresh, ctrl);
+  fresh.controlChannel.setCaptureReady(true);
+  return ctrl;
+}
+
+const KEYCODE = 0;
+const isKeyUp = (b: Buffer, keycode: number) => b[0] === KEYCODE && b[1] === 1 && b.readInt32BE(2) === keycode;
+
+describe('held input when a stream ends without a control socket', () => {
+  it('a restart from an unavailable channel carries held pointers and keys to the new channel', async () => {
+    vi.useFakeTimers();
+    const old = seedStream('d-unav', { videoKind: 'h264' });
+    makeReady(old);
+    const a = fakeWs();
+    old.viewers.set('A', a);
+    input({ deviceId: 'd-unav', viewerId: 'A', events: [down(), { kind: 'key', action: 'down', keycode: 66, repeat: 0, metaState: 0 }] }, a);
+    old.controlChannel.markUnavailable('fallback-polling');
+    expect(old.controlChannel.state).toBe('unavailable');
+
+    __setStartStreamOverridesForTest(SCRCPY_START);
+    await handler('device-stream-restart')({ deviceId: 'd-unav', viewerId: 'A' }, a);
+    const ctrl = readyFresh('d-unav');
+
+    expect(isTouch(ctrl.writes[0], ACTION_UP)).toBe(true);
+    expect(ctrl.writes.some((b: Buffer) => isKeyUp(b, 66))).toBe(true);
+    vi.clearAllTimers();
+  });
+
+  it('a stop while paused hands held input to the device\'s next stream, which releases it before ready', async () => {
+    vi.useFakeTimers();
+    const old = seedStream('d-pstop', { videoKind: 'h264' });
+    const oldCtrl = makeReady(old);
+    const a = fakeWs();
+    old.viewers.set('A', a);
+    input({ deviceId: 'd-pstop', viewerId: 'A', events: [down()] }, a);
+    oldCtrl.emit('close'); // control socket gone: paused, finger still down
+    expect(old.controlChannel.state).toBe('paused');
+    stopStream('d-pstop');
+    expect(oldCtrl.writes).toHaveLength(1); // only the DOWN: nothing could be written
+
+    __setStartStreamOverridesForTest(SCRCPY_START);
+    const b = fakeWs();
+    await handler('device-stream-start')({ deviceId: 'd-pstop', viewerId: 'B' }, b);
+    const ctrl = readyFresh('d-pstop');
+    expect(ctrl.writes.length).toBeGreaterThanOrEqual(1);
+    expect(isTouch(ctrl.writes[0], ACTION_UP)).toBe(true);
+    expect(b.ofType('device-input-state').at(-1)).toMatchObject({ state: 'ready' });
+
+    // Released once: a later stream owes nothing.
+    stopStream('d-pstop');
+    await handler('device-stream-start')({ deviceId: 'd-pstop', viewerId: 'B' }, b);
+    expect(readyFresh('d-pstop').writes).toHaveLength(0);
+    vi.clearAllTimers();
+  });
+
+  it('held input stays owed across a stream that never becomes ready', async () => {
+    vi.useFakeTimers();
+    const old = seedStream('d-owed', { videoKind: 'h264' });
+    const oldCtrl = makeReady(old);
+    const a = fakeWs();
+    old.viewers.set('A', a);
+    input({ deviceId: 'd-owed', viewerId: 'A', events: [down()] }, a);
+    oldCtrl.emit('close');
+    stopStream('d-owed');
+
+    // A minicap stream has no scrcpy control socket: it stays unavailable.
+    __setStartStreamOverridesForTest({ ...SCRCPY_START, tryStartMinicap: async () => true });
+    await handler('device-stream-start')({ deviceId: 'd-owed', viewerId: 'A' }, a);
+    stopStream('d-owed');
+
+    __setStartStreamOverridesForTest(SCRCPY_START);
+    await handler('device-stream-start')({ deviceId: 'd-owed', viewerId: 'A' }, a);
+    expect(isTouch(readyFresh('d-owed').writes[0], ACTION_UP)).toBe(true);
+    vi.clearAllTimers();
+  });
+
+  it('a failed start keeps what it adopted for the next one', async () => {
+    vi.useFakeTimers();
+    const old = seedStream('d-failkeep', { videoKind: 'h264' });
+    const oldCtrl = makeReady(old);
+    const a = fakeWs();
+    old.viewers.set('A', a);
+    input({ deviceId: 'd-failkeep', viewerId: 'A', events: [down()] }, a);
+    oldCtrl.emit('close');
+    stopStream('d-failkeep');
+
+    __setStartStreamOverridesForTest({ ...SCRCPY_START, tryStartScrcpy: async () => { throw new Error('boom'); } });
+    await handler('device-stream-start')({ deviceId: 'd-failkeep', viewerId: 'A' }, a);
+    expect(activeStreams.has('d-failkeep')).toBe(false);
+
+    __setStartStreamOverridesForTest(SCRCPY_START);
+    await handler('device-stream-start')({ deviceId: 'd-failkeep', viewerId: 'A' }, a);
+    expect(isTouch(readyFresh('d-failkeep').writes[0], ACTION_UP)).toBe(true);
+    vi.clearAllTimers();
+  });
+
+  it('a failed restart tells the carried viewers the stream has stopped', async () => {
+    vi.useFakeTimers();
+    const old = seedStream('d-rfail', { videoKind: 'h264' });
+    const a = fakeWs();
+    const b = fakeWs();
+    const c = fakeWs();
+    old.viewers.set('A', a);
+    old.viewers.set('B', b);
+    old.viewers.set('C', c);
+    __setStartStreamOverridesForTest({ ...SCRCPY_START, tryStartScrcpy: async () => { throw new Error('boom'); } });
+    await handler('device-stream-restart')({ deviceId: 'd-rfail', viewerId: 'A' }, a);
+
+    for (const ws of [b, c]) {
+      expect(ws.ofType('device-stream-stopped')).toEqual([
+        { type: 'device-stream-stopped', deviceId: 'd-rfail', reason: 'restarted' },
+        { type: 'device-stream-stopped', deviceId: 'd-rfail', reason: 'stopped' },
+      ]);
+    }
+    // The requester gets the error instead.
+    expect(a.ofType('error')[0].error).toMatch(/Failed to restart stream: boom/);
+    expect(a.ofType('device-stream-stopped')).toEqual([{ type: 'device-stream-stopped', deviceId: 'd-rfail', reason: 'restarted' }]);
+    vi.clearAllTimers();
+  });
+});
+
+describe('a token socket that loses core.devices:read', () => {
+  it('stops viewing: its pointers are released, its viewers dropped, and it is told', () => {
+    vi.useFakeTimers();
+    const stream = seedStream('d-revoke');
+    const ctrl = makeReady(stream);
+    const ws = fakeWs();
+    const other = fakeWs();
+    stream.viewers.set('v1', ws);
+    stream.viewers.set('v2', ws);
+    stream.viewers.set('o', other);
+    input({ deviceId: 'd-revoke', viewerId: 'v1', events: [down()] }, ws);
+
+    notifySocketScopesChanged(ws, new Set(['core.traffic:read']));
+
+    expect(isTouch(ctrl.writes[1], ACTION_UP)).toBe(true);
+    expect([...stream.viewers.keys()]).toEqual(['o']);
+    expect(ws.ofType('device-stream-stopped')).toEqual([{ type: 'device-stream-stopped', deviceId: 'd-revoke', reason: 'stopped' }]);
+    expect(other.ofType('device-stream-stopped')).toEqual([]);
+    vi.clearAllTimers();
+  });
+
+  it('keeps viewing while it still holds the scope', () => {
+    const stream = seedStream('d-keep');
+    makeReady(stream);
+    const ws = fakeWs();
+    stream.viewers.set('v1', ws);
+    notifySocketScopesChanged(ws, new Set(['core.devices:read']));
+    expect(stream.viewers.get('v1')).toBe(ws);
+    expect(ws.ofType('device-stream-stopped')).toEqual([]);
+  });
+
+  it('the last viewer leaving that way starts the idle stop', () => {
+    vi.useFakeTimers();
+    const stream = seedStream('d-revoke-idle');
+    const ws = fakeWs();
+    stream.viewers.set('v1', ws);
+    notifySocketScopesChanged(ws, new Set());
+    expect(activeStreams.has('d-revoke-idle')).toBe(true);
+    vi.advanceTimersByTime(30_000);
+    expect(activeStreams.has('d-revoke-idle')).toBe(false);
+  });
+
+  it('drops its iOS viewers too', async () => {
+    vi.useFakeTimers();
+    clearWebsocketHandlers();
+    const ios: any = { isOnline: () => true, wdaStatus: async () => ({ running: true }), launchWda: async () => {}, wdaScreenshot: async () => ({ image: null }) };
+    fakeDm.getDeviceStatus = async () => ({ platform: 'ios' });
+    registerLiveStreamEndpoints(fakeDm, ios);
+    const ws = fakeWs();
+    await handler('device-stream-start')({ deviceId: 'ios-revoke', viewerId: 'v1' }, ws);
+    expect(hasActiveViewers('ios-revoke')).toBe(true);
+
+    notifySocketScopesChanged(ws, new Set());
+
+    expect(hasActiveViewers('ios-revoke')).toBe(false);
+    expect(ws.ofType('device-stream-stopped')).toEqual([{ type: 'device-stream-stopped', deviceId: 'ios-revoke', reason: 'stopped' }]);
+    vi.advanceTimersByTime(30_000);
+    vi.clearAllTimers();
+  });
+});
+
+describe('work a stream start leaves behind', () => {
+  it('does not carry the caller of the request that opened the stream', async () => {
+    vi.useFakeTimers();
+    let inStart: unknown = 'unset';
+    let inTimer: unknown = 'unset';
+    __setStartStreamOverridesForTest({
+      ...SCRCPY_START,
+      tryStartScrcpy: async () => {
+        inStart = currentCaller();
+        setTimeout(() => { inTimer = currentCaller(); }, 10);
+        return true;
+      },
+    });
+    const ws = fakeWs();
+    const caller = { via: 'apikey', effectiveScopes: new Set(['core.devices:read']) };
+    await runWithCaller(caller, () => handler('device-stream-start')({ deviceId: 'd-caller', viewerId: 'v1' }, ws));
+    vi.advanceTimersByTime(10);
+
+    expect(inStart).toBeUndefined();
+    expect(inTimer).toBeUndefined();
+    expect(ws.ofType('device-stream-started')).toHaveLength(1);
     vi.clearAllTimers();
   });
 });

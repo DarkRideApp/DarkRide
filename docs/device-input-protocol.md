@@ -4,7 +4,7 @@ Wire contract between the host and native clients (the Android remote-control ap
 
 ## Wire contract
 
-Connection: `GET /ws` upgrade with `Authorization: Bearer darkride_pat_…` (or `oauth_at_…`). No `Origin` header needed. Bad token → socket opens then closes `4001`. Bearer sockets are re-validated every 60 s (close `4001`). The server pings every 10 s and terminates a socket that misses 2 pongs.
+Connection: `GET /ws` upgrade with `Authorization: Bearer darkride_pat_…` (or `oauth_at_…`). No `Origin` header needed. Bad token → socket opens then closes `4001`. Bearer sockets are re-validated every 60 s (close `4001`); a socket whose re-validated scopes no longer include `core.devices:read` gets `device-stream-stopped {reason: "stopped"}` for each stream it was viewing, and its pointers and keys are released. The server pings every 10 s and terminates a socket that misses 2 pongs.
 
 Client → host (JSON text):
 
@@ -40,8 +40,14 @@ Host → client (JSON text; clients must ignore unknown `type`s and unknown fiel
 { "type": "video-reset", "deviceId", "reason": "congestion"|"manual", "newBitrate" }      // existing
 { "type": "video-config-change", ... }                                                      // existing
 { "type": "time-sync", "t0": <echoed>, "hostNow": <host epoch ms> }
-{ "type": "error", "error": "<text>", ... }                                                 // existing; "Insufficient scope" carries required/missing
+{ "type": "error", "error": "<text>", ... }                                                 // existing; "Insufficient scope" carries required/missing (["core.admin:*"] for an action that declares no scope)
 ```
+
+A `device-stream-restart` that fails sends the requester an `error` and every other viewer `device-stream-stopped {reason: "stopped"}` after the `restarted` one.
+
+Pointers: at most 10 are held down on a device at once, across all viewers (scrcpy's limit). A `down` for a new pointer beyond that is dropped and counted; its later `move`/`up` are dropped as unheld. Held pointers and keys are always released: by the viewer, when the viewer leaves, when input is next ready, or, when a stream ends with input paused or unavailable (no control socket to write to), by the device's next stream before it first reports `ready`.
+
+Unsubscribed broadcasts a token socket without `core.admin:*` receives: `startup-progress` and `system:restarting`, plus `device-status` and `busy-timeout-warning` when it holds `core.devices:read`. Stream messages go to a stream's viewers only.
 
 `device-input-state` is the authority for enabling input; `started.input` is a hint. It is sent after every `device-stream-started` and on every change. Binary frames (wire v2) may arrive before `device-stream-started` (cached CONFIG is sent on join). frameIds start at 1 per viewer, wrap `0xFFFFFFFF → 1`, and may restart at 1 after a scrcpy restart; clients treat a large backward jump as a reset. iOS streams send `device-input-state {unavailable, backend-wda}`.
 

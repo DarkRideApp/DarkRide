@@ -7,6 +7,7 @@ import { createLoggers } from '../logs';
 import type { ScheduleConfig, DeviceFilter, TriggerType } from '../../shared/types/api';
 import { matchesDeviceFilter, migrateDeviceFilter } from '../../shared/lib/device-filter';
 import { matchesCrontab } from '@darkrideapp/plugin-sdk/utils';
+import { runOutsideCaller } from '../auth/request-caller';
 
 const { log, error } = createLoggers('automation-scheduler');
 
@@ -191,18 +192,22 @@ export class AutomationScheduler {
     this.queue.push({ automationId, triggerType, queuedAt, deadlineAt });
     log(`Automation ${automationId} added to queue (trigger: ${triggerType})`);
 
-    // Start queue health alert timer if not already running
-    if (!this.queueAlertTimer && this.queue.length > 0) {
-      this.queueAlertTimer = setTimeout(() => {
-        if (this.queue.length > 0) {
-          error(`Queue health alert: ${this.queue.length} items pending for 5+ minutes`);
-        }
-        this.queueAlertTimer = null;
-      }, 5 * 60_000);
-    }
+    // The alert timer and the drain serve every queued entry, not only this
+    // caller's, so they run outside the current request's caller.
+    runOutsideCaller(() => {
+      // Start queue health alert timer if not already running
+      if (!this.queueAlertTimer && this.queue.length > 0) {
+        this.queueAlertTimer = setTimeout(() => {
+          if (this.queue.length > 0) {
+            error(`Queue health alert: ${this.queue.length} items pending for 5+ minutes`);
+          }
+          this.queueAlertTimer = null;
+        }, 5 * 60_000);
+      }
 
-    // Process immediately instead of waiting for next interval tick
-    this.processQueue();
+      // Process immediately instead of waiting for next interval tick
+      this.processQueue();
+    });
 
     return true;
   }

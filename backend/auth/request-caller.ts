@@ -46,3 +46,12 @@ export function mayStartAiRun(caller: RequestCaller | undefined = currentCaller(
 export function assertMayStartAiRun(): void {
   if (!mayStartAiRun()) throw new InsufficientScopeError();
 }
+
+/**
+ * Run `fn` with no current caller. For work started inside a request that
+ * outlives it and serves others (a shared stream, a queue drain, a timer),
+ * so that work never acts as whoever happened to start it.
+ */
+export function runOutsideCaller<T>(fn: () => T): T {
+  return storage.exit(fn);
+}
