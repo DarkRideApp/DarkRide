@@ -163,19 +163,12 @@ describe('authenticateBearer', () => {
 });
 
 describe('BEARER_BROADCAST_ALLOW', () => {
-  it('holds exactly the device-facing broadcast types', () => {
+  it('holds exactly the broadcast types a restricted token may receive, each with its scope', () => {
     expect([...BEARER_BROADCAST_ALLOW].sort()).toEqual([
-      'busy-timeout-warning',
-      'device-input-state',
-      'device-status',
-      'device-stream-started',
-      'device-stream-stopped',
-      'error',
-      'startup-progress',
-      'system:restarting',
-      'time-sync',
-      'video-config-change',
-      'video-reset',
+      ['busy-timeout-warning', 'core.devices:read'],
+      ['device-status', 'core.devices:read'],
+      ['startup-progress', null],
+      ['system:restarting', null],
     ]);
   });
 });

@@ -19,7 +19,7 @@ import type { AppDatabase } from '../db/index';
 import { applyMigrations } from '../test-utils/create-test-db';
 import { SessionManager } from '../auth/session-manager';
 import { setupWebSocket, broadcastToAll, getConnectedClients } from './index';
-import { registerWebsocketEndpoint } from './handlers';
+import { getWebsocketHandler, onSocketScopesChanged, registerWebsocketEndpoint } from './handlers';
 import { registerTrafficEndpoints } from '../api/traffic';
 import { registerLiveLogEndpoints } from './livelog-handlers';
 import { registerLiveStreamEndpoints } from './live-stream';
@@ -236,6 +236,23 @@ describe('/ws bearer auth', () => {
     c.ws.close();
   });
 
+  it('revalidation tells scope listeners the socket\'s new scope set', async () => {
+    const erin = insertUser(`erin-${randomBytes(3).toString('hex')}`, ['core.devices:read', 'core.traffic:read']);
+    const { plain, id } = insertKey(erin, ['core.devices:read', 'core.traffic:read']);
+    const seen: string[][] = [];
+    const off = onSocketScopesChanged((socket, scopes) => {
+      if ((socket as any).authUser?.apiKeyId === id) seen.push([...scopes].sort());
+    });
+    const c = connect({ authorization: `Bearer ${plain}` });
+    await opened(c);
+    db.update(schema.users).set({ scopes: JSON.stringify(['core.traffic:read']) as any })
+      .where(eq(schema.users.id, erin)).run();
+    await sleep(200);
+    off();
+    expect(seen.at(-1)).toEqual(['core.traffic:read']);
+    c.ws.close();
+  });
+
   it('frames a revoked client sends during the close handshake are dropped', async () => {
     const { plain, id } = insertKey(bobId, ['core.devices:read']);
     const c = connect({ authorization: `Bearer ${plain}` });
@@ -318,6 +335,46 @@ describe('/ws bearer scope filter', () => {
     browser.ws.close();
   });
 
+  it('device broadcasts need core.devices:read; startup and restart notices need nothing', async () => {
+    const { plain } = insertKey(bobId, ['core.traffic:read']);
+    const c = connect({ authorization: `Bearer ${plain}` });
+    await opened(c);
+    await c.next((m) => m.type === 'startup-progress');
+    broadcastToAll({ type: 'device-status', deviceId: 'd1' });
+    broadcastToAll({ type: 'busy-timeout-warning', deviceId: 'd1' });
+    broadcastToAll({ type: 'system:restarting', message: 'x' });
+    expect(await c.next()).toEqual({ type: 'system:restarting', message: 'x' });
+    expect(c.messages.filter((m) => m.type === 'device-status' || m.type === 'busy-timeout-warning')).toEqual([]);
+    c.ws.close();
+  });
+
+  it('stream message types are not delivered as unsubscribed broadcasts', async () => {
+    const { plain } = insertKey(bobId, ['core.devices:read', 'core.devices:manage']);
+    const c = connect({ authorization: `Bearer ${plain}` });
+    await opened(c);
+    await whoami(c);
+    for (const type of ['device-stream-started', 'device-stream-stopped', 'device-input-state', 'video-reset', 'video-config-change', 'time-sync', 'error']) {
+      broadcastToAll({ type });
+    }
+    broadcastToAll({ type: 'busy-timeout-warning', deviceId: 'd1' });
+    expect(await c.next()).toEqual({ type: 'busy-timeout-warning', deviceId: 'd1' });
+    c.ws.close();
+  });
+
+  it('a restricted socket whose identity was cleared can still be refused a channel without throwing', async () => {
+    const { registerFilteredChannel } = await import('./channel-registry');
+    registerFilteredChannel('test:open-channel-cleared');
+    const { plain, id } = insertKey(bobId, ['core.devices:read']);
+    const c = connect({ authorization: `Bearer ${plain}` });
+    await opened(c);
+    await whoami(c);
+    const server = serverSocketForKey(id);
+    server.authUser = undefined;
+    expect(() => getWebsocketHandler('__ws:subscribe')!.handler({ channels: ['test:open-channel-cleared'] }, server)).not.toThrow();
+    expect(server.subscriptions.has('test:open-channel-cleared')).toBe(false);
+    c.ws.close();
+  });
+
   it('bearer socket cannot subscribe to traffic-entry without the traffic scope', async () => {
     const { plain, id } = insertKey(bobId, ['core.devices:read', 'core.devices:manage']);
     const c = connect({ authorization: `Bearer ${plain}` });
@@ -362,7 +419,7 @@ describe('/ws bearer scope filter', () => {
     const c = connect({ authorization: `Bearer ${plain}` });
     await opened(c);
     c.ws.send(JSON.stringify({ action: 'no-such-action' }));
-    expect(await c.next((m) => m.type !== 'startup-progress')).toEqual({ type: 'error', error: 'Insufficient scope' });
+    expect(await c.next((m) => m.type !== 'startup-progress')).toEqual({ type: 'error', error: 'Insufficient scope', required: ['core.admin:*'], missing: ['core.admin:*'] });
     c.ws.close();
   });
 
@@ -421,9 +478,9 @@ describe('/ws tokens holding core.admin:*', () => {
     const chat = connect({ authorization: `Bearer ${chatKey}` });
     await opened(chat);
     chat.ws.send(JSON.stringify({ action: 'ai:message', message: 'hi' }));
-    expect(await chat.next((m) => m.type !== 'startup-progress')).toEqual({ type: 'error', error: 'Insufficient scope' });
+    expect(await chat.next((m) => m.type !== 'startup-progress')).toEqual({ type: 'error', error: 'Insufficient scope', required: ['core.admin:*'], missing: ['core.admin:*'] });
     chat.ws.send(JSON.stringify({ action: 'ai:yolo', conversationId: 1, enabled: true }));
-    expect(await chat.next()).toEqual({ type: 'error', error: 'Insufficient scope' });
+    expect(await chat.next()).toEqual({ type: 'error', error: 'Insufficient scope', required: ['core.admin:*'], missing: ['core.admin:*'] });
     c.ws.close();
     chat.ws.close();
   });

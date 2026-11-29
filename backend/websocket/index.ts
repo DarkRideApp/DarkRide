@@ -1,7 +1,7 @@
 import { WebSocketServer, WebSocket, type RawData } from 'ws';
 import type { Server as HttpServer } from 'http';
 import { handleWebSocketRestApi } from '../api/api-service';
-import { getWebsocketHandler, registerWebsocketEndpoint } from './handlers';
+import { getWebsocketHandler, notifySocketScopesChanged, registerWebsocketEndpoint } from './handlers';
 import { createLoggers } from '../logs';
 import { scopeMatches } from '../auth/scope-matcher';
 import type { SessionManager } from '../auth/session-manager';
@@ -10,7 +10,7 @@ import type { AppDatabase } from '../db/index';
 import { isFilteredChannel, getRequiredScopes } from './channel-registry';
 import { verifyOrigin, buildDefaultAllowedOrigins, parseAllowedOriginsEnv } from './origin-check';
 import { cleanupSocket } from './ai-chat-handlers';
-import { authenticateBearer, BEARER_BROADCAST_ALLOW, isBearerVia, mayReachUnscoped, type AuthUser } from '../auth/bearer';
+import { authenticateBearer, BEARER_BROADCAST_ALLOW, isBearerVia, mayReachUnscoped, UNSCOPED_DENIED_REPLY, type AuthUser } from '../auth/bearer';
 import { wsActionAccessAllowed } from '../api/endpoint-scope-policy';
 import { runWithCaller } from '../auth/request-caller';
 
@@ -35,6 +35,15 @@ function isRestrictedSocket(socket: any): boolean {
   return !authUser || !mayReachUnscoped(authUser);
 }
 
+/** May this restricted socket receive an unfiltered broadcast of this type? Fails closed once `authUser` is cleared. */
+function restrictedMayReceive(socket: any, channelType: string | null): boolean {
+  if (channelType === null || !BEARER_BROADCAST_ALLOW.has(channelType)) return false;
+  const scope = BEARER_BROADCAST_ALLOW.get(channelType);
+  if (!scope) return true;
+  const scopes: Set<string> | undefined = socket?.authUser?.effectiveScopes;
+  return !!scopes && scopeMatches(scopes, scope);
+}
+
 registerWebsocketEndpoint('__ws:subscribe', (message: any, socket: any) => {
   const channels: string[] = Array.isArray(message.channels) ? message.channels : [];
   const subs: Set<string> = socket.subscriptions ?? (socket.subscriptions = new Set());
@@ -45,7 +54,7 @@ registerWebsocketEndpoint('__ws:subscribe', (message: any, socket: any) => {
     const required = getRequiredScopes(ch);
     // A restricted socket only joins channels that declare a scope. Silent, like the scope denial below.
     if (restricted && required.length === 0) {
-      log(`ws subscribe denied: bearer user=${authUser.username ?? '?'} channel=${ch} declares no scope`);
+      log(`ws subscribe denied: bearer user=${authUser?.username ?? '?'} channel=${ch} declares no scope`);
       continue;
     }
     if (required.length > 0) {
@@ -249,6 +258,8 @@ export function setupWebSocket(
           return;
         }
         (socket as any).authUser = result.authUser;
+        // Let handlers drop what the scope set no longer covers (stream viewers).
+        notifySocketScopesChanged(socket, result.authUser.effectiveScopes);
         // Drop subscriptions the narrowed scope set no longer covers.
         const subs: Set<string> | undefined = (socket as any).subscriptions;
         if (subs) {
@@ -294,7 +305,7 @@ export function setupWebSocket(
       if (isRestrictedSocket(socket)) {
         const declared = getWebsocketHandler(action)?.requires;
         if (!wsActionAccessAllowed(action, declared, (socket as any).authUser)) {
-          socket.send(JSON.stringify({ type: 'error', error: 'Insufficient scope' }));
+          socket.send(JSON.stringify(UNSCOPED_DENIED_REPLY));
           return;
         }
       }
@@ -386,8 +397,8 @@ export function broadcastToAll(message: Record<string, any>): void {
     if (filtered) {
       const subs = (client as any).subscriptions as Set<string> | undefined;
       if (!subs || !subs.has(channelType as string)) continue;
-    } else if (isRestrictedSocket(client) && (channelType === null || !BEARER_BROADCAST_ALLOW.has(channelType))) {
-      // Bearer sockets get only the device-facing allow-list unsubscribed.
+    } else if (isRestrictedSocket(client) && !restrictedMayReceive(client, channelType)) {
+      // Restricted token sockets get only the allow-list, each type behind its scope.
       continue;
     }
     client.send(data);

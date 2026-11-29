@@ -459,14 +459,14 @@ On `/ws` the cookie is checked first, and the header is used only when there is 
 
 A token's effective scopes are the key's scopes intersected with its owner's current scopes. For an OAuth token the `mcp` scope stands for the owner's full scope set. `GET /v1/auth/me` returns them as `effectiveScopes`. A token caller gets `effectiveScopes` only, without the owner's `user.scopes`.
 
-**Re-validation.** A token socket re-checks its token every 60 seconds. Revoking the key, letting it expire, or disabling its owner closes the socket with `4001` within one period. If the owner's scopes shrink, the socket's scopes shrink with them, and channel subscriptions they no longer cover are dropped. Cookie sockets are not re-validated.
+**Re-validation.** A token socket re-checks its token every 60 seconds. Revoking the key, letting it expire, or disabling its owner closes the socket with `4001` within one period. If the owner's scopes shrink, the socket's scopes shrink with them, channel subscriptions they no longer cover are dropped, and without `core.devices:read` the socket stops viewing every stream (its pointers and keys are released and it gets `device-stream-stopped`). Cookie sockets are not re-validated.
 
 **Heartbeat.** The server pings every socket every 10 seconds. A socket that misses two pongs in a row is terminated, which releases any streams it was viewing. Browsers and the `ws` library answer pings on their own.
 
 **Targets that declare no scope.** Every endpoint, WebSocket action, channel and tool can declare the scopes it needs. When it declares none:
 
 - A browser session may use it.
-- An API key or OAuth token may use it only when its effective scopes include `core.admin:*`. Otherwise HTTP answers `403 { "success": false, "error": "Insufficient scope" }` and the socket answers `{ "type": "error", "error": "Insufficient scope" }`.
+- An API key or OAuth token may use it only when its effective scopes include `core.admin:*`. Otherwise HTTP answers `403 { "success": false, "error": "Insufficient scope" }` and the socket answers `{ "type": "error", "error": "Insufficient scope", "required": ["core.admin:*"], "missing": ["core.admin:*"] }`.
 - The exceptions are listed, with reasons, in `backend/api/endpoint-scope-policy.ts`: sign-in and webhook endpoints, UI metadata any signed-in caller may read (`/v1/system/status`, `/v1/changelog`, `/v1/plugins/list`, `/v1/plugins/registry`, `/v1/tools`, which check each tool's own scope), and the subscribe and unsubscribe actions, which check each channel.
 
 The rule covers registered endpoints and `restapi` calls, WebSocket actions, filtered channels and unfiltered broadcasts, routes a plugin adds with `ctx.routes`, plugin files under `/v1/files/:namespace/*`, and tools over `/v1/tools`, MCP and `darkride_api_get`. **A plugin endpoint or tool that declares no scope therefore needs `core.admin:*` for any token.** Plugins should declare `requires` on endpoints and `requiredScope` on tools.

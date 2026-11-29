@@ -24,3 +24,20 @@ export function getWebsocketHandler(actionId: string): WsEndpointEntry | undefin
 export function clearWebsocketHandlers(): void {
   wsHandlers.clear();
 }
+
+type ScopesChangedListener = (socket: WebSocket, effectiveScopes: Set<string>) => void;
+const scopesChangedListeners = new Set<ScopesChangedListener>();
+
+/**
+ * Called after a token socket's re-validation gives it a (possibly narrower)
+ * scope set, so handlers can drop what the socket may no longer hold.
+ * Returns an unsubscribe function.
+ */
+export function onSocketScopesChanged(listener: ScopesChangedListener): () => void {
+  scopesChangedListeners.add(listener);
+  return () => { scopesChangedListeners.delete(listener); };
+}
+
+export function notifySocketScopesChanged(socket: WebSocket, effectiveScopes: Set<string>): void {
+  for (const listener of scopesChangedListeners) listener(socket, effectiveScopes);
+}

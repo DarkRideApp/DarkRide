@@ -4,7 +4,7 @@ import type { HandleMessageParams } from '../services/ai-agent';
 import type { AiToolRegistry } from '../services/ai-tools';
 import type { AiAgentFactory, BoundAgent } from '../services/ai-agent-factory';
 import { createLoggers } from '../logs';
-import { mayReachUnscoped } from '../auth/bearer';
+import { mayReachUnscoped, UNSCOPED_DENIED_REPLY } from '../auth/bearer';
 import { InsufficientScopeError } from '../auth/request-caller';
 
 const { log } = createLoggers('ai-chat');
@@ -179,7 +179,7 @@ export function registerAiChatEndpoints(deps: AiChatDeps): void {
     // A run uses the owner's full scope set, so an API key or OAuth token may
     // start one only when it holds the universal scope.
     if (!mayReachUnscoped(authUser)) {
-      sendJson(socket, { type: 'error', error: 'Insufficient scope' });
+      sendJson(socket, UNSCOPED_DENIED_REPLY);
       return;
     }
 
@@ -190,7 +190,7 @@ export function registerAiChatEndpoints(deps: AiChatDeps): void {
         agent = deps.aiFactory.forUser(userId);
       } catch (err) {
         if (err instanceof InsufficientScopeError) {
-          sendJson(socket, { type: 'error', error: 'Insufficient scope' });
+          sendJson(socket, UNSCOPED_DENIED_REPLY);
           return;
         }
         // forUser can throw if user not found — fall through to error below
@@ -371,7 +371,7 @@ export function registerAiChatEndpoints(deps: AiChatDeps): void {
   registerWebsocketEndpoint('ai:yolo', (message, socket) => {
     // YOLO lets a run skip tool confirmations, so it follows the rule for starting a run.
     if (!mayReachUnscoped((socket as any).authUser)) {
-      sendJson(socket, { type: 'error', error: 'Insufficient scope' });
+      sendJson(socket, UNSCOPED_DENIED_REPLY);
       return;
     }
     const { conversationId, requestId, enabled } = message;

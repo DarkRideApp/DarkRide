@@ -276,6 +276,6 @@ describe('ai:message when the factory refuses', () => {
     const socket = { readyState: 1, send: (d: string) => sent.push(JSON.parse(d)), on: () => {} } as any;
     socket.authUser = { userId: adminId, username: 'admin', via: 'session', effectiveScopes: new Set(['core.admin:*']) };
     await getWebsocketHandler('ai:message')!.handler({ action: 'ai:message', message: 'hi' }, socket);
-    expect(sent).toEqual([{ type: 'error', error: 'Insufficient scope' }]);
+    expect(sent).toEqual([{ type: 'error', error: 'Insufficient scope', required: ['core.admin:*'], missing: ['core.admin:*'] }]);
   });
 });

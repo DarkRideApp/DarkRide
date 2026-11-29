@@ -56,28 +56,35 @@ export function mayReachUnscoped(
   return !!caller.effectiveScopes && scopeMatches(caller.effectiveScopes, ADMIN_SCOPE);
 }
 
+/**
+ * The `/ws` error a restricted token gets for something that declares no
+ * scope (or starts an AI run), in the same shape as other scope denials.
+ */
+export const UNSCOPED_DENIED_REPLY = Object.freeze({
+  type: 'error',
+  error: 'Insufficient scope',
+  required: [ADMIN_SCOPE],
+  missing: [ADMIN_SCOPE],
+});
+
 export type BearerResult =
   | { ok: true; authUser: AuthUser }
   | { ok: false; error: 'Invalid API key' | 'API key expired' | 'API key owner is disabled' | 'Authentication required' };
 
 /**
- * Broadcast types a bearer-authenticated `/ws` socket receives without
- * subscribing. Everything else broadcast to all clients (traffic, logs,
- * automation output, …) is withheld from bearer sockets; filtered channels
- * reach them only after a scope-checked `__ws:subscribe`.
+ * Unfiltered broadcast types a restricted token socket (see
+ * `mayReachUnscoped`) receives without subscribing, each with the scope it
+ * needs (`null`: none). Everything else broadcast to all clients (traffic,
+ * logs, automation output, …) is withheld; filtered channels reach it only
+ * after a scope-checked `__ws:subscribe`. Stream messages (started, stopped,
+ * input state, video resets, time-sync) are sent to a stream's own viewers,
+ * not broadcast, so they need no entry here.
  */
-export const BEARER_BROADCAST_ALLOW: ReadonlySet<string> = new Set([
-  'startup-progress',
-  'device-stream-started',
-  'device-stream-stopped',
-  'device-input-state',
-  'video-reset',
-  'video-config-change',
-  'time-sync',
-  'error',
-  'device-status',
-  'busy-timeout-warning',
-  'system:restarting',
+export const BEARER_BROADCAST_ALLOW: ReadonlyMap<string, string | null> = new Map<string, string | null>([
+  ['startup-progress', null],
+  ['system:restarting', null],
+  ['device-status', 'core.devices:read'],
+  ['busy-timeout-warning', 'core.devices:read'],
 ]);
 
 const LAST_USED_THROTTLE_MS = 60_000;
