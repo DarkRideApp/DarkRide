@@ -95,9 +95,13 @@ ctx.tools([
 
 `requiredScope` (optional) is the scope a caller needs to see and run the tool. A tool without one is available to browser sessions and to the in-app assistant, but an API key or OAuth token (MCP, `/v1/tools`) needs `core.admin:*` to list or run it.
 
-### AI runs for a user
+### AI runs
 
-`ctx.ai.forUser(userId)` runs the assistant with that user's scopes, narrowed to your plugin's `aiScopes`. Called while the server is handling a request from an API key or OAuth token without `core.admin:*`, it throws `Insufficient scope`, and a `ctx.api()` endpoint answers 403. Called from a browser session's request, a job, or startup code, it works as usual.
+- **`ctx.ai.forRequest(req)`**: use this in endpoint and route code. It runs the assistant for the user who made the request, with that user's scopes narrowed to your plugin's `aiScopes`. The caller is read from `req.authUser`. A request from an API key or OAuth token without `core.admin:*` makes it throw `Insufficient scope`, and a `ctx.api()` endpoint answers 403. A request with no caller makes it throw `Authentication required`. The check holds wherever in the handler you call it.
+- **`ctx.ai.forUser(userId)`**: for jobs and other code with no request. It runs with that user's scopes narrowed to `aiScopes`. Its only caller check reads the caller recorded for the current async chain. Request code can lose that record (a body parser, `req.on('end')`, a queue), so endpoint code must use `forRequest(req)`.
+- **`ctx.ai.agent()`**: runs as the plugin itself, with the plugin's declared `aiScopes`. It is not tied to a caller, so the token rule does not apply to it. Keep `aiScopes` to what the plugin's own runs need.
+
+Work you start while handling a request (a promise, timer or queued task created in the handler) carries that request's caller with it. Code that should run as the server, not as the caller, can detach with `runWithCaller(undefined, fn)` from `backend/auth/request-caller.ts`.
 
 ## Tool Contexts
 

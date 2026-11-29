@@ -190,3 +190,92 @@ describe('plugin ctx.routes', () => {
     }
   });
 });
+
+describe('plugin ctx.ai.forRequest', () => {
+  let factory: AiAgentFactory;
+  let ctx: PluginContextImpl;
+
+  beforeEach(() => {
+    factory = new AiAgentFactory({
+      db, serviceUsers: new ServiceUserManager(db), apiKeys: new ApiKeyManager(db),
+      providerFactory: () => ({ kind: 'fake' } as any),
+      logger: { startCall: vi.fn().mockReturnValue(1), endCall: vi.fn() } as any,
+    });
+    ctx = new PluginContextImpl('example', new HookBusImpl(), createEmptyContributions());
+    ctx.setAiFactory(factory as any);
+    ctx.setAiScopes(['core.apk:read']);
+  });
+
+  const req = (via: string, scopes: string[], internal?: boolean) =>
+    ({ authUser: { userId: adminId, via, effectiveScopes: new Set(scopes), ...(internal ? { internal } : {}) } });
+
+  it('refuses a devices-only token even when the async caller context is lost', () => {
+    const tokenReq = req('apikey', ['core.devices:read']);
+    expect(() => runWithCaller(undefined, () => ctx.ai.forRequest(tokenReq))).toThrow(InsufficientScopeError);
+    // forUser, by contrast, trusts the (lost) context: that is why endpoint code uses forRequest.
+    expect(() => runWithCaller(undefined, () => ctx.ai.forUser(adminId))).not.toThrow();
+  });
+
+  it('allows session, admin-token and internal callers, acting for the request user', () => {
+    for (const r of [req('session', []), req('oauth', ['core.admin:*']), req('apikey', ['core.devices:read'], true)]) {
+      const agent = runWithCaller(undefined, () => ctx.ai.forRequest(r));
+      expect(agent.identity).toMatchObject({ identityType: 'plugin-acting-for-user', actorUserId: adminId });
+    }
+  });
+
+  it('uses the request caller even when a different caller is current', () => {
+    expect(() => runWithCaller({ via: 'session' }, () => ctx.ai.forRequest(req('apikey', ['core.devices:read'])))).toThrow('Insufficient scope');
+    expect(() => runWithCaller({ via: 'apikey', effectiveScopes: new Set() }, () => ctx.ai.forRequest(req('session', [])))).not.toThrow();
+  });
+
+  it('refuses a request with no caller', () => {
+    expect(() => ctx.ai.forRequest({})).toThrow('Authentication required');
+  });
+
+  it('a plugin endpoint whose handler loses the context still refuses a devices-only PAT', async () => {
+    registerEndpoint('POST', '/v1/example/later', async (r, res) => {
+      try {
+        // Simulates a body parser or queued worker that drops the async context.
+        runWithCaller(undefined, () => ctx.ai.forRequest(r as any));
+        res.json({ success: true });
+      } catch (err) {
+        res.status(err instanceof InsufficientScopeError ? 403 : 500).json({ success: false });
+      }
+    }, { requires: ['core.devices:read'] });
+    const app = appWith((a) => a.use(getApiRouter()));
+    expect((await request(app).post('/v1/example/later').set('Authorization', bearerKey(['core.devices:read']))).status).toBe(403);
+    expect((await request(app).post('/v1/example/later').set('Authorization', oauthAdmin())).status).toBe(200);
+    expect((await request(app).post('/v1/example/later').set('Cookie', sessionCookie).set('X-CSRF-Token', 'csrf')).status).toBe(200);
+  });
+});
+
+describe('plugin ctx.routes param()', () => {
+  it('param callbacks are skipped for a devices-only PAT and run for admin and session', async () => {
+    let paramRan = 0;
+    const app = appWith((a) => {
+      const router = express.Router();
+      const plugin = guardedRouter(router);
+      plugin.param('itemId', (_req, _res, next) => { paramRan++; next(); });
+      plugin.get('/v1/param-plugin/:itemId', (_req, res) => { res.json({ success: true }); });
+      a.use(router);
+    });
+    expect((await request(app).get('/v1/param-plugin/1').set('Authorization', bearerKey(['core.devices:read']))).status).toBe(403);
+    expect(paramRan).toBe(0);
+    expect((await request(app).get('/v1/param-plugin/1').set('Authorization', oauthAdmin())).status).toBe(200);
+    expect((await request(app).get('/v1/param-plugin/1').set('Cookie', sessionCookie)).status).toBe(200);
+    expect(paramRan).toBe(2);
+  });
+});
+
+describe('ai:message when the factory refuses', () => {
+  it('answers Insufficient scope rather than a provider error', async () => {
+    const { registerAiChatEndpoints } = await import('../../websocket/ai-chat-handlers');
+    const { getWebsocketHandler } = await import('../../websocket/handlers');
+    registerAiChatEndpoints({ aiFactory: { forUser: () => { throw new InsufficientScopeError(); } } } as any);
+    const sent: any[] = [];
+    const socket = { readyState: 1, send: (d: string) => sent.push(JSON.parse(d)), on: () => {} } as any;
+    socket.authUser = { userId: adminId, username: 'admin', via: 'session', effectiveScopes: new Set(['core.admin:*']) };
+    await getWebsocketHandler('ai:message')!.handler({ action: 'ai:message', message: 'hi' }, socket);
+    expect(sent).toEqual([{ type: 'error', error: 'Insufficient scope' }]);
+  });
+});

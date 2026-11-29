@@ -1,4 +1,5 @@
 import { drizzle, BetterSQLite3Database } from 'drizzle-orm/better-sqlite3';
+import { InsufficientScopeError, mayStartAiRun, runWithCaller } from '../auth/request-caller';
 import type { Router } from 'express';
 import type {
   PluginContext,
@@ -482,6 +483,26 @@ export class PluginContextImpl implements PluginContext {
           );
         }
         return factory.forPluginActingForInternal(pluginName, userId, aiScopes, options) as PluginAgent;
+      },
+      forRequest(req, options) {
+        if (!factory) throw new Error(`Plugin "${pluginName}": AI factory not wired`);
+        if (aiScopes.length === 0) {
+          throw new Error(
+            `Plugin "${pluginName}" did not declare aiScopes; no AI identity available. ` +
+            `Add aiScopes to your plugin manifest.`,
+          );
+        }
+        const caller = req?.authUser;
+        if (!caller) throw new Error('Authentication required');
+        const callerScopes = new Set(caller.effectiveScopes);
+        if (!mayStartAiRun({ via: caller.via, effectiveScopes: callerScopes, internal: caller.internal })) {
+          throw new InsufficientScopeError();
+        }
+        // The factory's own check then sees this request's caller, not whatever the async chain holds.
+        return runWithCaller(
+          { via: caller.via, effectiveScopes: callerScopes, internal: caller.internal },
+          () => factory.forPluginActingForInternal(pluginName, caller.userId, aiScopes, options),
+        ) as PluginAgent;
       },
       listTiers() {
         if (!tierStore) return [];

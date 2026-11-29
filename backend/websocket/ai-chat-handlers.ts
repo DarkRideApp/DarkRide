@@ -5,6 +5,7 @@ import type { AiToolRegistry } from '../services/ai-tools';
 import type { AiAgentFactory, BoundAgent } from '../services/ai-agent-factory';
 import { createLoggers } from '../logs';
 import { mayReachUnscoped } from '../auth/bearer';
+import { InsufficientScopeError } from '../auth/request-caller';
 
 const { log } = createLoggers('ai-chat');
 
@@ -187,7 +188,11 @@ export function registerAiChatEndpoints(deps: AiChatDeps): void {
     if (userId != null) {
       try {
         agent = deps.aiFactory.forUser(userId);
-      } catch {
+      } catch (err) {
+        if (err instanceof InsufficientScopeError) {
+          sendJson(socket, { type: 'error', error: 'Insufficient scope' });
+          return;
+        }
         // forUser can throw if user not found — fall through to error below
       }
     }

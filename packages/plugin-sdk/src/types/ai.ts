@@ -26,16 +26,39 @@ export interface PluginAiTierInfo {
   enabledModelCount: number;
 }
 
+/** The caller fields `forRequest` reads from `req.authUser`. */
+export interface PluginRequestCaller {
+  userId: number;
+  via: string;
+  effectiveScopes: ReadonlySet<string>;
+  internal?: boolean;
+}
+
 export interface PluginAiApi {
   /**
-   * Run AI as this plugin's system identity.
+   * Run AI as this plugin's system identity, with the plugin's declared
+   * `aiScopes`. It is not tied to any caller, so the rule for token callers
+   * does not apply to it.
    * Pass { tier } to pick a specific tier (default: 'High').
    */
   agent(options?: { tier?: string }): PluginAgent;
 
   /**
-   * Run AI on behalf of a human user who invoked this plugin's route.
-   * Scopes = user's live scopes ∩ this plugin's manifest aiScopes.
+   * Run AI on behalf of the user who made this request. Use this in endpoint
+   * and route code. Scopes = the user's live scopes ∩ this plugin's
+   * `aiScopes`. Throws `Authentication required` without a caller, and
+   * `Insufficient scope` (a `ctx.api()` endpoint answers 403) when the caller
+   * is an API key or OAuth token without `core.admin:*`. The caller is read
+   * from `req.authUser`, so it holds wherever the call is made.
+   */
+  forRequest(req: { authUser?: PluginRequestCaller }, options?: { tier?: string }): PluginAgent;
+
+  /**
+   * Run AI on behalf of a user, for jobs and other code with no request.
+   * Scopes = the user's live scopes ∩ this plugin's `aiScopes`. It checks
+   * the caller recorded for the current async chain, which a request handler
+   * can lose (body parsers, `req.on('end')`, queued work), so endpoint code
+   * should use `forRequest(req)` instead.
    */
   forUser(userId: number, options?: { tier?: string }): PluginAgent;
 

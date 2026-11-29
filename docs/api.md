@@ -477,7 +477,7 @@ User-created API keys cannot hold wildcard scopes, so in practice only an OAuth 
 - the caller's own account: `/v1/profile`, `/v1/profile/password`, `/v1/profile/sessions*`, `/v1/profile/api-keys*`, `/v1/profile/oauth-grants*`
 - OAuth authorization: `GET /oauth/authorize` and `POST /oauth/authorize/consent`
 
-An AI run started by a token, on any path, needs `core.admin:*`, because the run uses the owner's full scope set. This covers `ai:message`, `ai:claude-message` and `ai:yolo` on the socket, `POST /v1/apps/analysis/:versionId/ai-review`, and a plugin's `ctx.ai.forUser()` called while handling a token's request (the plugin call throws and the endpoint answers 403). Runs the server starts itself (scheduled jobs, automatic analysis) are not affected.
+An AI run acting for a user needs `core.admin:*` when a token starts it, because the run uses the owner's full scope set. The core paths check this explicitly: `ai:message`, `ai:claude-message` and `ai:yolo` on the socket, and `POST /v1/apps/analysis/:versionId/ai-review`. Plugin endpoints that use `ctx.ai.forRequest(req)` check it against the request's caller, and the endpoint answers 403. `ctx.ai.forUser()` and the agent factory also check the caller recorded for the current async chain, but code that has lost that record is not covered, which is why endpoints use `forRequest`. A plugin's own-identity runs (`ctx.ai.agent()`, bounded by its `aiScopes`) and runs the server starts itself (scheduled jobs, automatic analysis) are outside this rule.
 
 **What a token socket without `core.admin:*` can do:**
 

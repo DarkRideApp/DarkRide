@@ -41,8 +41,8 @@ function skipUnlessAllowed(handler: unknown): unknown {
  * A view of `router` for plugin `ctx.routes`. Every route registered through
  * it, under every HTTP verb, `route()` and path-scoped `use()`, answers 403
  * to a caller who may not reach unscoped targets. Path-less `use()`
- * middleware and sub-routers are skipped for that caller, so they never
- * handle its requests.
+ * middleware, sub-routers and `param()` callbacks are skipped for that
+ * caller, so they never handle its requests.
  */
 export function guardedRouter(router: Router): Router {
   return new Proxy(router, {
@@ -59,6 +59,15 @@ export function guardedRouter(router: Router): Router {
         return (...args: unknown[]) => {
           if (isPath(args[0])) (value as any).call(target, args[0], requireUnscopedAccess, ...args.slice(1));
           else (value as any).apply(target, args.map(skipUnlessAllowed));
+          return receiver;
+        };
+      }
+      if (prop === 'param') {
+        // Param callbacks run before a route's own handlers, so they get the same skip.
+        return (name: unknown, fn: unknown) => {
+          const cb = fn as (req: Request, res: Response, next: NextFunction, value: unknown, name: unknown) => unknown;
+          (value as any).call(target, name, (req: Request, res: Response, next: NextFunction, v: unknown, n: unknown) =>
+            (mayReachUnscoped(req.authUser) ? cb(req, res, next, v, n) : next()));
           return receiver;
         };
       }
