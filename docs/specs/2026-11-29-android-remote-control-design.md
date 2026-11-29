@@ -104,7 +104,10 @@ effective scopes). Factor the bearer validation out of `auth/middleware.ts`
 drift. Cookie auth is unchanged. A bad token closes with `4001`.
 
 Bearer-authenticated sockets are re-validated every 60 s; a revoked or expired
-token closes the socket with `4001`. This is what makes "revoke the lost
+token closes the socket with `4001`. Bearer sockets receive only an allow-list
+of broadcast types, and channel subscriptions enforce their declared scopes, so
+a devices-only key cannot read captured traffic. `device-stream-set-tier` moves
+to `core.devices:manage`, since it restarts the stream for every viewer. This is what makes "revoke the lost
 phone's PAT" actually cut it off. The app documents PATs as the credential.
 
 Scopes: the stream and input actions keep whatever `requires` they have today;
@@ -165,6 +168,13 @@ Implementation:
   = no control path for this stream (minicap, polling, iOS). Sent on change and
   once on join. While not `ready`, events are dropped, not queued (replaying a
   stale gesture is worse than losing it).
+- **Cancel.** scrcpy only releases a pointer on `ACTION_UP`, so a `cancel`
+  is written as CANCEL immediately followed by UP for the same pointer.
+- **Viewer identity.** A client keeps one viewerId per viewer screen across
+  reconnects. A `device-stream-start` with a viewerId bound to another socket
+  releases that viewer's pointers and rebinds it; the server pings every 10 s
+  and terminates sockets that miss two pongs, so a half-open socket cannot hold
+  a finger down for long.
 - **Stuck pointers.** The host tracks which pointer ids are down per stream.
   When the control socket returns after a pause, it injects `UP` for any it
   still holds before accepting new events. The app, on `paused`, cancels its
@@ -179,9 +189,11 @@ of this work.
 #### 1.3 Capability advert
 
 `device-stream-started` gains `input: 'scrcpy' | 'legacy' | 'none'` and
-`video: 'h264' | 'jpeg' | 'none'`. The device list gets the same hint (from
-API level + platform) so the app can mark unsupported devices before opening
-them.
+`video: 'h264' | 'jpeg' | 'none'`, derived from a stable per-stream video kind
+(not process liveness, so a join during a restart still reads `scrcpy`).
+`device-input-state` follows every `device-stream-started` and is the authority
+for enabling input. The app marks likely-unsupported devices in its list from
+platform and API level on its own; the host adds nothing to the list for this.
 
 #### 1.4 Busy reason
 
@@ -193,9 +205,9 @@ existing caller passes its reason. Untagged callers report `'other'`.
 #### 1.5 Clock sync
 
 New action `time-sync`: client sends `{ t0 }`, host replies `{ t0, hostNow }`.
-The app takes the median offset of 5 samples at connect and every 60 s, then
-reports **host-to-display latency** = display time − header send time −
-offset. This is not glass-to-glass (device capture time is not on the wire);
+The app takes the median offset of 5 samples at connect and every 60 s
+(`offset = hostNow − (t0 + t1)/2`), then reports **host-to-display latency** =
+display time + offset − header send time. This is not glass-to-glass (device capture time is not on the wire);
 the doc and the overlay label it honestly.
 
 #### 1.6 Trace
@@ -254,8 +266,10 @@ Setup                    Devices                      Viewer (immersive)
   power, quality tier (auto / low / high), stats overlay toggle, exit.
   An "agent busy: Frida" style chip shows the device's busy reason without
   blocking input. `device-input-unavailable` shows a clear banner.
-- **Keyboard:** a hidden `InputConnection` view. Committed text → `text`
-  events; enter, backspace, arrows → `key` events.
+- **Keyboard:** the viewer's container view provides the `InputConnection`.
+  Printable ASCII/Latin-1 → `text` events; anything scrcpy cannot inject as key
+  events (emoji, non-Latin scripts) → `clipboard` with paste, which overwrites
+  the device clipboard; enter, backspace, arrows → `key` events.
 - **Quality:** the app does not touch the tier on connect; the existing auto
   adapter handles it (in the remote case the phone is usually the only viewer).
   The toolbar's manual tier uses today's `device-stream-set-tier` semantics:
