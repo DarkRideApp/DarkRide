@@ -696,6 +696,30 @@ describe('AutomationRunner', () => {
           scheduler.stop();
         });
 
+        it('is never broader than a restricted re-save made during the run', async () => {
+          const auto = createAutomation(aiScript);
+          const user = addUser(['core.admin:*']);
+          recordAuthor(db, auto.id, { userId: user.id, effectiveScopes: new Set(['core.admin:*']), via: 'session' });
+          const proxy = (runner as any).buildToolsProxy(auto.id) as Record<string, (p: any) => Promise<any>>;
+
+          recordAuthor(db, auto.id, { userId: user.id, effectiveScopes: new Set([SHELL]), via: 'apikey' });
+
+          await expect(proxy.starts_ai_run({})).rejects.toThrow('Insufficient scope');
+          expect(outcomes).toEqual(['refused']);
+        });
+
+        it('refuses every tool in a run that started without access, even if access returns mid-run', async () => {
+          const auto = createAutomation(aiScript);
+          const user = addUser([SHELL], false);
+          recordAuthor(db, auto.id, { userId: user.id, effectiveScopes: new Set([SHELL]) });
+          const proxy = (runner as any).buildToolsProxy(auto.id) as Record<string, (p: any) => Promise<any>>;
+
+          db.update(schema.users).set({ enabled: true }).where(eq(schema.users.id, user.id)).run();
+
+          await expect(proxy.starts_ai_run({})).rejects.toThrow(/disabled/);
+          expect(outcomes).toEqual([]);
+        });
+
         it('is no caller for a session-saved script, even when a narrow token starts the run', async () => {
           const auto = createAutomation(aiScript);
           saveAs(auto.id, 'session', [SHELL]);
@@ -1245,6 +1269,29 @@ describe('AutomationRunner', () => {
         recordAuthor(db, auto.id, { userId: user.id, effectiveScopes: new Set([CREDENTIALS]) });
 
         expect(() => gate('device', 'getCredentials')).not.toThrow();
+      });
+
+      it('refuses a scoped call outside the scopes the run started with, after a session save mid-run', () => {
+        const auto = createAutomation(credentialScript);
+        const user = addUser(['core.admin:*']);
+        recordAuthor(db, auto.id, { userId: user.id, effectiveScopes: new Set(['core.apk:read']), via: 'apikey' });
+        const gate = gateFor(auto.id);
+
+        recordAuthor(db, auto.id, { userId: user.id, effectiveScopes: new Set([CREDENTIALS]), via: 'session' });
+
+        expect(() => gate('device', 'getCredentials')).toThrow('Insufficient scope: core.credentials:read required for device.getCredentials');
+      });
+
+      it('refuses every scoped call in a run that started without access, even if access returns mid-run', () => {
+        const auto = createAutomation(credentialScript);
+        const user = addUser([CREDENTIALS], false);
+        recordAuthor(db, auto.id, { userId: user.id, effectiveScopes: new Set([CREDENTIALS]) });
+        const gate = gateFor(auto.id);
+
+        db.update(schema.users).set({ enabled: true }).where(eq(schema.users.id, user.id)).run();
+
+        expect(() => gate('device', 'getCredentials')).toThrow(/disabled/);
+        expect(() => gate('device', 'click')).not.toThrow();
       });
 
       it('does not look anything up for a call that needs no scope', () => {

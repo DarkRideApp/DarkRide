@@ -105,6 +105,18 @@ export class AutomationRunner implements IAutomationRunner {
   }
 
   /**
+   * The author's access as it was when a run started, fixed for that run.
+   * Every later check also needs it: a save during the run never widens what
+   * the running code may do, and a run that started with no access keeps none.
+   */
+  private accessAtRunStart(automationId: number): { denied: string | null; restricted: boolean; snapshot: Set<string> | null } {
+    const access = resolveToolAccess(this.db, automationId);
+    if (access.kind === 'denied') return { denied: access.reason, restricted: true, snapshot: null };
+    if (access.kind === 'trusted') return { denied: null, restricted: false, snapshot: null };
+    return { denied: null, restricted: !access.mayUseUnscoped, snapshot: access.snapshot };
+  }
+
+  /**
    * A script's tools run with its author's scopes. The credential rule is
    * fixed when the run starts: if the code was saved by a restricted token,
    * every tools call in this run keeps that token's rule and is checked
@@ -118,18 +130,18 @@ export class AutomationRunner implements IAutomationRunner {
     if (!this.toolRegistry) return {};
     const registry = this.toolRegistry;
     const authorAtStart = currentAuthorId(this.db, automationId);
-    const accessAtStart = resolveToolAccess(this.db, automationId);
-    const restrictedAtStart = accessAtStart.kind === 'scoped' && !accessAtStart.mayUseUnscoped;
-    const snapshotAtStart = accessAtStart.kind === 'scoped' ? accessAtStart.snapshot : null;
+    const atStart = this.accessAtRunStart(automationId);
     return new Proxy({} as Record<string, (params: any) => Promise<any>>, {
       get: (_target, prop: string) => {
         return async (params: any) => {
+          if (atStart.denied) throw new Error(atStart.denied);
           const access = this.authorAccess(automationId, authorAtStart);
           if (access.kind === 'scoped') {
-            const mayUseUnscoped = access.mayUseUnscoped && !restrictedAtStart;
-            if (snapshotAtStart) registry.assertScope(prop, snapshotAtStart, mayUseUnscoped);
+            const mayUseUnscoped = access.mayUseUnscoped && !atStart.restricted;
+            if (atStart.snapshot) registry.assertScope(prop, atStart.snapshot, mayUseUnscoped);
             registry.assertScope(prop, access.current, mayUseUnscoped);
-            const caller = mayUseUnscoped ? undefined : { via: 'apikey', effectiveScopes: snapshotAtStart ?? access.snapshot };
+            const scopes = atStart.snapshot ? narrowerScopes(atStart.snapshot, access.snapshot) : access.snapshot;
+            const caller = mayUseUnscoped ? undefined : { via: 'apikey', effectiveScopes: scopes };
             return runWithCaller(caller, () =>
               registry.executeTool(prop, params, access.snapshot, undefined, undefined, mayUseUnscoped));
           }
@@ -139,17 +151,23 @@ export class AutomationRunner implements IAutomationRunner {
     });
   }
 
-  /** Refuses a host call that automation-host-scopes does not list, and one whose scope the script's author lacks. */
+  /**
+   * Refuses a host call that automation-host-scopes does not list, and one whose scope the script's author lacks,
+   * now or when the run started.
+   */
   private buildHostGate(automationId: number): (target: string, method: string) => void {
     const authorAtStart = currentAuthorId(this.db, automationId);
+    const atStart = this.accessAtRunStart(automationId);
     return (target, method) => {
       if (!isScriptCallable(target, method)) throw new Error(`${target}.${method} is not available to scripts`);
       const scope = requiredHostScope(target, method);
       if (!scope) return;
+      if (atStart.denied) throw new Error(atStart.denied);
       const access = this.authorAccess(automationId, authorAtStart);
-      if (access.kind === 'scoped' && !(scopeMatches(access.snapshot, scope) && scopeMatches(access.current, scope))) {
-        throw new Error(`Insufficient scope: ${scope} required for ${target}.${method}`);
-      }
+      if (access.kind !== 'scoped') return;
+      const covered = scopeMatches(access.snapshot, scope) && scopeMatches(access.current, scope)
+        && (!atStart.snapshot || scopeMatches(atStart.snapshot, scope));
+      if (!covered) throw new Error(`Insufficient scope: ${scope} required for ${target}.${method}`);
     };
   }
 
@@ -1104,4 +1122,12 @@ export class AutomationRunner implements IAutomationRunner {
       }
     }
   }
+}
+
+/** The scopes both sets allow: each grant of one that the other covers. */
+function narrowerScopes(a: Set<string>, b: Set<string>): Set<string> {
+  const out = new Set<string>();
+  for (const sc of a) if (scopeMatches(b, sc)) out.add(sc);
+  for (const sc of b) if (scopeMatches(a, sc)) out.add(sc);
+  return out;
 }

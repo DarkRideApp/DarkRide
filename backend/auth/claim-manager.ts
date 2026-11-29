@@ -3,6 +3,7 @@ import { eq, and, isNull, gt } from 'drizzle-orm';
 import { users, passwordResetTokens } from '../db/schema';
 import { hashPassword, validatePasswordPolicy } from './password';
 import type { BetterSQLite3Database } from 'drizzle-orm/better-sqlite3';
+import { includesReservedScope, RESTRICTED_AUTHOR_MARKER } from './bearer';
 
 const CLAIM_EXPIRY_MS = 24 * 60 * 60 * 1000; // 24 hours
 
@@ -21,6 +22,9 @@ export class ClaimManager {
   ): { userId: number; token: string; claimUrl: string } {
     if (!username || username.length < 2) {
       throw new Error('Username must be at least 2 characters');
+    }
+    if (includesReservedScope(scopes)) {
+      throw new Error(`'${RESTRICTED_AUTHOR_MARKER}' is reserved and cannot be granted`);
     }
 
     // Check for existing username

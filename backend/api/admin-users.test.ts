@@ -144,6 +144,16 @@ describe('Admin Users endpoints', () => {
     });
   });
 
+  it('POST refuses to create a user holding the reserved automation-author marker', async () => {
+    const res = await request(app)
+      .post('/v1/admin/users')
+      .set('Cookie', adminCookie)
+      .set('x-csrf-token', adminCsrf)
+      .send({ username: 'marked', scopes: ['devices:read', '@restricted-token-author'] });
+    expect(res.status).toBe(400);
+    expect(res.body.error).toMatch(/reserved/);
+  });
+
   it('PATCH refuses to grant the reserved automation-author marker', async () => {
     const res = await request(app)
       .patch(`/v1/admin/users/${adminUserId}`)
