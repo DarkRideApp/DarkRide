@@ -457,6 +457,57 @@ describe('ControlChannel', () => {
     expect(fresh.counters('v1').stuckReleases).toBe(1);
   });
 
+  it("restoreHeld into ready channel leaves current viewers' pointers held", () => {
+    const old = readyChannel();
+    old.send('o1', touch('down', 2, 10, 20)); // id 2
+    old.send('o2', touch('down', 5, 30, 40)); // slot 1 → id 21
+    const held = old.takeHeld();
+
+    const sink2 = new FakeSink();
+    const fresh = makeChannel();
+    fresh.attach(sink2);
+    fresh.setCaptureReady(true);
+    fresh.send('v1', touch('down', 0, 50, 60)); // id 0
+    sink2.writes = [];
+    fresh.restoreHeld(held);
+    expect(sink2.writes.map((b) => touches(b).map((m) => [m.action, m.id]))).toEqual([
+      [[1, 2n], [1, 2n]],
+      [[1, 21n], [1, 21n]],
+    ]);
+    sink2.writes = [];
+    expect(fresh.send('v1', touch('up', 0, 50, 60))).toBe('sent');
+    expect(touches(sink2.writes[0])[0]).toMatchObject({ action: 1, id: 0n });
+    expect(fresh.counters('v1').droppedUnheld).toBe(0);
+  });
+
+  it('restoreHeld into ready channel skips an id a current viewer holds and duplicate ids', () => {
+    const sink2 = new FakeSink();
+    const fresh = makeChannel();
+    fresh.attach(sink2);
+    fresh.setCaptureReady(true);
+    fresh.send('v1', touch('down', 0)); // id 0
+    sink2.writes = [];
+    const p = (viewerId: string, scrcpyId: bigint) => ({ viewerId, pointerId: 0, scrcpyId, x: 1, y: 1, w: 450, h: 900 });
+    fresh.restoreHeld({ pointers: [p('o1', 0n), p('o2', 7n), p('o3', 7n)], lastSize: { w: 450, h: 900 } });
+    expect(sink2.writes.map((b) => touches(b)[0].id)).toEqual([7n]);
+    expect(fresh.send('v1', touch('move', 0))).toBe('sent');
+  });
+
+  it('lastSize follows only events that were written', () => {
+    ch = readyChannel(100);
+    ch.send('v1', touch('down', 0, 100, 200, 450, 900));
+    ch.send('v2', touch('move', 3, 0, 0, 300, 200)); // unheld → dropped
+    sink.writableLength = 1000;
+    ch.send('v2', { kind: 'scroll', x: 0, y: 0, w: 640, h: 480, hscroll: 0, vscroll: 1 }); // backpressure
+    ch.send('v1', touch('move', 0, 0, 0, 800, 600)); // backpressure
+    ch.send('v2', touch('down', 1, 0, 0, 1000, 500)); // backpressure
+    sink.writes = [];
+    ch.releaseViewer('v1');
+    const [first, second] = touches(sink.writes[0]);
+    expect([first.w, first.h, first.x, first.y]).toEqual([450, 900, 100, 200]);
+    expect([second.w, second.h]).toEqual([900, 450]);
+  });
+
   it('takeHeld/restoreHeld moves held pointers to a new channel, released on its first ready', () => {
     const old = readyChannel();
     old.send('v1', touch('down', 0, 10, 20));

@@ -203,9 +203,9 @@ export class ControlChannel {
       case 'touch':
         return this.sendTouch(viewerId, ev, c, sink, congested);
       case 'scroll':
-        this.lastSize = { w: ev.w, h: ev.h };
         if (congested) return dropForBackpressure();
         sink.write(serializeScroll(ev.x, ev.y, ev.w, ev.h, ev.hscroll, ev.vscroll));
+        this.lastSize = { w: ev.w, h: ev.h };
         return 'sent';
       case 'key':
         if (congested && ev.action === 'down') return dropForBackpressure();
@@ -261,11 +261,21 @@ export class ControlChannel {
     return { pointers, lastSize: this.lastSize };
   }
 
-  /** Adopts pointers from another channel; released now if ready, else on the next ready. */
+  /**
+   * Adopts pointers from another channel. If ready, only the restored pointers
+   * are released now (current viewers' held pointers are left alone, and an id
+   * a current viewer holds is skipped: that viewer's own UP lifts it);
+   * otherwise they join the release queue for the next ready.
+   */
   restoreHeld(h: HeldPointers): void {
     if (this.lastSize === null && h.lastSize !== null) this.lastSize = { ...h.lastSize };
-    this.queued.push(...h.pointers.map((p) => ({ ...p })));
-    if (this._state === 'ready') this.flushReleases();
+    const restored = h.pointers.map((p) => ({ ...p }));
+    if (this._state === 'ready' && this.sink) {
+      const live = new Set([...this.held.values()].map((p) => p.scrcpyId));
+      this.writeReleases(this.sink, restored, live);
+    } else {
+      this.queued.push(...restored);
+    }
   }
 
   /** A snapshot; all zero (firstInputAt null) for a viewer never seen. */
@@ -285,7 +295,7 @@ export class ControlChannel {
     sink: ControlSink,
     congested: boolean,
   ): 'sent' | 'dropped' {
-    this.lastSize = { w: ev.w, h: ev.h };
+    // lastSize only follows events that reach the sink.
     const key = `${viewerId}\0${ev.pointerId}`;
     const existing = this.held.get(key);
 
@@ -294,6 +304,7 @@ export class ControlChannel {
         c.droppedBackpressure++;
         return 'dropped';
       }
+      this.lastSize = { w: ev.w, h: ev.h };
       const scrcpyId = existing ? existing.scrcpyId : BigInt(this.slotFor(viewerId) * SLOT_WIDTH + ev.pointerId);
       const down = serializeTouch(ACTION_DOWN, scrcpyId, ev.x, ev.y, ev.w, ev.h, ev.pressure);
       sink.write(existing ? Buffer.concat([this.syntheticUp(existing), down]) : down);
@@ -313,18 +324,21 @@ export class ControlChannel {
           return 'dropped';
         }
         sink.write(serializeTouch(ACTION_MOVE, existing.scrcpyId, ev.x, ev.y, ev.w, ev.h, ev.pressure));
+        this.lastSize = { w: ev.w, h: ev.h };
         Object.assign(existing, { x: ev.x, y: ev.y, w: ev.w, h: ev.h });
         return 'sent';
       case 'up':
         // The client's size may be stale (rotation in flight); the transposed
         // copy lands instead, so the pointer is never forgotten while still down.
         sink.write(upPair(existing.scrcpyId, ev.x, ev.y, ev.w, ev.h, ev.pressure));
+        this.lastSize = { w: ev.w, h: ev.h };
         this.held.delete(key);
         return 'sent';
       case 'cancel': {
         // CANCEL leaves the pointer held in scrcpy, so an UP pair follows it.
         const cancel = serializeTouch(ACTION_CANCEL, existing.scrcpyId, ev.x, ev.y, ev.w, ev.h, ev.pressure);
         sink.write(Buffer.concat([cancel, upPair(existing.scrcpyId, ev.x, ev.y, ev.w, ev.h, 0)]));
+        this.lastSize = { w: ev.w, h: ev.h };
         this.held.delete(key);
         return 'sent';
       }
@@ -363,7 +377,15 @@ export class ControlChannel {
     const all = [...this.queued, ...this.held.values()];
     this.held.clear();
     this.queued = [];
-    for (const p of all) {
+    this.writeReleases(sink, all, new Set());
+  }
+
+  /** One synthetic UP write per distinct scrcpy id, skipping ids in `skip`. */
+  private writeReleases(sink: ControlSink, pointers: readonly HeldPointer[], skip: Set<bigint>): void {
+    const done = new Set(skip);
+    for (const p of pointers) {
+      if (done.has(p.scrcpyId)) continue;
+      done.add(p.scrcpyId);
       sink.write(this.syntheticUp(p));
       this.countersFor(p.viewerId).stuckReleases++;
     }
