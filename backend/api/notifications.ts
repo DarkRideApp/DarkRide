@@ -148,7 +148,7 @@ export function registerNotificationEndpoints(db: AppDatabase, notificationServi
       return;
     }
     res.json({ success: true });
-  });
+  }, { requires: ['core.settings:write'] });
 
   // GET /v1/notifications/history — paginated history
   registerEndpoint('GET', '/v1/notifications/history', (req, res) => {

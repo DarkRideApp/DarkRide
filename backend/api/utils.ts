@@ -60,7 +60,7 @@ export function registerUtilsEndpoints(dbPath: string, db: AppDatabase): void {
     } catch {
       res.json({ success: true, data: { dbSizeBytes: 0 } });
     }
-  });
+  }, { requires: ['core.settings:read'] });
 
   registerEndpoint('GET', '/v1/utils/db-size-history', (_req, res) => {
     const sixtyDaysAgo = new Date(Date.now() - 60 * 24 * 60 * 60 * 1000);
@@ -75,7 +75,7 @@ export function registerUtilsEndpoints(dbPath: string, db: AppDatabase): void {
       .all();
 
     res.json({ success: true, data: rows });
-  });
+  }, { requires: ['core.settings:read'] });
 
   registerEndpoint('GET', '/v1/utils/table-sizes', (_req, res) => {
     try {
@@ -122,13 +122,13 @@ export function registerUtilsEndpoints(dbPath: string, db: AppDatabase): void {
     } catch (err: any) {
       res.json({ success: false, error: err.message });
     }
-  });
+  }, { requires: ['core.settings:read'] });
 
   registerEndpoint('GET', '/v1/utils/map-tile-size', (_req, res) => {
     const mapTileDir = path.resolve('./data/plugins/maps');
     const sizeBytes = getDirSize(mapTileDir);
     res.json({ success: true, data: { sizeBytes } });
-  });
+  }, { requires: ['core.settings:read'] });
 
   registerEndpoint('GET', '/v1/utils/disk-usage', (_req, res) => {
     const row = db
@@ -160,7 +160,7 @@ export function registerUtilsEndpoints(dbPath: string, db: AppDatabase): void {
         dirs,
       },
     });
-  });
+  }, { requires: ['core.settings:read'] });
 
   registerEndpoint('GET', '/v1/utils/disk-usage-history', (_req, res) => {
     const sixtyDaysAgo = new Date(Date.now() - 60 * 24 * 60 * 60 * 1000);
@@ -181,7 +181,7 @@ export function registerUtilsEndpoints(dbPath: string, db: AppDatabase): void {
     }));
 
     res.json({ success: true, data });
-  });
+  }, { requires: ['core.settings:read'] });
 
   registerEndpoint('GET', '/v1/utils/backup', (_req, res) => {
     res.download(dbPath, 'darkride.db');

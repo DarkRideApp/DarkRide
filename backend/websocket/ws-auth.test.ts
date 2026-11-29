@@ -30,6 +30,7 @@ let db: AppDatabase;
 let sessionManager: SessionManager;
 let aliceId: number;
 let bobId: number;
+let countCalls = 0;
 
 function createDb(): AppDatabase {
   const sqlite = new Database(':memory:');
@@ -137,6 +138,7 @@ beforeAll(async () => {
       authUser: au ? { ...au, effectiveScopes: [...au.effectiveScopes] } : null,
     }));
   }, { requires: ['core.devices:read'] });
+  registerWebsocketEndpoint('test:count', () => { countCalls++; }, { requires: ['core.devices:read'] });
   registerTrafficEndpoints(db);
   registerLiveLogEndpoints();
 
@@ -233,6 +235,31 @@ describe('/ws bearer auth', () => {
     c.ws.close();
   });
 
+  it('frames a revoked client sends during the close handshake are dropped', async () => {
+    const { plain, id } = insertKey(bobId, ['core.devices:read']);
+    const c = connect({ authorization: `Bearer ${plain}` });
+    await opened(c);
+    await whoami(c);
+    const server = serverSocketForKey(id);
+    const handled = countCalls;
+    let arrived = 0;
+    server.on('message', () => { arrived++; });
+
+    // The client stops reading, so it never sees the close frame and never answers it:
+    // the server socket stays CLOSING while the client keeps writing.
+    (c.ws as any)._socket.pause();
+    db.update(schema.apiKeys).set({ revokedAt: new Date() }).where(eq(schema.apiKeys.id, id)).run();
+    const deadline = Date.now() + 2000;
+    while (server.readyState === WebSocket.OPEN && Date.now() < deadline) await sleep(10);
+    expect(server.readyState).toBe(WebSocket.CLOSING);
+
+    for (let i = 0; i < 3; i++) c.ws.send(JSON.stringify({ action: 'test:count' }));
+    while (arrived < 3 && Date.now() < deadline) await sleep(10);
+    expect(arrived).toBe(3); // the frames reached the server
+    expect(countCalls).toBe(handled); // and no handler ran
+    server.terminate();
+  });
+
   it('cookie sockets are not re-validated', async () => {
     const session = sessionManager.create(aliceId, 'core.local', null, null);
     const c = connect({ cookie: `darkride_sid=${session.id}` });
@@ -325,7 +352,7 @@ describe('/ws bearer scope filter', () => {
     const c = connect({ authorization: `Bearer ${plain}` });
     await opened(c);
     c.ws.send(JSON.stringify({ action: 'livelog/subscribe' }));
-    expect(await c.next((m) => m.type !== 'startup-progress')).toEqual({ type: 'error', error: 'Insufficient scope' });
+    expect(await c.next((m) => m.type !== 'startup-progress')).toMatchObject({ type: 'error', error: 'Insufficient scope' });
     c.ws.close();
   });
 

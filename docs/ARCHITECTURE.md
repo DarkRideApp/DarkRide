@@ -41,6 +41,8 @@ Every HTTP request and every `/ws` socket resolves to an `AuthUser` (`backend/au
 
 On `/ws` the cookie is checked first, then the bearer header. A token socket re-runs `authenticateBearer()` every 60 s and is closed with `4001` when it fails, so revocation takes effect within a minute. Every socket is pinged every 10 s and terminated after two missed pongs. A token socket is held to a scope filter: it may call only actions that declare a scope, joins only channels that declare a scope it holds, and receives only a short device-facing allow-list of unfiltered broadcasts (`BEARER_BROADCAST_ALLOW`). The API reference has the exact rules.
 
+Every `registerEndpoint` and `registerWebsocketEndpoint` call declares `requires`, unless it is on the commented list in `backend/api/endpoint-scope-policy.ts` (public, any signed-in caller, or browser-session-only account endpoints). `endpoint-scope-policy.test.ts` scans the source of `backend/` and `plugins/` and fails on an endpoint that is neither.
+
 ## Database
 
 SQLite via better-sqlite3 (synchronous) with Drizzle ORM. WAL mode enabled for concurrent reads.

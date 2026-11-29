@@ -691,7 +691,7 @@ registerEndpoint('GET', '/v1/system/disk-space', async (_req, res) => {
     console.error('Disk space check failed:', err);
     res.status(500).json({ success: false, error: 'Internal server error' });
   }
-});
+}, { requires: ['core.settings:read'] });
 
 registerToolEndpoints(toolManager);
 const proxiedRequestService = new ProxiedRequestService(db, {

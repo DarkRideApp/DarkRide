@@ -1,6 +1,7 @@
 import { Router, Request, Response } from 'express';
 import type { WebSocket } from 'ws';
 import { scopeMatches } from '../auth/scope-matcher';
+import { isBearerCaller, isSessionOnlyEndpoint } from './endpoint-scope-policy';
 
 type HttpMethod = 'GET' | 'POST' | 'PUT' | 'DELETE' | 'PATCH';
 
@@ -45,12 +46,17 @@ export function registerEndpoint(
   opts?: EndpointOpts,
 ): void {
   registeredEndpoints.push({ method, path, handler, opts });
+  const sessionOnly = isSessionOnlyEndpoint(method, path);
 
   const routeMethod = method.toLowerCase() as 'get' | 'post' | 'put' | 'delete' | 'patch';
   apiRouter[routeMethod](path, async (req: Request, res: Response) => {
     try {
       // Scope check — only runs if authUser is present (auth middleware authenticated the request).
       // If authUser is undefined, the auth middleware already handled rejection or allowed through.
+      if (sessionOnly && isBearerCaller(req.authUser)) {
+        res.status(403).json({ success: false, error: 'Insufficient scope' });
+        return;
+      }
       if (opts?.requires && opts.requires.length > 0 && req.authUser) {
         const missing = opts.requires.filter(s => !scopeMatches(req.authUser!.effectiveScopes, s));
         if (missing.length > 0) {
@@ -163,6 +169,17 @@ export async function handleWebSocketRestApi(
         return mockRes;
       },
     } as unknown as Response;
+
+    // Account endpoints are for browser sessions only (see endpoint-scope-policy.ts).
+    if (isBearerCaller(authUser) && isSessionOnlyEndpoint(endpoint.method, endpoint.path)) {
+      socket.send(JSON.stringify({
+        type: 'restapi',
+        id: requestId,
+        status: 403,
+        body: { success: false, error: 'Insufficient scope' },
+      }));
+      return;
+    }
 
     // Scope check for WS REST API — only runs if authUser is present
     if (endpoint.opts?.requires && endpoint.opts.requires.length > 0 && authUser) {

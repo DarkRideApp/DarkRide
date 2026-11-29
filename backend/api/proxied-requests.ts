@@ -117,7 +117,7 @@ export function registerProxiedRequestEndpoints(
     } catch (err: any) {
       res.status(502).json({ success: false, error: err.message });
     }
-  });
+  }, { requires: ['core.traffic:manage'] });
 
   // GET /v1/proxied-request/job/:id — poll async job
   registerEndpoint('GET', '/v1/proxied-request/job/:id', (req, res) => {
@@ -127,7 +127,7 @@ export function registerProxiedRequestEndpoints(
       return;
     }
     res.json({ success: true, data: job });
-  });
+  }, { requires: ['core.traffic:read'] });
 
   // POST /v1/proxied-request/batch — batch requests
   registerEndpoint('POST', '/v1/proxied-request/batch', async (req, res) => {
@@ -199,16 +199,16 @@ export function registerProxiedRequestEndpoints(
     }
 
     res.json({ success: true, data: { results } });
-  });
+  }, { requires: ['core.traffic:manage'] });
 
   // GET /v1/proxied-request/status — service status
   registerEndpoint('GET', '/v1/proxied-request/status', (_req, res) => {
     res.json({ success: true, data: service.getStatus() });
-  });
+  }, { requires: ['core.traffic:read'] });
 
   // GET /v1/proxied-request/history — request history
   registerEndpoint('GET', '/v1/proxied-request/history', (req, res) => {
     const limit = Math.min(Math.max(parseInt(req.query.limit as string) || 50, 1), 200);
     res.json({ success: true, data: service.getHistory(limit) });
-  });
+  }, { requires: ['core.traffic:read'] });
 }

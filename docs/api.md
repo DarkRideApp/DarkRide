@@ -468,6 +468,8 @@ A token's effective scopes are the key's scopes intersected with its owner's cur
 - Broadcasts: unsubscribed, it receives only `startup-progress`, `device-stream-started`, `device-stream-stopped`, `device-input-state`, `video-reset`, `video-config-change`, `time-sync`, `error`, `device-status`, `busy-timeout-warning` and `system:restarting`.
 - Subscriptions: `__ws:subscribe` joins a channel only when the channel declares a scope the token holds. A refused channel is skipped without a reply. The traffic channels (`traffic-entry`, `traffic-request-started`, `ws-frame`, `ws-connection-closed`) need `core.traffic:read` for every socket.
 
+**Endpoint scopes.** Every HTTP endpoint and WebSocket action declares the scopes it needs. The few that need none are listed, with reasons, in `backend/api/endpoint-scope-policy.ts`: sign-in and webhook endpoints, UI metadata any signed-in user may read, and the caller's own account (`/v1/profile*`). The account endpoints accept browser sessions only; an API key or OAuth token gets `403 Insufficient scope` there, whatever its scopes. A test fails if a new endpoint declares no scope and is not on that list.
+
 **Companion app key.** A phone remote-control app needs a key with `core.devices:read` (list devices, view a stream, `time-sync`) and `core.devices:manage` (input, stream quality). Nothing else is needed. A key with only these two scopes receives no traffic or log broadcasts and cannot subscribe to the traffic channels or the live log.
 
 ### Broadcast Messages
