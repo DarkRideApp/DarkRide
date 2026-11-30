@@ -1,6 +1,8 @@
 import { Router, Request, Response } from 'express';
 import type { WebSocket } from 'ws';
 import { scopeMatches } from '../auth/scope-matcher';
+import { endpointAccessAllowed } from './endpoint-scope-policy';
+import { InsufficientScopeError } from '../auth/request-caller';
 
 type HttpMethod = 'GET' | 'POST' | 'PUT' | 'DELETE' | 'PATCH';
 
@@ -51,6 +53,10 @@ export function registerEndpoint(
     try {
       // Scope check — only runs if authUser is present (auth middleware authenticated the request).
       // If authUser is undefined, the auth middleware already handled rejection or allowed through.
+      if (!endpointAccessAllowed(method, path, opts?.requires, req.authUser)) {
+        res.status(403).json({ success: false, error: 'Insufficient scope' });
+        return;
+      }
       if (opts?.requires && opts.requires.length > 0 && req.authUser) {
         const missing = opts.requires.filter(s => !scopeMatches(req.authUser!.effectiveScopes, s));
         if (missing.length > 0) {
@@ -61,7 +67,8 @@ export function registerEndpoint(
       await handler(req, res);
     } catch (err: any) {
       if (!res.headersSent) {
-        res.status(500).json({ success: false, error: err.message || 'Internal Server Error' });
+        if (err instanceof InsufficientScopeError) res.status(403).json({ success: false, error: err.message });
+        else res.status(500).json({ success: false, error: err.message || 'Internal Server Error' });
       }
     }
   });
@@ -164,6 +171,17 @@ export async function handleWebSocketRestApi(
       },
     } as unknown as Response;
 
+    // Session-only and unscoped endpoints (see endpoint-scope-policy.ts).
+    if (!endpointAccessAllowed(endpoint.method, endpoint.path, endpoint.opts?.requires, authUser)) {
+      socket.send(JSON.stringify({
+        type: 'restapi',
+        id: requestId,
+        status: 403,
+        body: { success: false, error: 'Insufficient scope' },
+      }));
+      return;
+    }
+
     // Scope check for WS REST API — only runs if authUser is present
     if (endpoint.opts?.requires && endpoint.opts.requires.length > 0 && authUser) {
       const missing = endpoint.opts.requires.filter(s => !scopeMatches(authUser.effectiveScopes, s));
@@ -185,7 +203,7 @@ export async function handleWebSocketRestApi(
         socket.send(JSON.stringify({
           type: 'restapi',
           id: requestId,
-          status: 500,
+          status: err instanceof InsufficientScopeError ? 403 : 500,
           body: { success: false, error: err.message || 'Internal Server Error' },
         }));
       }

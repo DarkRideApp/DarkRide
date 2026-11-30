@@ -1,6 +1,7 @@
 import type { AiToolDefinition } from '../../shared/types/ai-chat';
 import type { AiToolRegistry as IAiToolRegistry } from '@darkrideapp/plugin-sdk';
 import { scopeMatches } from '../auth/scope-matcher';
+import { ADMIN_SCOPE } from '../auth/bearer';
 
 /**
  * Who is calling a tool. Only the MCP layer supplies this today; callers that
@@ -12,6 +13,8 @@ export interface ToolCaller {
   username: string;
   via: string;
   effectiveScopes: Set<string>;
+  /** A server-minted internal key (see AuthUser.internal). */
+  internal?: boolean;
 }
 
 /** Second argument to `execute`; present only when the caller is known. */
@@ -22,8 +25,17 @@ export interface ToolExecContext {
 /** Tool registration: schema + execute function */
 export interface AiToolRegistration extends AiToolDefinition {
   execute: (params: any, ctx?: ToolExecContext) => Promise<any>;
-  /** Scope required to use this tool. If unset, the tool is unrestricted. */
+  /**
+   * Scope required to use this tool. If unset, browser sessions and internal
+   * callers may use it, and API keys and OAuth tokens need `core.admin:*`
+   * (callers pass `mayUseUnscoped: false` for those).
+   */
   requiredScope?: string;
+  /**
+   * The tool checks the caller's scopes itself on every call (it needs a
+   * caller identity to run), so it counts as scoped for the rule above.
+   */
+  checksScopeItself?: boolean;
   /** When true, the agent must get user confirmation before executing this tool. */
   requiresConfirmation?: boolean;
   /**
@@ -92,10 +104,10 @@ export class AiToolRegistry implements IAiToolRegistry {
   }
 
   /** Every distinct tool the given scopes may run (all tools when `userScopes` is unset), without `execute`. */
-  listTools(userScopes?: Set<string>): Array<{ name: string; description: string; contexts: string[] }> {
+  listTools(userScopes?: Set<string>, mayUseUnscoped = true): Array<{ name: string; description: string; contexts: string[] }> {
     const tools: Array<{ name: string; description: string; contexts: string[] }> = [];
     for (const tool of this.tools.values()) {
-      if (!this.toolPassesFilter(tool, userScopes)) continue;
+      if (!this.toolPassesFilter(tool, userScopes, undefined, mayUseUnscoped)) continue;
       tools.push({ name: tool.name, description: tool.description, contexts: tool.context });
     }
     return tools;
@@ -106,14 +118,21 @@ export class AiToolRegistry implements IAiToolRegistry {
     return this.tools.get(name)?.requiresConfirmation === true;
   }
 
-  /** Throw unless `userScopes` covers the tool's required scope (a tool with none always passes). */
-  assertScope(name: string, userScopes: Set<string>): void {
+  /**
+   * Throw unless `userScopes` covers the tool's required scope. A tool with
+   * none passes, except when `mayUseUnscoped` is false (API keys and OAuth
+   * tokens without `core.admin:*`).
+   */
+  assertScope(name: string, userScopes: Set<string>, mayUseUnscoped = true): void {
     const tool = this.tools.get(name);
     if (!tool) {
       throw new Error(`Unknown tool: ${name}`);
     }
     if (tool.requiredScope && !scopeMatches(userScopes, tool.requiredScope)) {
       throw new Error(`Insufficient scope: ${tool.requiredScope} required for tool ${name}`);
+    }
+    if (!tool.requiredScope && !tool.checksScopeItself && !mayUseUnscoped) {
+      throw new Error(`Insufficient scope: ${ADMIN_SCOPE} required for tool ${name}`);
     }
   }
 
@@ -131,12 +150,14 @@ export class AiToolRegistry implements IAiToolRegistry {
     userScopes?: Set<string>,
     unattended?: boolean,
     caller?: ToolCaller,
+    mayUseUnscoped = true,
   ): Promise<any> {
     const tool = this.tools.get(name);
     if (!tool) {
       throw new Error(`Unknown tool: ${name}`);
     }
-    if (userScopes) this.assertScope(name, userScopes);
+    if (userScopes) this.assertScope(name, userScopes, mayUseUnscoped);
+    else if (!mayUseUnscoped) this.assertScope(name, new Set(), false);
     if (unattended && tool.allowUnattended === false) {
       throw new Error(`Tool ${name} is not available in unattended mode`);
     }
@@ -157,10 +178,10 @@ export class AiToolRegistry implements IAiToolRegistry {
   /**
    * Return contexts that have at least one tool accessible given the filter options.
    */
-  listAccessibleContexts(userScopes?: Set<string>, unattended?: boolean): string[] {
+  listAccessibleContexts(userScopes?: Set<string>, unattended?: boolean, mayUseUnscoped = true): string[] {
     const contexts = new Set<string>();
     for (const tool of this.tools.values()) {
-      if (!this.toolPassesFilter(tool, userScopes, unattended)) continue;
+      if (!this.toolPassesFilter(tool, userScopes, unattended, mayUseUnscoped)) continue;
       for (const ctx of tool.context) {
         contexts.add(ctx);
       }
@@ -172,11 +193,11 @@ export class AiToolRegistry implements IAiToolRegistry {
    * Return schema-only definitions for a single context, filtered by user scopes
    * and unattended mode. Plus the `request_tools` meta-tool.
    */
-  getToolDefinitionsForUser(context: string, userScopes?: Set<string>, unattended?: boolean): AiToolDefinition[] {
+  getToolDefinitionsForUser(context: string, userScopes?: Set<string>, unattended?: boolean, mayUseUnscoped = true): AiToolDefinition[] {
     const tools = this.getToolsForContext(context);
-    const filtered = tools.filter(t => this.toolPassesFilter(t, userScopes, unattended));
+    const filtered = tools.filter(t => this.toolPassesFilter(t, userScopes, unattended, mayUseUnscoped));
     const defs = filtered.map(stripExecute);
-    defs.push(this.buildRequestToolsDef(userScopes, unattended));
+    defs.push(this.buildRequestToolsDef(userScopes, unattended, mayUseUnscoped));
     return defs;
   }
 
@@ -184,34 +205,35 @@ export class AiToolRegistry implements IAiToolRegistry {
    * Return deduplicated schema-only definitions for multiple contexts,
    * filtered by user scopes and unattended mode, plus the `request_tools` meta-tool.
    */
-  getToolDefinitionsForContextsForUser(contexts: string[], userScopes?: Set<string>, unattended?: boolean): AiToolDefinition[] {
+  getToolDefinitionsForContextsForUser(contexts: string[], userScopes?: Set<string>, unattended?: boolean, mayUseUnscoped = true): AiToolDefinition[] {
     const seen = new Set<string>();
     const defs: AiToolDefinition[] = [];
 
     for (const ctx of contexts) {
       for (const tool of this.getToolsForContext(ctx)) {
         if (seen.has(tool.name)) continue;
-        if (!this.toolPassesFilter(tool, userScopes, unattended)) continue;
+        if (!this.toolPassesFilter(tool, userScopes, unattended, mayUseUnscoped)) continue;
         seen.add(tool.name);
         defs.push(stripExecute(tool));
       }
     }
 
-    defs.push(this.buildRequestToolsDef(userScopes, unattended));
+    defs.push(this.buildRequestToolsDef(userScopes, unattended, mayUseUnscoped));
     return defs;
   }
 
   /** Check if a tool passes scope + unattended filters. */
-  private toolPassesFilter(tool: AiToolRegistration, userScopes?: Set<string>, unattended?: boolean): boolean {
+  private toolPassesFilter(tool: AiToolRegistration, userScopes?: Set<string>, unattended?: boolean, mayUseUnscoped = true): boolean {
     if (userScopes && tool.requiredScope && !scopeMatches(userScopes, tool.requiredScope)) return false;
+    if (!tool.requiredScope && !tool.checksScopeItself && !mayUseUnscoped) return false;
     if (unattended && tool.allowUnattended === false) return false;
     return true;
   }
 
   // ── private ──────────────────────────────────────────────────────
 
-  private buildRequestToolsDef(userScopes?: Set<string>, unattended?: boolean): AiToolDefinition {
-    const contexts = this.listAccessibleContexts(userScopes, unattended);
+  private buildRequestToolsDef(userScopes?: Set<string>, unattended?: boolean, mayUseUnscoped = true): AiToolDefinition {
+    const contexts = this.listAccessibleContexts(userScopes, unattended, mayUseUnscoped);
     return {
       name: 'request_tools',
       description:

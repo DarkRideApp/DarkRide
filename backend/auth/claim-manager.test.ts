@@ -49,6 +49,10 @@ describe('ClaimManager', () => {
       expect(() => manager.createUserWithClaim('bob', null, null, [])).toThrow('Username "bob" already exists');
     });
 
+    it('refuses the reserved automation-author marker scope', () => {
+      expect(() => manager.createUserWithClaim('carol', null, null, ['core.read', '@restricted-token-author'])).toThrow('is reserved');
+    });
+
     it('rejects username shorter than 2 characters', () => {
       expect(() => manager.createUserWithClaim('x', null, null, [])).toThrow('Username must be at least 2 characters');
     });

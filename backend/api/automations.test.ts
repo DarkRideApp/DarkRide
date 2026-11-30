@@ -8,7 +8,7 @@ import { AutomationRunner } from '../services/automation-runner';
 import { AutomationCompiler } from '../services/automation-compiler';
 import { AutomationScheduler } from '../services/automation-scheduler';
 import { PythonBridgeManager } from '../services/python-bridge';
-import { resolveToolAccess } from '../services/automation-authors';
+import { resolveToolAccess, RESTRICTED_AUTHOR_MARKER } from '../services/automation-authors';
 import { clearEndpoints, getApiRouter } from './api-service';
 import type { AppDatabase } from '../db/index';
 import { createTestDb } from '../test-utils/create-test-db';
@@ -208,11 +208,11 @@ describe('Automation API', () => {
     }
 
     // Mounts the same router behind an identity, as the auth middleware does in production.
-    function appAs(userId: number, scopes: string[]) {
+    function appAs(userId: number, scopes: string[], via: 'apikey' | 'session' = 'apikey') {
       const a = express();
       a.use(express.json());
       a.use((req, _res, next) => {
-        req.authUser = { userId, username: 'writer', via: 'apikey', effectiveScopes: new Set(scopes) };
+        req.authUser = { userId, username: 'writer', via, effectiveScopes: new Set(scopes) };
         next();
       });
       a.use(getApiRouter());
@@ -231,7 +231,28 @@ describe('Automation API', () => {
       expect(res.status).toBe(201);
       const row = authorOf(res.body.data.id);
       expect(row.userId).toBe(user.id);
-      expect([...row.scopes].sort()).toEqual(['core.automations:edit', 'core.devices:shell']);
+      // A key without core.admin:* also leaves the restricted-token marker.
+      expect([...row.scopes].sort()).toEqual([RESTRICTED_AUTHOR_MARKER, 'core.automations:edit', 'core.devices:shell']);
+    });
+
+    it('marks code saved by a restricted key, and a later session save clears the mark', async () => {
+      const user = addUser(['core.admin:*']);
+      const created = await request(appAs(user.id, [EDIT])).post('/v1/automation/create').send({ name: 'a', code: 'one' });
+      const id = created.body.data.id;
+      expect((resolveToolAccess(db, id) as any).mayUseUnscoped).toBe(false);
+
+      await request(appAs(user.id, [EDIT], 'session')).put(`/v1/automation/update/${id}`).send({ code: 'two' });
+
+      expect(authorOf(id).scopes).toEqual([EDIT]);
+      expect((resolveToolAccess(db, id) as any).mayUseUnscoped).toBe(true);
+    });
+
+    it('does not mark code saved by a session or an admin key', async () => {
+      const user = addUser(['core.admin:*']);
+      const bySession = await request(appAs(user.id, [EDIT], 'session')).post('/v1/automation/create').send({ name: 'a', code: 'one' });
+      const byAdminKey = await request(appAs(user.id, ['core.admin:*'])).post('/v1/automation/create').send({ name: 'b', code: 'two' });
+      expect((resolveToolAccess(db, bySession.body.data.id) as any).mayUseUnscoped).toBe(true);
+      expect((resolveToolAccess(db, byAdminKey.body.data.id) as any).mayUseUnscoped).toBe(true);
     });
 
     it('moves the author to whoever saves the code next', async () => {
@@ -245,7 +266,7 @@ describe('Automation API', () => {
 
       const row = authorOf(id);
       expect(row.userId).toBe(second.id);
-      expect(row.scopes).toEqual([EDIT]);
+      expect(row.scopes).toEqual([EDIT, RESTRICTED_AUTHOR_MARKER]);
     });
 
     it('also claims the script when the code sent is unchanged', async () => {
@@ -350,7 +371,7 @@ describe('Automation API', () => {
         expect(res.body).toEqual({ success: true, data: { claimed: 2 } });
         for (const id of [a, b]) {
           expect(authorOf(id).userId).toBe(user.id);
-          expect([...authorOf(id).scopes].sort()).toEqual([EDIT, 'core.credentials:read']);
+          expect([...authorOf(id).scopes].sort()).toEqual([RESTRICTED_AUTHOR_MARKER, EDIT, 'core.credentials:read']);
         }
       });
 

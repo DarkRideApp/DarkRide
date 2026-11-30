@@ -1,6 +1,7 @@
 import type { Request, Response } from 'express';
 import { getRegisteredEndpoints, pathToRegex } from '../api/api-service';
 import { scopeMatches } from '../auth/scope-matcher';
+import { endpointAccessAllowed } from '../api/endpoint-scope-policy';
 import type { AiToolRegistry, ToolCaller } from './ai-tools';
 
 /**
@@ -247,6 +248,7 @@ function buildRequest(path: string, query: Record<string, string>, params: Recor
       username: caller.username,
       via: caller.via,
       effectiveScopes: new Set(caller.effectiveScopes),
+      ...(caller.internal ? { internal: true } : {}),
     },
   } as unknown as Request;
 }
@@ -305,6 +307,9 @@ export async function runApiGet(
     return failure(403, `${path} is not available through darkride_api_get. Allowed: ${allowedSummary()}`);
   }
 
+  if (!endpointAccessAllowed('GET', matched.pattern, matched.requires, caller)) {
+    return { status: 403, body: { success: false, error: 'Insufficient scope' } };
+  }
   const missing = (matched.requires ?? []).filter((s) => !scopeMatches(caller.effectiveScopes, s));
   if (missing.length > 0) {
     return { status: 403, body: { success: false, error: 'Insufficient scope', required: matched.requires, missing } };
@@ -329,6 +334,7 @@ export async function runApiGet(
 export function registerApiGetTool(registry: AiToolRegistry): void {
   registry.register({
     name: 'darkride_api_get',
+    checksScopeItself: true,
     description:
       'MCP only. Read-only. Issue a GET against an allow-listed DarkRide REST route and return { status, body }. ' +
       'GET only: there is no way to send a method, body or headers. ' +

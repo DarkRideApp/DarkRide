@@ -9,15 +9,18 @@ vi.mock('../../logs', () => ({
   createLoggers: () => ({ log: vi.fn(), error: vi.fn(), warn: vi.fn() }),
 }));
 
-/** `scopes` are the caller's effective scopes; null sends the request with no identity, as if auth had not run. */
-function createApp(registry: AiToolRegistry, scopes: string[] | null = []): express.Express {
+/**
+ * `scopes` are the caller's effective scopes; null sends the request with no identity, as if auth had not run.
+ * `via` is how the caller authenticated (a browser session unless a test says otherwise).
+ */
+function createApp(registry: AiToolRegistry, scopes: string[] | null = [], via: 'session' | 'apikey' = 'session'): express.Express {
   clearEndpoints();
   registerToolApiEndpoints(registry);
   const app = express();
   app.use(express.json());
   app.use((req, _res, next) => {
     if (scopes) {
-      req.authUser = { userId: 1, username: 'u', via: 'apikey', effectiveScopes: new Set(scopes) };
+      req.authUser = { userId: 1, username: 'u', via, effectiveScopes: new Set(scopes) };
     }
     next();
   });
@@ -355,11 +358,26 @@ describe('Tool API Endpoints', () => {
       expect(open).not.toHaveBeenCalled();
     });
 
-    it('runs a tool that declares no required scope for any authenticated caller', async () => {
+    it('runs a tool that declares no required scope for a browser session', async () => {
       const res = await request(createApp(scoped, []))
         .post('/v1/tools/open_tool').send({});
       expect(res.status).toBe(200);
       expect(open).toHaveBeenCalledTimes(1);
+    });
+
+    it('refuses a tool that declares no required scope to an API key without core.admin:*', async () => {
+      const res = await request(createApp(scoped, ['core.credentials:read'], 'apikey'))
+        .post('/v1/tools/open_tool').send({});
+      expect(res.status).toBe(403);
+      expect(open).not.toHaveBeenCalled();
+      const list = await request(createApp(scoped, ['core.credentials:read'], 'apikey')).get('/v1/tools');
+      expect(list.body.data.map((t: any) => t.name)).not.toContain('open_tool');
+    });
+
+    it('runs it for an API key holding core.admin:*', async () => {
+      const res = await request(createApp(scoped, ['core.admin:*'], 'apikey'))
+        .post('/v1/tools/open_tool').send({});
+      expect(res.status).toBe(200);
     });
   });
 });

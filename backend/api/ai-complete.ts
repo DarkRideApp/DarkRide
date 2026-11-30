@@ -160,5 +160,5 @@ export function completeHandler(db: AppDatabase, router: AiModelRouter) {
 }
 
 export function registerAiCompleteEndpoints(db: AppDatabase, router: AiModelRouter): void {
-  registerEndpoint('POST', '/v1/ai/complete', completeHandler(db, router));
+  registerEndpoint('POST', '/v1/ai/complete', completeHandler(db, router), { requires: ['core.automations:edit'] });
 }

@@ -9,6 +9,7 @@ import { SessionManager } from '../auth/session-manager';
 import { ClaimManager } from '../auth/claim-manager';
 import { hashPassword } from '../auth/password';
 import { createAuthMiddleware } from '../auth/middleware';
+import { ApiKeyManager } from '../auth/api-key-manager';
 import { createTestDb } from '../test-utils/create-test-db';
 import { checkBootstrap, getBootstrapToken } from '../auth/bootstrap';
 
@@ -180,6 +181,21 @@ describe('Auth API endpoints', () => {
       expect(meRes.body.authenticated).toBe(true);
       expect(meRes.body.user.username).toBe('testuser');
       expect(meRes.body.csrfToken).toBeDefined();
+      expect(meRes.body.effectiveScopes).toEqual(['core.admin:*']);
+    });
+
+    it('/v1/auth/me returns effectiveScopes of the key for bearer callers', async () => {
+      const user = (db as any).select().from(schema.users).get();
+      const { key } = new ApiKeyManager(db as any).create(
+        user.id, 'phone', ['core.devices:read', 'core.devices:manage'], null,
+      );
+      const res = await request(app).get('/v1/auth/me').set('Authorization', `Bearer ${key}`);
+      expect(res.status).toBe(200);
+      expect(res.body.authenticated).toBe(true);
+      // The owner holds core.admin:*; a token caller sees only the key's own scopes.
+      expect(res.body.user.scopes).toBeUndefined();
+      expect([...res.body.effectiveScopes].sort()).toEqual(['core.devices:manage', 'core.devices:read']);
+      expect(res.body.csrfToken).toBeNull();
     });
   });
 

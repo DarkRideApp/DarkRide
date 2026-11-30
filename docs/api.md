@@ -109,6 +109,7 @@ A script's global `tools` object calls the same tools as the AI chat. Every call
 - Changing code through the AI chat or MCP (`update_automation_code`, `patch_automation_code`) removes the author, because those tools cannot tell who asked. `create_automation` leaves a new script without one.
 - A script with no author, or whose author's account is disabled or deleted, cannot call tools or the device calls listed below. The error says why. Saving the automation in the editor claims it, and so does **Claim all** (next list).
 - A script shipped by a plugin keeps full tool access while its code matches what the plugin ships. Once an operator saves an override, the operator becomes its author. Resetting to the plugin's default removes the author.
+- When the code was last saved with an API key or OAuth token whose effective scopes lack `core.admin:*`, the script also gets that token's rule for tools that declare no scope: it cannot call them (`Insufficient scope: core.admin:* required for tool <name>`). A save from a browser session, an admin token or the server's own keys lifts this for later runs; a run already in flight keeps the rule and the scopes it started with, for `tools` and for the device calls below, and a run that started without access gets none. Each tool runs as the author's credential would, never as whoever started the run: for code saved by such a token, a tool that starts an AI run as a user is refused (as it would be for that token), whether the run was started directly, from the queue, on a schedule or by passcode. The marker that records this is reserved and cannot be granted to a user or a key.
 - Starting a script (`core.automations:execute`) runs it as written, with its author's scopes. Scripts do not follow `allowUnattended`.
 - If a different person saves the script while a run is in flight, that run's remaining tool calls are refused, so the old code never takes on the new author's scopes. Saving it again yourself does not interrupt your own run.
 - The author is not part of any automation response.
@@ -446,9 +447,52 @@ All REST endpoints can be called over WebSocket using:
 }
 ```
 
+### Authentication
+
+A browser connects with its session cookie (`darkride_sid`). Any other client sends an API key or an OAuth access token in the upgrade request:
+
+```
+Authorization: Bearer darkride_pat_…
+```
+
+On `/ws` the cookie is checked first, and the header is used only when there is no valid session. (Plain HTTP requests check it the other way round: a `darkride_pat_` or `oauth_at_` bearer header is checked first, and the cookie only when there is no such header.) A bad, revoked or expired token, or one whose owner is disabled, opens the socket and closes it at once with code `4001` and the reason (`Invalid API key`, `API key expired`, `API key owner is disabled`, or `Authentication required` for an OAuth token). Tokens are never read from the query string.
+
+A token's effective scopes are the key's scopes intersected with its owner's current scopes. For an OAuth token the `mcp` scope stands for the owner's full scope set. `GET /v1/auth/me` returns them as `effectiveScopes`. A token caller gets `effectiveScopes` only, without the owner's `user.scopes`.
+
+**Re-validation.** A token socket re-checks its token every 60 seconds. Revoking the key, letting it expire, or disabling its owner closes the socket with `4001` within one period. If the owner's scopes shrink, the socket's scopes shrink with them, channel subscriptions they no longer cover are dropped, and without `core.devices:read` the socket stops viewing every stream (its pointers and keys are released and it gets `device-stream-stopped`). Cookie sockets are not re-validated.
+
+**Heartbeat.** The server pings every socket every 10 seconds. A socket that misses two pongs in a row is terminated, which releases any streams it was viewing. Browsers and the `ws` library answer pings on their own.
+
+**Targets that declare no scope.** Every endpoint, WebSocket action, channel and tool can declare the scopes it needs. When it declares none:
+
+- A browser session may use it.
+- An API key or OAuth token may use it only when its effective scopes include `core.admin:*`. Otherwise HTTP answers `403 { "success": false, "error": "Insufficient scope" }` and the socket answers `{ "type": "error", "error": "Insufficient scope", "required": ["core.admin:*"], "missing": ["core.admin:*"] }`.
+- The exceptions are listed, with reasons, in `backend/api/endpoint-scope-policy.ts`: sign-in and webhook endpoints, UI metadata any signed-in caller may read (`/v1/system/status`, `/v1/changelog`, `/v1/plugins/list`, `/v1/plugins/registry`, `/v1/tools`, which check each tool's own scope), and the subscribe and unsubscribe actions, which check each channel.
+
+The rule covers registered endpoints and `restapi` calls, WebSocket actions, filtered channels and unfiltered broadcasts, routes a plugin adds with `ctx.routes`, plugin files under `/v1/files/:namespace/*`, and tools over `/v1/tools`, MCP and `darkride_api_get`. **A plugin endpoint or tool that declares no scope therefore needs `core.admin:*` for any token.** Plugins should declare `requires` on endpoints and `requiredScope` on tools.
+
+User-created API keys cannot hold wildcard scopes, so in practice only an OAuth token belonging to an admin (or a key the server mints for its own AI assistant runs) reaches unscoped targets.
+
+**Browser-session only.** These accept a browser session and refuse any token, whatever its scopes:
+
+- the caller's own account: `/v1/profile`, `/v1/profile/password`, `/v1/profile/sessions*`, `/v1/profile/api-keys*`, `/v1/profile/oauth-grants*`
+- OAuth authorization: `GET /oauth/authorize` and `POST /oauth/authorize/consent`
+
+An AI run acting for a user needs `core.admin:*` when a token starts it, because the run uses the owner's full scope set. The core paths check this explicitly: `ai:message`, `ai:claude-message` and `ai:yolo` on the socket, and `POST /v1/apps/analysis/:versionId/ai-review`. Plugin endpoints that use `ctx.ai.forRequest(req)` check it against the request's caller, and the endpoint answers 403. `ctx.ai.forUser()` and the agent factory also check the caller recorded for the current async chain, but code that has lost that record is not covered, which is why endpoints use `forRequest`. A plugin's own-identity runs (`ctx.ai.agent()`, bounded by its `aiScopes`) and runs the server starts itself (scheduled jobs, automatic analysis) are outside this rule.
+
+**What a token socket without `core.admin:*` can do:**
+
+- Actions: those that declare a scope (checked as for any socket), `restapi` (which runs the HTTP rules above), and the listed `__ws:subscribe`, `__ws:unsubscribe` and `livelog/unsubscribe`.
+- Broadcasts: unsubscribed, it receives only `startup-progress`, `device-stream-started`, `device-stream-stopped`, `device-input-state`, `video-reset`, `video-config-change`, `time-sync`, `error`, `device-status`, `busy-timeout-warning` and `system:restarting`.
+- Subscriptions: `__ws:subscribe` joins a channel only when the channel declares a scope the token holds. A refused channel is skipped without a reply. The traffic channels (`traffic-entry`, `traffic-request-started`, `ws-frame`, `ws-connection-closed`) need `core.traffic:read` for every socket, and the live log (`livelog/subscribe`) needs `core.settings:read`.
+
+A test (`endpoint-scope-policy.test.ts`) fails when an in-tree endpoint or action declares no scope and is not on the list.
+
+**Companion app key.** A phone remote-control app needs a key with `core.devices:read` (list devices, view a stream, `time-sync`) and `core.devices:manage` (input, stream quality). Nothing else is needed. A key with only these two scopes receives no traffic or log broadcasts and cannot subscribe to the traffic channels or the live log.
+
 ### Broadcast Messages
 
-The server pushes these messages to all connected clients:
+The server pushes these messages to connected clients. Token sockets receive only the subset listed under Authentication. The four traffic types are delivered only to sockets that subscribed with `core.traffic:read`.
 
 | Type | Description |
 |------|-------------|

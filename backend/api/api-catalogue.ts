@@ -43,7 +43,7 @@ export function registerApiCatalogueEndpoints(db: AppDatabase): void {
 
     const result = listEndpoints(db, filters);
     res.json({ data: result });
-  });
+  }, { requires: ['core.traffic:read'] });
 
   // GET /v1/api-catalogue/endpoints/:id — detail
   registerEndpoint('GET', '/v1/api-catalogue/endpoints/:id', (req, res) => {
@@ -58,7 +58,7 @@ export function registerApiCatalogueEndpoints(db: AppDatabase): void {
       return;
     }
     res.json({ success: true, data: endpoint });
-  });
+  }, { requires: ['core.traffic:read'] });
 
   // DELETE /v1/api-catalogue/endpoints/:id — delete one
   registerEndpoint('DELETE', '/v1/api-catalogue/endpoints/:id', (req, res) => {
@@ -72,13 +72,13 @@ export function registerApiCatalogueEndpoints(db: AppDatabase): void {
     } else {
       res.status(404).json({ success: false, error: 'Endpoint not found' });
     }
-  });
+  }, { requires: ['core.traffic:manage'] });
 
   // DELETE /v1/api-catalogue/endpoints — clear all
   registerEndpoint('DELETE', '/v1/api-catalogue/endpoints', (_req, res) => {
     clearAllEndpoints(db);
     res.json({ success: true });
-  });
+  }, { requires: ['core.traffic:manage'] });
 
   // PATCH /v1/api-catalogue/endpoints/:id — assign/unassign group
   registerEndpoint('PATCH', '/v1/api-catalogue/endpoints/:id', (req, res) => {
@@ -93,7 +93,7 @@ export function registerApiCatalogueEndpoints(db: AppDatabase): void {
     } else {
       res.status(404).json({ success: false, error: 'Endpoint not found' });
     }
-  });
+  }, { requires: ['core.traffic:manage'] });
 
   // GET /v1/api-catalogue/endpoints/:id/sessions — sessions for endpoint
   registerEndpoint('GET', '/v1/api-catalogue/endpoints/:id/sessions', (req, res) => {
@@ -104,7 +104,7 @@ export function registerApiCatalogueEndpoints(db: AppDatabase): void {
     }
     const sessions = getEndpointSessionsRaw(db, id);
     res.json({ success: true, data: sessions });
-  });
+  }, { requires: ['core.traffic:read'] });
 
   // POST /v1/api-catalogue/endpoints/:id/infer-spec — infer response schema from captured traffic
   registerEndpoint('POST', '/v1/api-catalogue/endpoints/:id/infer-spec', (req, res) => {
@@ -122,13 +122,13 @@ export function registerApiCatalogueEndpoints(db: AppDatabase): void {
     const spec = inferResponseSpec(bodies);
     storeResponseSpec(db, id, spec);
     res.json({ success: true, data: { spec, responseCount: bodies.length } });
-  });
+  }, { requires: ['core.traffic:manage'] });
 
   // GET /v1/api-catalogue/groups — list groups
   registerEndpoint('GET', '/v1/api-catalogue/groups', (_req, res) => {
     const groups = listGroups(db);
     res.json({ success: true, data: groups });
-  });
+  }, { requires: ['core.traffic:read'] });
 
   // POST /v1/api-catalogue/groups — create group
   registerEndpoint('POST', '/v1/api-catalogue/groups', (req, res) => {
@@ -147,7 +147,7 @@ export function registerApiCatalogueEndpoints(db: AppDatabase): void {
         throw err;
       }
     }
-  });
+  }, { requires: ['core.traffic:manage'] });
 
   // PUT /v1/api-catalogue/groups/:id — update group
   registerEndpoint('PUT', '/v1/api-catalogue/groups/:id', (req, res) => {
@@ -170,7 +170,7 @@ export function registerApiCatalogueEndpoints(db: AppDatabase): void {
         throw err;
       }
     }
-  });
+  }, { requires: ['core.traffic:manage'] });
 
   // DELETE /v1/api-catalogue/groups/:id — delete group
   registerEndpoint('DELETE', '/v1/api-catalogue/groups/:id', (req, res) => {
@@ -184,7 +184,7 @@ export function registerApiCatalogueEndpoints(db: AppDatabase): void {
     } else {
       res.status(404).json({ success: false, error: 'Group not found' });
     }
-  });
+  }, { requires: ['core.traffic:manage'] });
 
   // POST /v1/api-catalogue/groups/:id/assign-hostname — bulk assign hostname
   registerEndpoint('POST', '/v1/api-catalogue/groups/:id/assign-hostname', (req, res) => {
@@ -200,7 +200,7 @@ export function registerApiCatalogueEndpoints(db: AppDatabase): void {
     }
     const count = assignHostnameToGroup(db, hostname, id);
     res.json({ success: true, count });
-  });
+  }, { requires: ['core.traffic:manage'] });
 
   // GET /v1/api-catalogue/groups/:id/patterns — list patterns
   registerEndpoint('GET', '/v1/api-catalogue/groups/:id/patterns', (req, res) => {
@@ -211,7 +211,7 @@ export function registerApiCatalogueEndpoints(db: AppDatabase): void {
     }
     const patterns = listGroupPatterns(db, id);
     res.json({ success: true, data: patterns });
-  });
+  }, { requires: ['core.traffic:read'] });
 
   // POST /v1/api-catalogue/groups/:id/patterns — add pattern
   registerEndpoint('POST', '/v1/api-catalogue/groups/:id/patterns', (req, res) => {
@@ -248,7 +248,7 @@ export function registerApiCatalogueEndpoints(db: AppDatabase): void {
         throw err;
       }
     }
-  });
+  }, { requires: ['core.traffic:manage'] });
 
   // DELETE /v1/api-catalogue/groups/:id/patterns/:patternId — remove pattern
   registerEndpoint('DELETE', '/v1/api-catalogue/groups/:id/patterns/:patternId', (req, res) => {
@@ -262,7 +262,7 @@ export function registerApiCatalogueEndpoints(db: AppDatabase): void {
     } else {
       res.status(404).json({ success: false, error: 'Pattern not found' });
     }
-  });
+  }, { requires: ['core.traffic:manage'] });
 
   // POST /v1/api-catalogue/groups/:id/apply-patterns — bulk apply patterns
   registerEndpoint('POST', '/v1/api-catalogue/groups/:id/apply-patterns', (req, res) => {
@@ -273,11 +273,11 @@ export function registerApiCatalogueEndpoints(db: AppDatabase): void {
     }
     const count = applyGroupPatterns(db, id);
     res.json({ success: true, count });
-  });
+  }, { requires: ['core.traffic:manage'] });
 
   // GET /v1/api-catalogue/hostnames — distinct hostnames
   registerEndpoint('GET', '/v1/api-catalogue/hostnames', (_req, res) => {
     const hostnames = listHostnames(db);
     res.json({ success: true, data: hostnames });
-  });
+  }, { requires: ['core.traffic:read'] });
 }

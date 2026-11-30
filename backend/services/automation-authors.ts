@@ -1,6 +1,7 @@
 import { eq } from 'drizzle-orm';
 import type { AppDatabase } from '../db/index';
 import { automationAuthors, automations, users } from '../db/schema';
+import { mayReachUnscoped, RESTRICTED_AUTHOR_MARKER } from '../auth/bearer';
 
 /** The database or a transaction on it, so a code write and its author change can land together. */
 type Db = Pick<AppDatabase, 'select' | 'insert' | 'delete'>;
@@ -9,13 +10,20 @@ export interface AuthorIdentity {
   userId: number;
   /** Scopes of the credential that saved the code (an API key's scopes, not its owner's). */
   effectiveScopes: Set<string>;
+  /** How the saver authenticated; with `internal`, decides whether the script may use tools that declare no scope. */
+  via?: string;
+  internal?: boolean;
 }
+
+/** Never taken from a caller's scopes: only `recordAuthor` adds it. */
+export { RESTRICTED_AUTHOR_MARKER };
 
 export type ToolAccess =
   | { kind: 'trusted' }
   | { kind: 'denied'; reason: string }
   /** Both sets must cover a tool's scope: what the credential held when it saved, and what the author holds now. */
-  | { kind: 'scoped'; snapshot: Set<string>; current: Set<string> };
+  /** `mayUseUnscoped` is false when a restricted token saved the code: tools that declare no scope are then refused. */
+  | { kind: 'scoped'; snapshot: Set<string>; current: Set<string>; mayUseUnscoped: boolean };
 
 const CLAIM_HINT = 'Save the automation in the editor, or use Claim all on the Automations page.';
 
@@ -26,7 +34,8 @@ function isShippedByPlugin(a: { managedBy: string | null; isOverridden: boolean 
 }
 
 export function recordAuthor(db: Db, automationId: number, author: AuthorIdentity): void {
-  const scopes = [...author.effectiveScopes];
+  const scopes = [...author.effectiveScopes].filter((s) => s !== RESTRICTED_AUTHOR_MARKER);
+  if (!mayReachUnscoped(author)) scopes.push(RESTRICTED_AUTHOR_MARKER);
   const updatedAt = new Date();
   db.insert(automationAuthors)
     .values({ automationId, userId: author.userId, scopes, updatedAt })
@@ -110,5 +119,9 @@ export function resolveToolAccess(db: Db, automationId: number): ToolAccess {
   if (!user) return removed;
   if (!user.enabled) return { kind: 'denied', reason: "Access denied: the author's account is disabled." };
 
-  return { kind: 'scoped', snapshot: toScopeSet(author.scopes), current: toScopeSet(user.scopes) };
+  const snapshot = toScopeSet(author.scopes);
+  const mayUseUnscoped = !snapshot.delete(RESTRICTED_AUTHOR_MARKER);
+  const current = toScopeSet(user.scopes);
+  current.delete(RESTRICTED_AUTHOR_MARKER);
+  return { kind: 'scoped', snapshot, current, mayUseUnscoped };
 }

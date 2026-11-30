@@ -84,6 +84,7 @@ import { ApkRestoreService } from './services/apk-restore-service';
 import { registerApiCatalogueEndpoints } from './api/api-catalogue';
 import { registerChangelogEndpoints } from './api/changelog';
 import { mountFileServing } from './api/file-serving';
+import { guardedRouter } from './api/unscoped-route-guard';
 import { refreshPatternCache } from './services/api-catalogue';
 import { APK_DIR, lookupVersionMeta, ensureApkLocal, analysisDbPath } from './utils/apk-paths';
 import { loopbackUrl } from './utils/loopback-url';
@@ -691,7 +692,7 @@ registerEndpoint('GET', '/v1/system/disk-space', async (_req, res) => {
     console.error('Disk space check failed:', err);
     res.status(500).json({ success: false, error: 'Internal server error' });
   }
-});
+}, { requires: ['core.settings:read'] });
 
 registerToolEndpoints(toolManager);
 const proxiedRequestService = new ProxiedRequestService(db, {
@@ -1248,7 +1249,7 @@ httpServer.listen(PORT, HOST, () => {
 
   // Register plugin API routes
   for (const routeSetup of pluginManager.getAllRouteSetups()) {
-    routeSetup(getApiRouter());
+    routeSetup(guardedRouter(getApiRouter()));
   }
 
   // Register plugin AI tools
@@ -1259,6 +1260,7 @@ httpServer.listen(PORT, HOST, () => {
       inputSchema: tool.inputSchema,
       context: tool.context,
       execute: tool.execute,
+      requiredScope: tool.requiredScope,
     });
   }
 
@@ -1270,6 +1272,7 @@ httpServer.listen(PORT, HOST, () => {
       inputSchema: tool.inputSchema,
       context: tool.contexts,  // PluginTool uses 'contexts' (plural), AiToolRegistration uses 'context' (singular)
       execute: tool.execute,
+      requiredScope: tool.requiredScope,
     });
   }
 
@@ -1366,6 +1369,7 @@ httpServer.listen(PORT, HOST, () => {
       inputSchema: tool.inputSchema,
       context: tool.contexts,
       execute: tool.execute,
+      requiredScope: tool.requiredScope,
     });
   }
   for (const tool of pluginManager.getAllAiTools()) {
@@ -1376,11 +1380,12 @@ httpServer.listen(PORT, HOST, () => {
       inputSchema: tool.inputSchema,
       context: tool.context,
       execute: tool.execute,
+      requiredScope: tool.requiredScope,
     });
   }
   for (const routeSetup of pluginManager.getAllRouteSetups()) {
     if (preStartRouteSetups.has(routeSetup)) continue;
-    routeSetup(getApiRouter());
+    routeSetup(guardedRouter(getApiRouter()));
   }
 
   // Emit startup hook

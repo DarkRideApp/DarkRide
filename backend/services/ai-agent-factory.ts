@@ -1,4 +1,5 @@
 import { eq } from 'drizzle-orm';
+import { assertMayStartAiRun } from '../auth/request-caller';
 import type { BetterSQLite3Database } from 'drizzle-orm/better-sqlite3';
 import { users } from '../db/schema';
 import type { ServiceUserManager } from '../auth/service-user-manager';
@@ -73,6 +74,7 @@ export class AiAgentFactory {
   constructor(private deps: AiAgentFactoryDeps) {}
 
   forUser(userId: number, options?: { tier?: string }): BoundAgent {
+    assertMayStartAiRun();
     const user = this.deps.db.select().from(users).where(eq(users.id, userId)).get();
     if (!user) throw new Error(`forUser: user ${userId} not found`);
     if (user.kind !== 'human') {
@@ -142,6 +144,7 @@ export class AiAgentFactory {
     aiScopes: string[],
     options?: { tier?: string },
   ): BoundAgent {
+    assertMayStartAiRun();
     const user = this.deps.db.select().from(users).where(eq(users.id, userId)).get();
     if (!user || user.kind !== 'human') {
       throw new Error(`forPluginActingForInternal: user ${userId} missing or not human`);

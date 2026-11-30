@@ -120,7 +120,7 @@ async function spawnWaitCollectStop(
   spawnParams: { bundle_id: string; code: string },
   durationMs: number,
 ): Promise<{ messages: any[] }> {
-  deviceManager?.markBusy?.(deviceId);
+  deviceManager?.markBusy?.(deviceId, 'frida');
   try {
     // Use the Python-API path (frida_spawn_controlled) so the bridge's
     // on_message handler captures send() payloads into _frida_messages.
@@ -2840,7 +2840,7 @@ export function registerAllTools(
         return { error: 'run_frida_script requires either `code` or `scriptId`' };
       }
 
-      deviceManager?.markBusy?.(params.deviceId);
+      deviceManager?.markBusy?.(params.deviceId, 'frida');
       try {
         const bridgeMethod = params.mode === 'controlled' ? 'frida_spawn_controlled' : 'frida_run';
         return await callFridaBridge(bridgeManager, params.deviceId, bridgeMethod, {

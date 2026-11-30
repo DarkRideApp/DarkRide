@@ -1,6 +1,7 @@
 import { registerEndpoint } from './api-service';
 import { eq } from 'drizzle-orm';
 import { users } from '../db/schema';
+import { includesReservedScope, RESTRICTED_AUTHOR_MARKER } from '../auth/bearer';
 import type { ClaimManager } from '../auth/claim-manager';
 import type { SessionManager } from '../auth/session-manager';
 import type { BetterSQLite3Database } from 'drizzle-orm/better-sqlite3';
@@ -69,6 +70,11 @@ export function registerAdminUserEndpoints(
 
     const row = db.select().from(users).where(eq(users.id, id)).get();
     if (!row) { res.status(404).json({ success: false, error: 'User not found' }); return; }
+
+    if (includesReservedScope(req.body.scopes)) {
+      res.status(400).json({ success: false, error: `'${RESTRICTED_AUTHOR_MARKER}' is reserved and cannot be granted` });
+      return;
+    }
 
     if (row.kind !== 'human') {
       const forbidden = ['displayName', 'email', 'enabled', 'passwordHash', 'passwordMustChange']

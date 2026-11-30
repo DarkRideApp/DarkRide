@@ -7,6 +7,8 @@ import { AutomationCompiler } from './automation-compiler';
 import { PythonBridgeManager } from './python-bridge';
 import { TrafficHookRegistry } from './traffic-hook-registry';
 import { AiToolRegistry } from './ai-tools';
+import { AutomationScheduler } from './automation-scheduler';
+import { assertMayStartAiRun, runWithCaller } from '../auth/request-caller';
 import { recordAuthor, clearAuthor } from './automation-authors';
 import { DeviceFridaImpl } from './device-frida';
 import type { AppDatabase } from '../db/index';
@@ -403,7 +405,7 @@ describe('AutomationRunner', () => {
       const result = await busyRunner.runAutomation(auto.id, 'test-device', 'manual');
 
       expect(result.success).toBe(true);
-      expect(mockDm.tryAcquireBusy).toHaveBeenCalledWith('test-device');
+      expect(mockDm.tryAcquireBusy).toHaveBeenCalledWith('test-device', 'automation');
       expect(mockDm.markIdle).toHaveBeenCalledWith('test-device');
       // tryAcquireBusy called before markIdle
       expect(mockDm.tryAcquireBusy.mock.invocationCallOrder[0])
@@ -424,7 +426,7 @@ describe('AutomationRunner', () => {
       const result = await busyRunner.runAutomation(auto.id, 'test-device', 'manual');
 
       expect(result.success).toBe(false);
-      expect(mockDm.tryAcquireBusy).toHaveBeenCalledWith('test-device');
+      expect(mockDm.tryAcquireBusy).toHaveBeenCalledWith('test-device', 'automation');
       expect(mockDm.markIdle).toHaveBeenCalledWith('test-device');
     });
 
@@ -463,6 +465,7 @@ describe('AutomationRunner', () => {
       const registry = new AiToolRegistry();
       registry.register({ name: 'needs_shell', description: 'd', inputSchema: { type: 'object', properties: {} }, context: ['x'], requiredScope: SHELL, execute: shellTool });
       registry.register({ name: 'open_tool', description: 'd', inputSchema: { type: 'object', properties: {} }, context: ['x'], execute: openTool });
+      registry.register({ name: 'needs_apk', description: 'd', inputSchema: { type: 'object', properties: {} }, context: ['x'], requiredScope: 'core.apk:read', execute: openTool });
       runner.setToolRegistry(registry);
     });
 
@@ -583,6 +586,163 @@ describe('AutomationRunner', () => {
 
       expect(result.success).toBe(false);
       expect(shellTool).not.toHaveBeenCalled();
+    });
+
+    describe('tools that declare no scope', () => {
+      const openScript = `
+        declare const tools: any;
+        export default async function(device: any) {
+          await tools.open_tool({});
+        }
+      `;
+      const saveAs = (automationId: number, via: string | undefined, scopes: string[], internal?: boolean) => {
+        const user = addUser(['core.admin:*']);
+        recordAuthor(db, automationId, { userId: user.id, effectiveScopes: new Set(scopes), via, internal });
+      };
+
+      it('refuses them when the code was saved by an API key without core.admin:*', async () => {
+        const auto = createAutomation(openScript);
+        saveAs(auto.id, 'apikey', [SHELL]);
+        const result = await runner.runAutomation(auto.id, 'test-device', 'manual');
+
+        expect(result.success).toBe(false);
+        expect(result.error).toMatch(/Insufficient scope: core\.admin:\* required for tool open_tool/);
+        expect(openTool).not.toHaveBeenCalled();
+      });
+
+      it('refuses them when the code was saved by an OAuth token without core.admin:*', async () => {
+        const auto = createAutomation(openScript);
+        saveAs(auto.id, 'oauth', [SHELL]);
+        const result = await runner.runAutomation(auto.id, 'test-device', 'manual');
+
+        expect(result.success).toBe(false);
+        expect(openTool).not.toHaveBeenCalled();
+      });
+
+      it('still runs scoped tools the restricted token covers', async () => {
+        const auto = createAutomation(script);
+        saveAs(auto.id, 'apikey', [SHELL]);
+        const result = await runner.runAutomation(auto.id, 'test-device', 'manual');
+
+        expect(result.success).toBe(true);
+        expect(shellTool).toHaveBeenCalled();
+      });
+
+      it.each([
+        ['a browser session', 'session', [SHELL], undefined],
+        ['an admin token', 'apikey', ['core.admin:*'], undefined],
+        ['an internal key', 'apikey', [SHELL], true],
+        ['a caller recorded without an auth method', undefined, [SHELL], undefined],
+      ] as const)('runs them when the code was saved by %s', async (_label, via, scopes, internal) => {
+        const auto = createAutomation(openScript);
+        saveAs(auto.id, via, [...scopes], internal);
+        const result = await runner.runAutomation(auto.id, 'test-device', 'manual');
+
+        expect(result.success).toBe(true);
+        expect(openTool).toHaveBeenCalled();
+      });
+
+      it('keeps the rule the run started with when a session save lands mid-run', async () => {
+        const auto = createAutomation(openScript);
+        const user = addUser(['core.admin:*']);
+        recordAuthor(db, auto.id, { userId: user.id, effectiveScopes: new Set([SHELL]), via: 'apikey' });
+        const proxy = (runner as any).buildToolsProxy(auto.id) as Record<string, (p: any) => Promise<any>>;
+
+        recordAuthor(db, auto.id, { userId: user.id, effectiveScopes: new Set([SHELL, 'core.apk:read']), via: 'session' });
+
+        await expect(proxy.open_tool({})).rejects.toThrow(/core\.admin:\* required for tool open_tool/);
+        expect(openTool).not.toHaveBeenCalled();
+        // Scoped tools are checked against the scopes recorded when the run started, too.
+        await expect(proxy.needs_apk({})).rejects.toThrow(/core\.apk:read required/);
+        await expect(proxy.needs_shell({ x: 1 })).resolves.toEqual({ ok: true });
+      });
+
+      describe('the caller a tool sees', () => {
+        const aiScript = `
+          declare const tools: any;
+          export default async function(device: any) {
+            await tools.starts_ai_run({});
+          }
+        `;
+        let outcomes: string[];
+        beforeEach(() => {
+          outcomes = [];
+          const registry = new AiToolRegistry();
+          registry.register({
+            name: 'starts_ai_run', description: 'd', inputSchema: { type: 'object', properties: {} }, context: ['x'], requiredScope: SHELL,
+            execute: async () => {
+              try { assertMayStartAiRun(); outcomes.push('allowed'); return { ok: true }; } catch (err: any) { outcomes.push('refused'); throw err; }
+            },
+          });
+          runner.setToolRegistry(registry);
+        });
+        const sessionCaller = { via: 'session', effectiveScopes: new Set(['core.admin:*']) };
+        const narrowToken = { via: 'apikey', effectiveScopes: new Set(['core.automations:execute']) };
+
+        it('is a restricted token for a script a restricted token saved, on a direct run started by an admin session', async () => {
+          const auto = createAutomation(aiScript);
+          saveAs(auto.id, 'apikey', [SHELL]);
+          const result = await runWithCaller(sessionCaller, () => runner.runAutomation(auto.id, 'test-device', 'manual'));
+          expect(result.success).toBe(false);
+          expect(outcomes).toEqual(['refused']);
+        });
+
+        it('is a restricted token for such a script on a queued run too', async () => {
+          const auto = createAutomation(aiScript);
+          saveAs(auto.id, 'apikey', [SHELL]);
+          const scheduler = new AutomationScheduler(db, runner);
+          runWithCaller(sessionCaller, () => scheduler.enqueue(auto.id, 'api'));
+          await vi.waitFor(() => expect(outcomes).toEqual(['refused']));
+          scheduler.stop();
+        });
+
+        it('is never broader than a restricted re-save made during the run', async () => {
+          const auto = createAutomation(aiScript);
+          const user = addUser(['core.admin:*']);
+          recordAuthor(db, auto.id, { userId: user.id, effectiveScopes: new Set(['core.admin:*']), via: 'session' });
+          const proxy = (runner as any).buildToolsProxy(auto.id) as Record<string, (p: any) => Promise<any>>;
+
+          recordAuthor(db, auto.id, { userId: user.id, effectiveScopes: new Set([SHELL]), via: 'apikey' });
+
+          await expect(proxy.starts_ai_run({})).rejects.toThrow('Insufficient scope');
+          expect(outcomes).toEqual(['refused']);
+        });
+
+        it('refuses every tool in a run that started without access, even if access returns mid-run', async () => {
+          const auto = createAutomation(aiScript);
+          const user = addUser([SHELL], false);
+          recordAuthor(db, auto.id, { userId: user.id, effectiveScopes: new Set([SHELL]) });
+          const proxy = (runner as any).buildToolsProxy(auto.id) as Record<string, (p: any) => Promise<any>>;
+
+          db.update(schema.users).set({ enabled: true }).where(eq(schema.users.id, user.id)).run();
+
+          await expect(proxy.starts_ai_run({})).rejects.toThrow(/disabled/);
+          expect(outcomes).toEqual([]);
+        });
+
+        it('is no caller for a session-saved script, even when a narrow token starts the run', async () => {
+          const auto = createAutomation(aiScript);
+          saveAs(auto.id, 'session', [SHELL]);
+          const direct = await runWithCaller(narrowToken, () => runner.runAutomation(auto.id, 'test-device', 'manual'));
+          expect(direct.success).toBe(true);
+
+          const scheduler = new AutomationScheduler(db, runner);
+          runWithCaller(narrowToken, () => scheduler.enqueue(auto.id, 'api'));
+          await vi.waitFor(() => expect(outcomes).toEqual(['allowed', 'allowed']));
+          scheduler.stop();
+        });
+      });
+
+      it('runs them again once a browser session saves the code', async () => {
+        const auto = createAutomation(openScript);
+        const user = addUser(['core.admin:*']);
+        recordAuthor(db, auto.id, { userId: user.id, effectiveScopes: new Set([SHELL]), via: 'apikey' });
+        expect((await runner.runAutomation(auto.id, 'test-device', 'manual')).success).toBe(false);
+
+        recordAuthor(db, auto.id, { userId: user.id, effectiveScopes: new Set([SHELL]), via: 'session' });
+        expect((await runner.runAutomation(auto.id, 'test-device', 'manual')).success).toBe(true);
+        expect(openTool).toHaveBeenCalledTimes(1);
+      });
     });
 
     describe('when the script is saved while a run is in flight', () => {
@@ -1109,6 +1269,29 @@ describe('AutomationRunner', () => {
         recordAuthor(db, auto.id, { userId: user.id, effectiveScopes: new Set([CREDENTIALS]) });
 
         expect(() => gate('device', 'getCredentials')).not.toThrow();
+      });
+
+      it('refuses a scoped call outside the scopes the run started with, after a session save mid-run', () => {
+        const auto = createAutomation(credentialScript);
+        const user = addUser(['core.admin:*']);
+        recordAuthor(db, auto.id, { userId: user.id, effectiveScopes: new Set(['core.apk:read']), via: 'apikey' });
+        const gate = gateFor(auto.id);
+
+        recordAuthor(db, auto.id, { userId: user.id, effectiveScopes: new Set([CREDENTIALS]), via: 'session' });
+
+        expect(() => gate('device', 'getCredentials')).toThrow('Insufficient scope: core.credentials:read required for device.getCredentials');
+      });
+
+      it('refuses every scoped call in a run that started without access, even if access returns mid-run', () => {
+        const auto = createAutomation(credentialScript);
+        const user = addUser([CREDENTIALS], false);
+        recordAuthor(db, auto.id, { userId: user.id, effectiveScopes: new Set([CREDENTIALS]) });
+        const gate = gateFor(auto.id);
+
+        db.update(schema.users).set({ enabled: true }).where(eq(schema.users.id, user.id)).run();
+
+        expect(() => gate('device', 'getCredentials')).toThrow(/disabled/);
+        expect(() => gate('device', 'click')).not.toThrow();
       });
 
       it('does not look anything up for a call that needs no scope', () => {

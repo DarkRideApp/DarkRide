@@ -29,6 +29,40 @@ DarkRide is a self-hosted Android device automation and instrumentation platform
 
 The backend runs as a single Node.js process. All core + plugin API endpoints register on a shared Express router and are also available over WebSocket via the `restapi` action. Plugins are auto-discovered at boot from `plugins/<name>/` (in-tree workspace plugins) and `data/installed-plugins/node_modules/@*/plugin-*/` (managed installs from the Marketplace).
 
+## Authentication
+
+Every HTTP request and every `/ws` socket resolves to an `AuthUser` (`backend/auth/bearer.ts`): user, how it authenticated (`session`, `apikey` or `oauth`), and its effective scopes.
+
+- **Session cookie** (`darkride_sid`): browsers. Effective scopes are the user's scopes. Mutating HTTP requests need the session's CSRF token.
+- **API key** (`Authorization: Bearer darkride_pat_…`): effective scopes are the key's scopes intersected with the owner's current scopes.
+- **OAuth access token** (`Bearer oauth_at_…`): the `mcp` scope grants the owner's full scope set; other scopes are intersected with it.
+
+`authenticateBearer()` handles both token kinds for the HTTP middleware (`backend/auth/middleware.ts`) and the WebSocket upgrade (`backend/websocket/index.ts`), so the two agree on every failure reason. `lastUsedAt` is written at most once a minute per token. Credential order differs: HTTP checks a recognised bearer header first and falls back to the cookie; `/ws` checks the cookie first and falls back to the header.
+
+A token socket re-runs `authenticateBearer()` every 60 s and is closed with `4001` when it fails, so revocation takes effect within a minute. Every socket is pinged every 10 s and terminated after two missed pongs.
+
+**Targets that declare no scope.** `mayReachUnscoped()` (`backend/auth/bearer.ts`) is the one rule. Browser sessions and server-minted internal keys pass. An API key or OAuth token passes only with `core.admin:*`. It is applied in these places:
+
+- the HTTP and REST-over-WebSocket dispatchers (`endpointAccessAllowed`), the WebSocket action guard, channel subscription and broadcast delivery (`backend/websocket/index.ts`)
+- the tool registry (`backend/services/ai-tools.ts`, used by `/v1/tools`, MCP and `darkride_api_get`)
+- plugin `ctx.routes` (wrapped by `guardedRouter`) and plugin file serving (`requireUnscopedAccess`)
+- starting an AI run as a user:
+  - The core paths (`ai:message`, `ai:yolo`, APK AI review) check the caller explicitly.
+  - Plugin `ctx.ai.forRequest(req)` checks `req.authUser`.
+  - As a second line, the HTTP auth middleware and the WebSocket dispatcher make the caller current (`backend/auth/request-caller.ts`, AsyncLocalStorage), and `AiAgentFactory.forUser` and `forPluginActingForInternal` refuse a current token caller without `core.admin:*`.
+  - Work started inside a request inherits its caller; `runWithCaller(undefined, fn)` detaches it.
+  - `ctx.ai.agent()` runs as the plugin with its own `aiScopes` and is outside the rule.
+
+The exceptions live in `backend/api/endpoint-scope-policy.ts`:
+
+- `public`: reachable without signing in.
+- `authenticated`: any signed-in caller.
+- `session`: the caller's own account, browser sessions only.
+
+OAuth authorization (`/oauth/authorize*`) is also browser-session only. User-created API keys cannot hold wildcards, so a plugin endpoint or tool that declares no scope is reachable by a token only when that token is an admin's OAuth token or a server-minted internal key.
+
+`endpoint-scope-policy.test.ts` scans the source of `backend/` and `plugins/` and fails on a `registerEndpoint` or `registerWebsocketEndpoint` call that has neither a `requires` nor a list entry. That includes calls made through a local forwarding helper, which must pass a non-empty scope list at each call site.
+
 ## Database
 
 SQLite via better-sqlite3 (synchronous) with Drizzle ORM. WAL mode enabled for concurrent reads.

@@ -87,12 +87,12 @@ function makeHandlers(deps: AiTiersRoutesDeps): Record<string, Handler> {
 
 export function registerAiTiersRoutes(deps: AiTiersRoutesDeps): void {
   const h = makeHandlers(deps);
-  registerEndpoint('GET', '/v1/ai/tiers', h.list);
-  registerEndpoint('POST', '/v1/ai/tiers', h.create);
-  registerEndpoint('PUT', '/v1/ai/tiers/reorder', h.reorder);
-  registerEndpoint('PATCH', '/v1/ai/tiers/:id', h.patch);
-  registerEndpoint('DELETE', '/v1/ai/tiers/:id', h.delete);
-  registerEndpoint('POST', '/v1/ai/models/:id/move-tier', h.moveModelTier);
+  registerEndpoint('GET', '/v1/ai/tiers', h.list, { requires: ['core.settings:read'] });
+  registerEndpoint('POST', '/v1/ai/tiers', h.create, { requires: ['core.settings:write'] });
+  registerEndpoint('PUT', '/v1/ai/tiers/reorder', h.reorder, { requires: ['core.settings:write'] });
+  registerEndpoint('PATCH', '/v1/ai/tiers/:id', h.patch, { requires: ['core.settings:write'] });
+  registerEndpoint('DELETE', '/v1/ai/tiers/:id', h.delete, { requires: ['core.settings:write'] });
+  registerEndpoint('POST', '/v1/ai/models/:id/move-tier', h.moveModelTier, { requires: ['core.settings:write'] });
 }
 
 export function mountAiTiersRoutesOnRouter(router: Router, deps: AiTiersRoutesDeps): void {

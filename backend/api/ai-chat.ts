@@ -67,7 +67,7 @@ export function registerAiChatApiEndpoints(db: AppDatabase, getClaudeCliProvider
         version,
       },
     });
-  });
+  }, { requires: ['core.settings:read'] });
   // GET /v1/ai/conversations/latest?pageContext=X&contextId=Y
   registerEndpoint('GET', '/v1/ai/conversations/latest', (req, res) => {
     const userId = req.authUser?.userId;

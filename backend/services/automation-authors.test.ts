@@ -3,7 +3,7 @@ import { eq } from 'drizzle-orm';
 import * as schema from '../db/schema';
 import { createTestDb } from '../test-utils/create-test-db';
 import type { AppDatabase } from '../db/index';
-import { recordAuthor, clearAuthor, resolveToolAccess, listUnclaimed, claimUnclaimed } from './automation-authors';
+import { recordAuthor, clearAuthor, resolveToolAccess, listUnclaimed, claimUnclaimed, RESTRICTED_AUTHOR_MARKER } from './automation-authors';
 
 describe('automation authors', () => {
   let db: AppDatabase;
@@ -144,6 +144,71 @@ describe('automation authors', () => {
       expect(row.userId).toBe(second.id);
       expect(row.scopes).toEqual(['core.apk:read']);
       expect(db.select().from(schema.automationAuthors).all()).toHaveLength(1);
+    });
+  });
+
+  describe('the restricted-token marker', () => {
+    const SHELL = 'core.devices:shell';
+    const save = (id: number, userId: number, scopes: string[], via?: string, internal?: boolean) =>
+      recordAuthor(db, id, { userId, effectiveScopes: new Set(scopes), via, internal });
+    const flag = (id: number) => (resolveToolAccess(db, id) as any).mayUseUnscoped;
+
+    it('is stored when an API key or OAuth token without core.admin:* saves', () => {
+      const user = addUser([SHELL]);
+      const a = addAutomation();
+      const b = addAutomation();
+      save(a.id, user.id, [SHELL], 'apikey');
+      save(b.id, user.id, [SHELL], 'oauth');
+      expect(authorRow(a.id).scopes).toContain(RESTRICTED_AUTHOR_MARKER);
+      expect(authorRow(b.id).scopes).toContain(RESTRICTED_AUTHOR_MARKER);
+      expect(flag(a.id)).toBe(false);
+      expect(flag(b.id)).toBe(false);
+    });
+
+    it('is not part of the snapshot the scope checks see', () => {
+      const user = addUser([SHELL]);
+      const a = addAutomation();
+      save(a.id, user.id, [SHELL], 'apikey');
+      expect([...(resolveToolAccess(db, a.id) as any).snapshot]).toEqual([SHELL]);
+    });
+
+    it.each([
+      ['a session', 'session', [SHELL], undefined],
+      ['an admin token', 'apikey', ['core.admin:*'], undefined],
+      ['an internal key', 'apikey', [SHELL], true],
+      ['a caller with no auth method', undefined, [SHELL], undefined],
+    ] as const)('is never stored for %s', (_label, via, scopes, internal) => {
+      const user = addUser([SHELL]);
+      const a = addAutomation();
+      save(a.id, user.id, [...scopes], via, internal);
+      expect(authorRow(a.id).scopes).not.toContain(RESTRICTED_AUTHOR_MARKER);
+      expect(flag(a.id)).toBe(true);
+    });
+
+    it('is cleared by a later save from a session', () => {
+      const user = addUser([SHELL]);
+      const a = addAutomation();
+      save(a.id, user.id, [SHELL], 'apikey');
+      save(a.id, user.id, [SHELL], 'session');
+      expect(authorRow(a.id).scopes).not.toContain(RESTRICTED_AUTHOR_MARKER);
+      expect(flag(a.id)).toBe(true);
+    });
+
+    it('cannot be smuggled in or kept through the caller scopes', () => {
+      const user = addUser([SHELL]);
+      const a = addAutomation();
+      save(a.id, user.id, [SHELL, RESTRICTED_AUTHOR_MARKER], 'session');
+      expect(authorRow(a.id).scopes).toEqual([SHELL]);
+      // ...and a restricted token gets exactly one copy.
+      save(a.id, user.id, [SHELL, RESTRICTED_AUTHOR_MARKER], 'apikey');
+      expect(authorRow(a.id).scopes).toEqual([SHELL, RESTRICTED_AUTHOR_MARKER]);
+    });
+
+    it('is stored by claim-all from a restricted token', () => {
+      const user = addUser([SHELL]);
+      const a = addAutomation({ code: 'export default async () => 1' });
+      expect(claimUnclaimed(db, { userId: user.id, effectiveScopes: new Set([SHELL]), via: 'apikey' })).toBe(1);
+      expect(flag(a.id)).toBe(false);
     });
   });
 

@@ -38,7 +38,12 @@ Wire format today (`backend/websocket/h264/wire-format.ts`):
 [9..]    NAL data (Annex-B, with start code prefix)
 ```
 
-scrcpy is started with `control=false` and `raw_stream=true` (`live-stream.ts:783-796`), so there is no upstream control channel and no per-frame metadata header from scrcpy.
+scrcpy is started with `raw_stream=true`, so there is no per-frame metadata header from scrcpy. It is also started with `control=true` and `clipboard_autosync=false` (`buildScrcpyServerArgs` in `live-stream.ts`): a second TCP connection on the same forward is scrcpy's control socket. The host writes two kinds of message on it, both through `ControlChannel` (`h264/control-channel.ts`):
+
+- `RESET_VIDEO`, from the keyframe coordinator only, and only once the current scrcpy run has produced its first frame (a `RESET_VIDEO` before that kills scrcpy 3.3.4). A per-run generation token stops a previous run's late first frame from opening that gate.
+- Native-client input (`device-input`: touch, scroll, key, text, clipboard, back-or-screen-on), validated and written one message per event. See `docs/device-input-protocol.md`.
+
+`clipboard_autosync=false` keeps scrcpy from pushing every device clipboard change back on the control socket; the host drains and ignores whatever device messages it does send. Input state (`ready` / `paused` / `unavailable`) follows the scrcpy lifecycle: a restart pauses input until the next run's first frame, and a fall back to polling (or a minicap/polling backend) makes it unavailable.
 
 ## Failure modes
 

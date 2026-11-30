@@ -19,7 +19,7 @@ export function registerCloudEndpoints(
       error(`Status error: ${err.message}`);
       res.status(500).json({ success: false, error: err.message });
     }
-  });
+  }, { requires: ['core.settings:read'] });
 
   // POST /v1/cloud/test — validate bucket connectivity
   registerEndpoint('POST', '/v1/cloud/test', async (_req, res) => {
@@ -29,7 +29,7 @@ export function registerCloudEndpoints(
     } catch (err: any) {
       res.json({ success: false, error: err.message });
     }
-  });
+  }, { requires: ['core.settings:write'] });
 
   // GET /v1/cloud/browse — list objects with prefix/delimiter navigation
   registerEndpoint('GET', '/v1/cloud/browse', async (req, res) => {
@@ -42,7 +42,7 @@ export function registerCloudEndpoints(
       error(`Browse error: ${err.message}`);
       res.status(500).json({ success: false, error: err.message });
     }
-  });
+  }, { requires: ['core.settings:read'] });
 
   // POST /v1/cloud/configure — reload cloud settings from DB
   if (onReconfigure) {
@@ -53,7 +53,7 @@ export function registerCloudEndpoints(
       } catch (err: any) {
         res.status(500).json({ success: false, error: err.message });
       }
-    });
+    }, { requires: ['core.settings:write'] });
   }
 
   // POST /v1/cloud/sync-sessions — trigger pinned session sync and return diagnostics
@@ -65,7 +65,7 @@ export function registerCloudEndpoints(
       error(`Session sync error: ${err.message}`);
       res.status(500).json({ success: false, error: err.message });
     }
-  });
+  }, { requires: ['core.settings:write'] });
 
   // POST /v1/cloud/retry/* — clear sync error so the upload queue will re-attempt
   registerEndpoint('POST', '/v1/cloud/retry/*', (req, res) => {
@@ -81,7 +81,7 @@ export function registerCloudEndpoints(
       error(`Retry error: ${err.message}`);
       res.status(500).json({ success: false, error: err.message });
     }
-  });
+  }, { requires: ['core.settings:write'] });
 
   // The delete and download endpoints use wildcard to capture the full cloud key path
   // (cloud keys contain slashes like "apks/com.example/100_1.0.apk")
@@ -101,7 +101,7 @@ export function registerCloudEndpoints(
       error(`Delete error: ${err.message}`);
       res.status(500).json({ success: false, error: err.message });
     }
-  });
+  }, { requires: ['core.settings:write'] });
 
   // GET /v1/cloud/download/* — get presigned download URL
   registerEndpoint('GET', '/v1/cloud/download/*', async (req, res) => {
@@ -121,5 +121,5 @@ export function registerCloudEndpoints(
       error(`Download URL error: ${err.message}`);
       res.status(500).json({ success: false, error: err.message });
     }
-  });
+  }, { requires: ['core.settings:read'] });
 }

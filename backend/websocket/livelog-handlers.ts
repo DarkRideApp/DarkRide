@@ -45,7 +45,7 @@ export function registerLiveLogEndpoints(): void {
         clientSubscriptions.delete(socket);
       }
     });
-  });
+  }, { requires: ['core.settings:read'] });
 
   registerWebsocketEndpoint('livelog/unsubscribe', (_message, socket) => {
     const unsub = clientSubscriptions.get(socket);

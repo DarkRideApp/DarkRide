@@ -27,6 +27,7 @@ function makeDevice(overrides: Partial<Device> = {}): Device {
     lastSeen: new Date().toISOString(),
     isOnline: true,
     isBusy: false,
+    busyReason: null,
     batteryLevel: 85,
     manufacturer: 'Google',
     model: 'Pixel 6',

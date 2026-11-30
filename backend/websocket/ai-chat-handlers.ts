@@ -4,6 +4,8 @@ import type { HandleMessageParams } from '../services/ai-agent';
 import type { AiToolRegistry } from '../services/ai-tools';
 import type { AiAgentFactory, BoundAgent } from '../services/ai-agent-factory';
 import { createLoggers } from '../logs';
+import { mayReachUnscoped, UNSCOPED_DENIED_REPLY } from '../auth/bearer';
+import { InsufficientScopeError } from '../auth/request-caller';
 
 const { log } = createLoggers('ai-chat');
 
@@ -174,12 +176,23 @@ export function registerAiChatEndpoints(deps: AiChatDeps): void {
     const authUser = (socket as any).authUser;
     const userId: number | undefined = authUser?.userId;
 
+    // A run uses the owner's full scope set, so an API key or OAuth token may
+    // start one only when it holds the universal scope.
+    if (!mayReachUnscoped(authUser)) {
+      sendJson(socket, UNSCOPED_DENIED_REPLY);
+      return;
+    }
+
     // Resolve agent via factory — requires an authenticated userId.
     let agent: BoundAgent | null = null;
     if (userId != null) {
       try {
         agent = deps.aiFactory.forUser(userId);
-      } catch {
+      } catch (err) {
+        if (err instanceof InsufficientScopeError) {
+          sendJson(socket, UNSCOPED_DENIED_REPLY);
+          return;
+        }
         // forUser can throw if user not found — fall through to error below
       }
     }
@@ -356,6 +369,11 @@ export function registerAiChatEndpoints(deps: AiChatDeps): void {
   // ── ai:yolo ────────────────────────────────────────────────────
   // Switch YOLO mode for a conversation, or for a new chat's first run by its requestId. Leave `enabled` out to ask.
   registerWebsocketEndpoint('ai:yolo', (message, socket) => {
+    // YOLO lets a run skip tool confirmations, so it follows the rule for starting a run.
+    if (!mayReachUnscoped((socket as any).authUser)) {
+      sendJson(socket, UNSCOPED_DENIED_REPLY);
+      return;
+    }
     const { conversationId, requestId, enabled } = message;
     const userId: number | undefined = (socket as any).authUser?.userId;
     const change = typeof enabled === 'boolean' ? enabled : undefined;

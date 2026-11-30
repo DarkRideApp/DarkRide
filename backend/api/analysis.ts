@@ -1,3 +1,4 @@
+import { mayStartAiRun } from '../auth/request-caller';
 import { eq } from 'drizzle-orm';
 import path from 'path';
 import fs from 'fs';
@@ -878,6 +879,7 @@ export function registerAnalysisEndpoints(
     }
     const authUser = (req as any).authUser;
     if (!authUser) { res.status(401).json({ error: 'unauthorized' }); return; }
+    if (!mayStartAiRun(authUser)) { res.status(403).json({ success: false, error: 'Insufficient scope' }); return; }
     const result = apkAnalyzer.triggerAiAgentManual(versionId, authUser.userId);
     if (!result.started) {
       res.status(409).json({ success: false, error: result.reason });

@@ -125,9 +125,9 @@ export class CaptureSessionManager {
     // Guard: reject if device is already busy (e.g. an automation is running)
     const platform = this.getDevicePlatform(deviceId);
     if (platform === 'ios' && this.iosDeviceManager) {
-      this.iosDeviceManager.markBusy(deviceId);
+      this.iosDeviceManager.markBusy(deviceId, 'capture');
     } else {
-      const acquired = this.deviceManager.tryAcquireBusy(deviceId);
+      const acquired = this.deviceManager.tryAcquireBusy(deviceId, 'capture');
       if (!acquired) {
         throw new Error(`Device ${deviceId} is busy — cannot start capture while an automation is running`);
       }

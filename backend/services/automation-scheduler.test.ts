@@ -8,6 +8,7 @@ import { PythonBridgeManager } from './python-bridge';
 import type { AppDatabase } from '../db/index';
 import type { ScheduleConfig } from '../../shared/types/api';
 import { createTestDb } from '../test-utils/create-test-db';
+import { currentCaller, runWithCaller } from '../auth/request-caller';
 
 vi.mock('../websocket/index', () => ({
   broadcastToAll: vi.fn(),
@@ -219,6 +220,21 @@ describe('AutomationScheduler', () => {
       await new Promise(r => setTimeout(r, 50));
 
       expect(mockRun).toHaveBeenCalledWith(id, 'dev1', 'api');
+    });
+
+    it('drains the queue outside the caller of the request that enqueued', async () => {
+      const id = insertAutomation('Test');
+      db.insert(schema.devices).values({ id: 'dev1' }).run();
+      let seen: unknown = 'unset';
+      vi.spyOn(runner, 'runAutomation').mockImplementation(async () => {
+        seen = currentCaller();
+        return { sessionId: 1, success: true };
+      });
+
+      runWithCaller({ via: 'apikey', effectiveScopes: new Set(['core.automations:execute']) }, () => scheduler.enqueue(id, 'api'));
+      await new Promise(r => setTimeout(r, 50));
+
+      expect(seen).toBeUndefined();
     });
 
     it('passes schedule trigger type from queue entry', async () => {

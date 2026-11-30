@@ -10,8 +10,13 @@ import {
   validateApiGetPath,
 } from './api-get-tool';
 
+/**
+ * The fixture routes declare no scope, so the caller is the server-minted key
+ * the assistant uses (`internal`). The rule for other tokens is covered in
+ * api/__tests__/unscoped-access-rule.test.ts.
+ */
 function caller(scopes: string[] = []): ToolCaller {
-  return { userId: 7, username: 'cube', via: 'oauth', effectiveScopes: new Set(scopes) };
+  return { userId: 7, username: 'cube', via: 'oauth', effectiveScopes: new Set(scopes), internal: true };
 }
 
 describe('validateApiGetPath', () => {

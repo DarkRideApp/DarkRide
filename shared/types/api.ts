@@ -41,6 +41,7 @@ export interface Device {
   lastSeen: string | null;
   isOnline: boolean;
   isBusy: boolean;
+  busyReason: 'frida' | 'capture' | 'automation' | 'other' | null;
   batteryLevel: number | null;
   manufacturer: string | null;
   model: string | null;

@@ -105,6 +105,7 @@ function createNoopAiApi(): PluginAiApi {
   const noopAgent: any = {};
   return {
     agent: () => noopAgent,
+    forRequest: () => noopAgent,
     forUser: () => noopAgent,
     listTiers: () => [],
   };
