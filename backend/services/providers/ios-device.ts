@@ -1,5 +1,7 @@
 import type { DeviceProvider, DeviceProviderInstance, NetworkConfig, ProviderAvailability, RunningInstance } from '@darkrideapp/plugin-sdk';
 
+export const IOS_DEVICE_PROVIDER_ID = 'ios-device';
+
 /**
  * Minimal surface of IosDeviceManager used by this provider. The real
  * class (`backend/services/ios-device-manager.ts`) is much wider — we
@@ -8,6 +10,8 @@ import type { DeviceProvider, DeviceProviderInstance, NetworkConfig, ProviderAva
  */
 export interface IosDeviceManagerLike {
   isAvailable(): boolean;
+  /** Why iOS is unavailable (the last discovery error), when it is. */
+  unavailableReason?(): string;
   /**
    * Snapshot of currently-known iOS devices. The `isOnline` field is
    * optional with intentional defaulting: `undefined` is treated as
@@ -19,15 +23,16 @@ export interface IosDeviceManagerLike {
 }
 
 /**
- * ios-device — wraps existing `IosDeviceManager` (Python `ios_bridge.py`
- * + `usbmuxd`). Physical iOS devices over USB only. Limited capture
- * surface today (see spec §6.4). Preserves existing iOS behaviour
- * exactly — this provider exists so iOS becomes a first-class
- * `DeviceProvider` instead of a special case in DeviceManager.
+ * ios-device — wraps `IosDeviceManager` (the go-ios CLI + WebDriverAgent).
+ * Physical iOS devices over USB. This provider exists so iOS is a
+ * first-class `DeviceProvider` instead of a special case in DeviceManager.
+ *
+ * DeviceManager's Android poller deliberately skips this provider's
+ * instances: they are UDIDs, not adb serials.
  */
 export function createIosDeviceProvider(iosManager: IosDeviceManagerLike): DeviceProvider {
   return {
-    id: 'ios-device',
+    id: IOS_DEVICE_PROVIDER_ID,
     displayName: 'iOS Device',
 
     async isAvailable(): Promise<ProviderAvailability> {
@@ -35,8 +40,8 @@ export function createIosDeviceProvider(iosManager: IosDeviceManagerLike): Devic
       if (ok) return { available: true };
       return {
         available: false,
-        reason: 'usbmuxd / libimobiledevice not reachable',
-        installHint: 'Install libimobiledevice + start usbmuxd. On Linux: `sudo apt install libimobiledevice-utils` and `systemctl --user start usbmuxd2.service`.',
+        reason: iosManager.unavailableReason?.() || 'Apple device support (usbmuxd) is not reachable',
+        installHint: 'Windows: install the Apple Devices app or iTunes. Linux: `sudo apt install usbmuxd`. macOS: nothing to install. Then connect and unlock the device.',
       };
     },
 

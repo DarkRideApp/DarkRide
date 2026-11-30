@@ -3514,13 +3514,41 @@ class AuthManager {
       });
     });
 
-    it('returns a plain error (no screenshot) for an iOS device', async () => {
+    it('returns a plain error (no screenshot) for an iOS device when no iOS manager is wired', async () => {
       fakeDeviceManagerRef.getDeviceStatus.mockResolvedValue({ isOnline: true, platform: 'ios' });
 
       const result: any = await registry.executeTool('capture_screenshot', { deviceId: 'dev1' });
 
       expect(fakeDeviceManagerRef.takeScreenshot).not.toHaveBeenCalled();
       expect(result.error).toMatch(/ios/i);
+    });
+
+    describe('with an iOS device manager', () => {
+      const iosRegistry = (screenshotWithFallback: any) => {
+        const r = new AiToolRegistry();
+        registerAllTools(r, db as any, { deviceManager: fakeDeviceManagerRef as any, iosDeviceManager: { screenshotWithFallback } });
+        return r;
+      };
+
+      it('returns the iOS screenshot as an _mcpImage and never touches adb', async () => {
+        fakeDeviceManagerRef.getDeviceStatus.mockResolvedValue({ isOnline: true, platform: 'ios' });
+        const shot = vi.fn().mockResolvedValue({ image: 'UE5H', format: 'png' });
+
+        const result = await iosRegistry(shot).executeTool('capture_screenshot', { deviceId: 'udid-1' });
+
+        expect(shot).toHaveBeenCalledWith('udid-1');
+        expect(fakeDeviceManagerRef.takeScreenshot).not.toHaveBeenCalled();
+        expect(result).toEqual({ _mcpImage: true, data: 'UE5H', mimeType: 'image/png' });
+      });
+
+      it('hands an actionable failure to the model as a plain error instead of throwing', async () => {
+        fakeDeviceManagerRef.getDeviceStatus.mockResolvedValue({ isOnline: true, platform: 'ios' });
+        const shot = vi.fn().mockRejectedValue(new Error('Enable Developer Mode on the device'));
+
+        const result: any = await iosRegistry(shot).executeTool('capture_screenshot', { deviceId: 'udid-1' });
+
+        expect(result.error).toBe('Enable Developer Mode on the device');
+      });
     });
   });
 });

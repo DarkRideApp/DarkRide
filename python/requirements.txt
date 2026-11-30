@@ -10,5 +10,4 @@ jsbeautifier>=1.15
 hermes-dec>=0.1
 # Optional: apkid (GPL-3.0, install separately for APK build info detection)
 # pip install apkid
-pymobiledevice3>=4.0.0
 jsonpath-ng>=1.6.0

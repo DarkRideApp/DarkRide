@@ -1,0 +1,139 @@
+# iOS devices
+
+DarkRide drives iPhones and iPads through [go-ios](https://github.com/danielpaulus/go-ios) (MIT), a
+cross-platform command-line tool that DarkRide downloads and checksum-verifies on first use. It needs no
+Mac, no Xcode and no Apple Developer account for everything in the **Works without signing** column below.
+
+## What works
+
+| Capability | No Apple account | With WebDriverAgent installed |
+|---|---|---|
+| Discovery, pairing, device details, battery | yes | yes |
+| Screenshots | yes (developer image mounted) | yes, faster |
+| Live view (read-only) | yes | yes, with touch input |
+| Launch / stop apps, app list, app info | yes (developer image mounted) | yes |
+| Process list, crash reports | yes | yes |
+| Device log (syslog panel) | yes | yes |
+| Reboot / shut down | yes | yes |
+| HTTPS capture (WireGuard + mitmproxy) | yes, manual QR setup | yes |
+| Tap, swipe, type, long-press, UI tree, selectors, `device.click(...)` | no | yes |
+| Frida, shell, root | no | no |
+
+`device.startApp`, `stopApp`, `getAppInfo`, `screenshot` and `deviceInfo` work in automations without
+WebDriverAgent. Anything that reads or touches the screen (`click`, `setText`, `getDOM`, `exists`, …) needs it.
+
+## Prerequisites
+
+**On the machine running DarkRide**
+
+| OS | Needs |
+|---|---|
+| Windows | The **Apple Devices** app (Microsoft Store) or iTunes. It provides the usbmuxd service on `127.0.0.1:27015`. |
+| Linux | `sudo apt install usbmuxd` (or your distro's equivalent) |
+| macOS | nothing |
+| Docker | mount the host's usbmuxd socket (`-v /var/run/usbmuxd:/var/run/usbmuxd`), or set `USBMUXD_SOCKET_ADDRESS=host:port` |
+
+Nothing needs administrator rights: the tunnel agent DarkRide starts runs in go-ios's userspace mode.
+
+**On the device**
+
+1. Connect it by USB, unlock it and tap **Trust This Computer** (then **Pair** on the device page if asked).
+2. **Developer Mode**: Settings → Privacy & Security → Developer Mode → On. The device restarts.
+   (iOS 16 and later. The switch only appears after a developer-signed app has been installed, or after
+   `ios devmode reveal`.)
+3. Keep the device unlocked while DarkRide mounts the **developer disk image**. The first mount downloads
+   it, so the server needs internet once.
+
+For iOS 17.4 and later DarkRide also runs go-ios's tunnel agent (it starts it for you). The userspace tunnel
+does not support iOS 17.0–17.3 or devices attached over Wi-Fi, so on those, screenshots, app launch and the
+process list are unavailable.
+
+## Checking and fixing the setup
+
+`GET /v1/device/ios-readiness/:udid` reports what is and is not in place:
+
+```json
+{
+  "paired": true, "iosVersion": "17.5.1",
+  "developerMode": true, "developerImage": false,
+  "tunnel": { "required": true, "supported": true, "up": true, "agent": "running" },
+  "wda": { "running": false, "bundleId": "com.facebook.WebDriverAgentRunner.xctrunner" }
+}
+```
+
+`POST /v1/device/ios-prepare/:udid` brings up the tunnel and mounts the developer image, returning the same
+report. Commands that need the developer image also do this on demand the first time they fail for lack of it.
+
+## WebDriverAgent (UI automation)
+
+Tap, swipe, typing and the accessibility tree are only available to code running inside a signed XCUITest
+runner on the device. [WebDriverAgent](https://github.com/appium/WebDriverAgent) (BSD) is that runner. Apple
+requires it to be signed with a development identity before the device will run it.
+
+DarkRide cannot install WebDriverAgent for you yet (it needs your signing identity). Once it is on the
+device, DarkRide starts and stops it, forwards its port and drives it.
+
+### Getting it onto the device
+
+A **free Apple ID is enough**; a paid Developer Program membership is not required. The constraints Apple
+puts on free accounts ("Personal Team"):
+
+- the signature lasts **7 days**, then WebDriverAgent has to be re-signed and reinstalled;
+- at most 3 apps per device and 10 App IDs;
+- the bundle id `com.facebook.WebDriverAgentRunner` is already registered to someone else, so choose **your
+  own unique bundle id** (for example `com.yourname.WebDriverAgentRunner`);
+- you must trust the developer on the device: Settings → General → VPN & Device Management.
+
+Getting a free-account identity today means using Xcode on a Mac once (sign in under Settings → Accounts,
+build the `WebDriverAgentRunner` scheme to your device with a unique bundle id). A paid account can create the
+signing assets from any OS with `ios sign provision appstoreconnect` (an App Store Connect **team** API key is
+required). Either way you end up with WebDriverAgent installed on the device under some bundle id.
+
+Then tell DarkRide which bundle id to run. Set the `ios_wda_bundle_id` setting (or the `IOS_WDA_BUNDLE_ID`
+environment variable) to the runner's bundle id **including the `.xctrunner` suffix** if there is one, for
+example `com.yourname.WebDriverAgentRunner.xctrunner`.
+
+Also enable **Settings → Developer → Enable UI Automation** on the device. iOS asks for the passcode
+about once a day for this.
+
+### Starting it
+
+DarkRide starts WebDriverAgent when you open the live view and at the start of an automation run. You can also
+use `POST /v1/device/wda/launch/:udid`, `…/wda/stop/:udid` and `GET …/wda/status/:udid`. WebDriverAgent listens
+on a local port in `9400–9499`.
+
+## Capturing HTTPS traffic
+
+Capture works as before: start a capture, scan the WireGuard QR code with the WireGuard app on the phone and
+install and trust the mitmproxy certificate. DarkRide does not (and cannot, without root) do this on the
+device for you. `requiresHttpsCapture` automations and `device.setProxy(...)` start the capture proxy but
+leave the phone's tunnel and certificate to you.
+
+## Configuration
+
+| Setting | Purpose |
+|---|---|
+| `GO_IOS_PATH` | Use this `ios` binary instead of downloading the pinned release. |
+| `GO_IOS_AGENT_HOST`, `GO_IOS_AGENT_PORT` | Where the tunnel agent listens (default `127.0.0.1:60105`). If an agent is already answering there, DarkRide uses it instead of starting its own. |
+| `USBMUXD_SOCKET_ADDRESS` | Reach a usbmuxd on another host. |
+| `ios_wda_bundle_id` setting / `IOS_WDA_BUNDLE_ID` | Bundle id of the installed WebDriverAgent runner. |
+
+The go-ios release is pinned in `backend/services/ios/go-ios-binary.ts`, with its sha256.
+
+## Troubleshooting
+
+| Symptom | Cause and fix |
+|---|---|
+| iOS provider "unavailable", or no iPhone listed | The Apple USB service is not running. Install the Apple Devices app / iTunes (Windows) or `usbmuxd` (Linux), reconnect the device. |
+| Listed, but no name or model | Not paired. Unlock it and tap Trust, then Pair. |
+| "Developer Mode is off" | Turn it on (see above). |
+| "developer disk image is not mounted" | Use `ios-prepare`, with the device unlocked and the server online. |
+| Screenshots, launch or process list fail on iOS 17.x | The userspace tunnel needs iOS 17.4 or later. |
+| "Could not start WebDriverAgent" | It is not installed, its signature expired (free accounts: 7 days), the developer is not trusted, or the bundle id setting is wrong. |
+| Device has a passcode and UI automation stops after a day | Apple re-prompts for the passcode to keep "Enable UI Automation" on; there is no supported way to automate it. |
+
+## Limits
+
+There is no shell and no root on iOS. App Store apps cannot be pulled off the device (they are encrypted) or
+installed unless they were signed for the device. The first screen read after backgrounding an app can take
+tens of seconds while XCTest waits for it to go quiescent. Frida for iOS is not implemented.

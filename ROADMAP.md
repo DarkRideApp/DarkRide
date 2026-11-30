@@ -40,7 +40,9 @@
 - **Plugin marketplace sources** — configurable registries, per-source auth tokens, license verification, install-from-URL fallback
 
 ### iOS Support (Phase 1)
-- **Device discovery** — pymobiledevice3 via USB, auto-pairing
+- **Device discovery** — go-ios via USB (replacing the earlier pymobiledevice3 bridge), pairing, device details
+- **No signing required** — screenshots, read-only live view, app launch/stop/list, process list, crash reports, device log, reboot/shutdown, tunnel agent for iOS 17.4+ and developer-image mounting, all without a Mac or Apple account. See [docs/ios.md](docs/ios.md)
+- **UI automation** — tap, swipe, type, UI tree and selectors through WebDriverAgent once it is installed on the device; the iOS `device.*` automation API runs against it
 - **HTTPS traffic capture** — WireGuard config + QR code generation, reuses existing mitmproxy infrastructure
 - **Platform-aware database** — `devices.platform` (android | ios), `devices.ios_version`
 
@@ -126,21 +128,18 @@ The built-in password provider ships. Next is the plugin provider interface so e
 
 ### iOS Support — Phase 2: Screen Streaming & Remote Control
 
-**Blocker:** Requires a one-time macOS session to compile WebDriverAgent and export signing certificates.
+**Done:** WDA launch and port forwarding through go-ios (`ios ui run wda`), touch/swipe/long-press/typing mapped to the WDA REST API, live view (screenshot polling; read-only without WDA).
 
-- Compile WDA, export `.p12` + provisioning profile (needs macOS)
-- WDA install + launch via pymobiledevice3
-- MJPEG stream consumer with WebSocket forwarding
-- Touch/gesture input mapped to WDA REST API
+**Remaining:**
+- Install WDA from DarkRide: sign it (`ios sign app`) with a user-supplied `.p12` + provisioning profile, or create the assets from any OS with an App Store Connect team API key (`ios sign provision appstoreconnect`). A free Apple ID's 7-day identity must come from Xcode once; a paid account needs no Mac
+- Replace screenshot polling with WDA's MJPEG stream
+- W3C multi-touch gestures, alert handling, pasteboard
 
 ### iOS Support — Phase 3: UI Hierarchy & Automation
 
-**Depends on:** Phase 2 (WDA required)
+**Done:** DOM capture via WDA `GET /source` mapped to `DOMNode`; server-side element find; NSPredicate / class-chain / accessibility-id selectors; the automation `device.*` API routes to iOS by `device.platform` (including rules).
 
-- DOM capture via WDA `GET /source` with XML-to-DOMNode mapping
-- Server-side element find via WDA `POST /element`
-- iOS-native selectors: NSPredicate, class chain, accessibility ID
-- Route automation API to iOS bridge based on `device.platform`
+**Remaining:** read `GET /source?format=json` (carries the real accessibility identifier and placeholder, which the XML form blurs); WDA settings for snapshot depth and idle waits.
 
 ---
 
@@ -311,21 +310,20 @@ Recommended direction: ship (1) immediately (it's mostly already there), then bu
 
 iOS support is split into phases because Apple's toolchain restrictions gate certain capabilities:
 
-| Capability | Status | Blocker |
+| Capability | Status | Needs |
 |---|---|---|
-| Device discovery (USB) | ✅ Working | None — pymobiledevice3 handles this |
-| HTTPS traffic capture | ✅ Working | None — WireGuard + mitmproxy, same as Android |
-| Screen streaming | ⏳ Phase 2 | WebDriverAgent requires macOS to compile |
-| Remote control (touch/swipe) | ⏳ Phase 2 | WDA required |
-| UI automation | ⏳ Phase 3 | WDA required |
-| Frida instrumentation | ⏳ Phase 5 | IPA re-signing requires signing certs from Mac |
-| App management | ⏳ Phase 6 | Signing certs required |
+| Device discovery, pairing, details | ✅ Implemented | Apple Devices / iTunes (Windows), `usbmuxd` (Linux) |
+| Screenshots, app launch/stop/list, processes, crash reports, device log | ✅ Implemented | Developer Mode + developer disk image (mounted automatically); iOS 17.4+ also uses the go-ios tunnel agent |
+| HTTPS traffic capture | ✅ Implemented | None — WireGuard + mitmproxy, same as Android (manual QR + certificate setup) |
+| Screen streaming (read-only) | ✅ Implemented | Native screenshots, no signing |
+| Remote control (touch/swipe/type) and UI automation | ✅ Implemented, needs WDA on the device | A signing identity (free Apple ID works, 7-day expiry) |
+| Installing WDA from DarkRide | ⏳ Phase 2 | A signing identity (`.p12` + profile) |
+| Frida instrumentation | ⏳ Phase 5 | A signing identity and a decrypted IPA, to re-sign the target app with `get-task-allow` |
+| IPA install/uninstall/list | ⏳ Phase 6 | A signing identity for IPAs not already signed for the device |
 
-**The core blocker is a one-time macOS session** (1-2 hours on a borrowed or rented Mac) to compile WebDriverAgent and export signing certificates. Once those artifacts are generated, all subsequent iOS work can happen on Linux. This is an Apple ecosystem restriction, not a DarkRide limitation.
+**macOS is not required.** An earlier version of this page said a one-time Mac session was needed to compile WebDriverAgent. That was overstated: go-ios downloads a prebuilt runner, signs it on any OS and starts it without Xcode. What cannot be avoided is an Apple *signing identity*, because iOS refuses to run an unsigned test runner. A paid Developer Program account (US$99/yr) can mint one from Linux or Windows with an App Store Connect API key; a free Apple ID can use one exported once from Xcode, and it expires every 7 days. This is an Apple ecosystem restriction, not a DarkRide limitation. Everything that needs no signing works today — see [docs/ios.md](docs/ios.md).
 
-Traffic capture and device discovery work TODAY on iOS — connect an iPhone via USB, scan the QR code for the WireGuard config, and capture HTTPS traffic. No macOS required for that.
-
-**Want to help unblock iOS?** If you have a Mac and want to contribute, this is one of the highest-impact things you can do: compile WDA, test it with DarkRide's existing Phase 2 code (MJPEG streaming, touch input, and WDA install/launch are already implemented), and document the steps. See the [contributing guide](CONTRIBUTING.md) or open a discussion.
+**Want to help?** Validation on real hardware across iOS versions is the most valuable contribution: try the [setup guide](docs/ios.md) on your device and report what you hit.
 
 ---
 
@@ -335,7 +333,7 @@ Traffic capture and device discovery work TODAY on iOS — connect an iPhone via
 |-----------|-------|
 | Backend | TypeScript, Express, better-sqlite3, Drizzle ORM |
 | Frontend | React 19, Vite, Monaco Editor, xterm.js |
-| Device Bridges | Python JSON-RPC (Android: bridge.py, iOS: ios_bridge.py) |
+| Device Bridges | Python JSON-RPC for Android (bridge.py); iOS runs through the go-ios CLI and WebDriverAgent from TypeScript (`backend/services/ios/`) |
 | Traffic Proxy | mitmproxy (Python) + WireGuard |
 | AI | Multi-provider (Anthropic, Gemini, OpenRouter, Ollama, OpenAI, Mistral, Codestral, OpenAI-compatible, Claude CLI) |
 | Auth | Cookie sessions, Argon2id, scoped API keys, OAuth/MCP |

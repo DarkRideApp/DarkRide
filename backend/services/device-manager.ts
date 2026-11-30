@@ -17,6 +17,7 @@ import { matchesDeviceFilter, migrateDeviceFilter } from '../../shared/lib/devic
 import { getMitmproxyConfdir } from './mitmproxy-manager';
 import type { HookBus } from '@darkrideapp/plugin-sdk';
 import type { ProviderRegistry } from './providers';
+import { IOS_DEVICE_PROVIDER_ID } from './providers/ios-device';
 import type { CaptureModeRegistry } from './capture-mode-registry';
 
 const execFileAsync = promisify(execFile);
@@ -662,6 +663,9 @@ export class DeviceManager {
       const discovered: Array<{ id: string; online: boolean; source?: string }> = [];
       for (const row of all) {
         if (!row.instance.serial) continue;
+        // iOS devices are owned by IosDeviceManager. Reconciling a UDID here
+        // would run adb (root check, getprop, stay-awake) against it.
+        if (row.providerId === IOS_DEVICE_PROVIDER_ID) continue;
         discovered.push({
           id: row.instance.serial,
           online: row.instance.state === 'running',

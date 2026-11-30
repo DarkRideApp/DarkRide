@@ -71,6 +71,54 @@ export class DeviceAPIImpl implements DeviceAPI {
   private platform: 'android' | 'ios';
   private iosManager: import('./ios-device-manager').IosDeviceManager | null;
 
+  /**
+   * iOS helpers. These are instance fields, NOT prototype members: the
+   * automation sandbox (automation-sandbox.ts discoverMethods) exposes every
+   * prototype member of this class to scripts and reads each one, so a getter
+   * that throws would break every run and a helper method would become
+   * callable from scripts, outside the scope gating in HOST_CALLS.
+   */
+  /** True when this API is bound to an iOS device and its manager is wired. */
+  private readonly isIos: boolean;
+
+  /** The iOS manager. Only call from a branch guarded by `isIos`. */
+  private iosOrThrow = (): import('./ios-device-manager').IosDeviceManager => {
+    if (!this.iosManager) throw new Error('iOS device manager is not available');
+    return this.iosManager;
+  };
+
+  /**
+   * iOS has no uiautomator2, so a selector is resolved against the
+   * WebDriverAgent accessibility tree and pressed at the centre of its
+   * bounds. `durationMs` turns the press into a long press.
+   */
+  private iosPressSelector = async (selector: Selector, durationMs?: number): Promise<void> => {
+    const ios = this.iosOrThrow();
+    const dom = this.cachedDOM ?? await this.getDOM();
+    const match = this.findFirstMatchingNode(dom, selector);
+    if (!match) {
+      throw new BridgeError(BridgeErrorCode.ELEMENT_NOT_FOUND, 'Element not found', { selector });
+    }
+    const [x1, y1, x2, y2] = match.bounds;
+    const cx = Math.round((x1 + x2) / 2);
+    const cy = Math.round((y1 + y2) / 2);
+    if (durationMs !== undefined) {
+      await ios.wdaLongPress(this.deviceId, cx, cy, durationMs / 1000);
+    } else {
+      await ios.wdaTap(this.deviceId, cx, cy);
+    }
+    ios.invalidateDomCache(this.deviceId);
+  };
+
+  /** Screen size in points. Falls back to 0x0 without a WebDriverAgent. */
+  private iosScreenSize = async (): Promise<{ width: number; height: number }> => {
+    try {
+      return await this.iosOrThrow().wdaWindowSize(this.deviceId);
+    } catch {
+      return { width: 0, height: 0 };
+    }
+  };
+
   constructor(
     private deviceId: string,
     private bridgePort: number,
@@ -86,6 +134,11 @@ export class DeviceAPIImpl implements DeviceAPI {
     this.frida = new NoopDeviceFrida();
     this.platform = platform;
     this.iosManager = iosManager ?? null;
+    this.isIos = platform === 'ios' && this.iosManager !== null;
+    // iOS has no uiautomator2/ATX agent, so selectors are always resolved
+    // against the DOM. Set here rather than left to the runner, which skips
+    // setATXFree for rule automations.
+    if (platform === 'ios') this.atxFree = true;
   }
 
   getDeviceId(): string {
@@ -166,6 +219,8 @@ export class DeviceAPIImpl implements DeviceAPI {
   }
 
   setFridaScriptResolver(resolver: (name: string) => Promise<string | null>): void {
+    // Frida runs through the Android bridge; on iOS it stays the no-op that reports "not available".
+    if (this.platform === 'ios') return;
     (this as any).frida = new DeviceFridaImpl(
       this.callBridge.bind(this),
       this.logCall.bind(this),
@@ -248,7 +303,9 @@ export class DeviceAPIImpl implements DeviceAPI {
 
   async click(selector: Selector, timeout?: number): Promise<void> {
     await this.logCall('click', { selector, timeout }, async () => {
-      if (this.atxFree) {
+      if (this.isIos) {
+        await this.iosPressSelector(selector);
+      } else if (this.atxFree) {
         // ATX-free: skip bridge click, go directly to DOM match + tap
         const match = await this.findDOMMatch(selector);
         if (match) {
@@ -291,7 +348,9 @@ export class DeviceAPIImpl implements DeviceAPI {
 
   async longClick(selector: Selector, duration?: number, timeout?: number): Promise<void> {
     await this.logCall('longClick', { selector, duration, timeout }, async () => {
-      if (this.atxFree) {
+      if (this.isIos) {
+        await this.iosPressSelector(selector, duration ?? 1000);
+      } else if (this.atxFree) {
         const match = await this.findDOMMatch(selector);
         if (match) {
           const [x1, y1, x2, y2] = match.bounds;
@@ -332,7 +391,14 @@ export class DeviceAPIImpl implements DeviceAPI {
 
   async setText(selector: Selector, text: string, timeout?: number): Promise<void> {
     await this.logCall('setText', { selector, text, timeout }, async () => {
-      if (this.atxFree) {
+      if (this.isIos) {
+        // iOS: tap the element to focus it, then send the text through WDA's
+        // keys endpoint. Unlike uiautomator2's setText this appends rather
+        // than replacing the field's existing content.
+        await this.iosPressSelector(selector);
+        await new Promise((r) => setTimeout(r, 300));
+        await this.iosOrThrow().wdaTypeText(this.deviceId, text);
+      } else if (this.atxFree) {
         // ATX-free: find element via DOM, tap to focus, then use inputText
         const match = await this.findDOMMatch(selector);
         if (match) {
@@ -554,7 +620,7 @@ export class DeviceAPIImpl implements DeviceAPI {
                 const cx = Math.round((x1 + x2) / 2);
                 const cy = Math.round((y1 + y2) / 2);
                 log(`clickAny: tapping at DOM coordinates (${cx}, ${cy})`);
-                await this.callBridge('tapAt', { x: cx, y: cy });
+                await this.tapAt(cx, cy);
                 this.invalidateDOMCache();
                 return true;
               }
@@ -575,7 +641,7 @@ export class DeviceAPIImpl implements DeviceAPI {
             const cx = Math.round((x1 + x2) / 2);
             const cy = Math.round((y1 + y2) / 2);
             log(`clickAny: tapping at DOM coordinates (${cx}, ${cy})`);
-            await this.callBridge('tapAt', { x: cx, y: cy });
+            await this.tapAt(cx, cy);
             this.invalidateDOMCache();
             return true;
           }
@@ -603,10 +669,10 @@ export class DeviceAPIImpl implements DeviceAPI {
 
   async scroll(direction: 'up' | 'down' | 'left' | 'right', percent?: number): Promise<void> {
     await this.logCall('scroll', { direction, percent }, async () => {
-      if (this.platform === 'ios' && this.iosManager) {
+      if (this.isIos) {
         // iOS: implement scroll as swipe gesture (no native scroll RPC)
         const pct = percent ?? 50;
-        const screenSize = await this.iosManager.wdaWindowSize(this.deviceId);
+        const screenSize = await this.iosOrThrow().wdaWindowSize(this.deviceId);
         const midX = Math.round(screenSize.width / 2);
         const midY = Math.round(screenSize.height / 2);
         const distance = Math.round(midY * (pct / 100));
@@ -617,9 +683,9 @@ export class DeviceAPIImpl implements DeviceAPI {
           left: { sx: midX - distance / 2, sy: midY, ex: midX + distance / 2, ey: midY },
         };
         const s = swipeMap[direction];
-        await this.iosManager.wdaSwipe(this.deviceId, s.sx, s.sy, s.ex, s.ey, 0.3);
+        await this.iosOrThrow().wdaSwipe(this.deviceId, s.sx, s.sy, s.ex, s.ey, 0.3);
         // Invalidate WDA-side DOM cache (IosDeviceManager's parsed DOM with TTL)
-        this.iosManager.invalidateDomCache(this.deviceId);
+        this.iosOrThrow().invalidateDomCache(this.deviceId);
       } else {
         await this.callBridge('scroll', { direction, percent });
       }
@@ -670,9 +736,9 @@ export class DeviceAPIImpl implements DeviceAPI {
       if (this.cachedDOM) return this.cachedDOM;
 
       let dom: DOMNode;
-      if (this.platform === 'ios' && this.iosManager) {
+      if (this.isIos) {
         // iOS: get parsed DOM via WDA with aggressive caching (3s TTL)
-        dom = await this.iosManager.wdaDomParsed(this.deviceId);
+        dom = await this.iosOrThrow().wdaDomParsed(this.deviceId);
       } else {
         // Android: get DOM via Python bridge
         // Only enrich WebViews for user-facing calls (not internal polling)
@@ -690,7 +756,9 @@ export class DeviceAPIImpl implements DeviceAPI {
     return this.logCall('updateDOM', {}, async () => {
       this.suppressLogging = true;
       try {
-        const result = await this.callBridge('getDOM', { enrichWebViews: true });
+        const result = this.isIos
+          ? await this.iosOrThrow().wdaDomParsed(this.deviceId, true)
+          : await this.callBridge('getDOM', { enrichWebViews: true });
         if (this.cachedDOM !== null) {
           this.cachedDOM = result;
         }
@@ -708,8 +776,10 @@ export class DeviceAPIImpl implements DeviceAPI {
     let savedFilename = '';
     return this.logCall('screenshot', { name }, async () => {
       let base64: string;
-      if (this.platform === 'ios' && this.iosManager) {
-        const result = await this.iosManager.wdaScreenshot(this.deviceId);
+      if (this.isIos) {
+        // WebDriverAgent when it is up, otherwise the native screenshot
+        // service (which needs only the developer image, not WDA).
+        const result = await this.iosOrThrow().screenshotWithFallback(this.deviceId);
         base64 = result.image;
       } else {
         const result = await this.callBridge('screenshot', {});
@@ -759,6 +829,9 @@ export class DeviceAPIImpl implements DeviceAPI {
 
   async getAppInfo(packageName: string): Promise<AppInfo> {
     return this.logCall('getAppInfo', { packageName }, async () => {
+      if (this.isIos) {
+        return this.iosOrThrow().getAppInfo(this.deviceId, packageName);
+      }
       const result = await this.callBridge('getAppInfo', { packageName });
       return result;
     });
@@ -769,10 +842,16 @@ export class DeviceAPIImpl implements DeviceAPI {
   async startApp(packageName: string, activity?: string): Promise<void> {
     let appVersion: string | undefined;
     await this.logCall('startApp', { packageName, activity }, async () => {
-      await this.callBridge('startApp', { packageName, activity });
+      if (this.isIos) {
+        await this.iosOrThrow().launchApp(this.deviceId, packageName);
+      } else {
+        await this.callBridge('startApp', { packageName, activity });
+      }
       this.invalidateDOMCache();
       try {
-        const info = await this.callBridge('getAppInfo', { packageName });
+        const info = this.isIos
+          ? await this.iosOrThrow().getAppInfo(this.deviceId, packageName)
+          : await this.callBridge('getAppInfo', { packageName });
         appVersion = info.versionName;
         log(`startApp: ${packageName} v${info.versionName} (code ${info.versionCode})`);
       } catch {
@@ -787,7 +866,12 @@ export class DeviceAPIImpl implements DeviceAPI {
 
   async stopApp(packageName: string): Promise<void> {
     await this.logCall('stopApp', { packageName }, async () => {
-      await this.callBridge('stopApp', { packageName });
+      if (this.isIos) {
+        await this.iosOrThrow().killApp(this.deviceId, packageName);
+        this.iosOrThrow().invalidateDomCache(this.deviceId);
+      } else {
+        await this.callBridge('stopApp', { packageName });
+      }
       this.invalidateDOMCache();
     });
   }
@@ -796,20 +880,23 @@ export class DeviceAPIImpl implements DeviceAPI {
 
   async pressKey(key: string): Promise<void> {
     await this.logCall('pressKey', { key }, async () => {
-      if (this.platform === 'ios' && this.iosManager) {
-        // Map common key names to WDA button names
+      if (this.isIos) {
+        // iOS has no key events: only the hardware buttons WebDriverAgent can press.
         const iosButtonMap: Record<string, string> = {
           home: 'home',
           volumeup: 'volumeUp',
           volumedown: 'volumeDown',
         };
         const button = iosButtonMap[key.toLowerCase()];
-        if (button) {
-          await this.iosManager.wdaPressButton(this.deviceId, button);
-          this.iosManager.invalidateDomCache(this.deviceId);
-        } else {
-          log(`pressKey: iOS does not support key '${key}', ignoring`);
+        if (!button) {
+          throw new BridgeError(
+            BridgeErrorCode.INVALID_REQUEST,
+            `pressKey('${key}') is not supported on iOS — only home, volumeup and volumedown are`,
+            { key },
+          );
         }
+        await this.iosOrThrow().wdaPressButton(this.deviceId, button);
+        this.iosOrThrow().invalidateDomCache(this.deviceId);
       } else {
         await this.callBridge('pressKey', { key });
       }
@@ -825,9 +912,9 @@ export class DeviceAPIImpl implements DeviceAPI {
     duration?: number,
   ): Promise<void> {
     await this.logCall('swipe', { startX, startY, endX, endY, duration }, async () => {
-      if (this.platform === 'ios' && this.iosManager) {
-        await this.iosManager.wdaSwipe(this.deviceId, startX, startY, endX, endY, duration ?? 0.3);
-        this.iosManager.invalidateDomCache(this.deviceId);
+      if (this.isIos) {
+        await this.iosOrThrow().wdaSwipe(this.deviceId, startX, startY, endX, endY, duration ?? 0.3);
+        this.iosOrThrow().invalidateDomCache(this.deviceId);
       } else {
         await this.callBridge('swipe', { startX, startY, endX, endY, duration });
       }
@@ -837,9 +924,9 @@ export class DeviceAPIImpl implements DeviceAPI {
 
   async tapAt(x: number, y: number): Promise<void> {
     await this.logCall('tapAt', { x, y }, async () => {
-      if (this.platform === 'ios' && this.iosManager) {
-        await this.iosManager.wdaTap(this.deviceId, x, y);
-        this.iosManager.invalidateDomCache(this.deviceId);
+      if (this.isIos) {
+        await this.iosOrThrow().wdaTap(this.deviceId, x, y);
+        this.iosOrThrow().invalidateDomCache(this.deviceId);
       } else {
         await this.callBridge('tapAt', { x, y });
       }
@@ -851,6 +938,19 @@ export class DeviceAPIImpl implements DeviceAPI {
 
   async deviceInfo(): Promise<DeviceInfo> {
     return this.logCall('deviceInfo', {}, async () => {
+      if (this.isIos) {
+        const info = await this.iosOrThrow().getDeviceInfo(this.deviceId);
+        return {
+          serial: info.udid,
+          model: info.model_name || info.product_type || 'iOS device',
+          brand: 'Apple',
+          // DeviceInfo is an Android-shaped contract; these have no iOS meaning.
+          androidVersion: '',
+          sdkVersion: 0,
+          screenSize: await this.iosScreenSize(),
+          batteryLevel: info.battery?.level ?? -1,
+        };
+      }
       const result = await this.callBridge('deviceInfo', {});
       return result;
     });
@@ -858,6 +958,9 @@ export class DeviceAPIImpl implements DeviceAPI {
 
   async getCurrentAppId(): Promise<string> {
     return this.logCall('getCurrentAppId', {}, async () => {
+      if (this.isIos) {
+        return this.iosOrThrow().wdaActiveAppId(this.deviceId);
+      }
       const result = await this.callBridge('getCurrentAppId', {});
       return result;
     });
@@ -865,6 +968,12 @@ export class DeviceAPIImpl implements DeviceAPI {
 
   async getWebViewInfo(): Promise<WebViewInfo> {
     return this.logCall('getWebViewInfo', {}, async () => {
+      if (this.isIos) {
+        throw new BridgeError(
+          BridgeErrorCode.INVALID_REQUEST,
+          'getWebViewInfo is not available on iOS',
+        );
+      }
       return await this.callBridge('getWebViewInfo', {});
     });
   }
@@ -1094,6 +1203,11 @@ export class DeviceAPIImpl implements DeviceAPI {
   }
 
   // Internal helpers
+  //
+  // The iOS helpers (isIos, iosOrThrow, iosPressSelector, iosScreenSize) are
+  // instance fields declared next to the constructor, deliberately NOT
+  // prototype members: the automation sandbox exposes every prototype member
+  // of this class to scripts and reads each one to find the callable ones.
 
   private mergeDOM(existing: DOMNode, newPage: DOMNode): DOMNode {
     // Simple merge: add new children that don't already exist
@@ -1138,8 +1252,8 @@ export class DeviceAPIImpl implements DeviceAPI {
         dom = this.cachedDOM;
       } else if (this.lastFetchedDOM && (Date.now() - this.lastDOMFetchTime) < DeviceAPIImpl.DOM_REUSE_TTL_MS) {
         dom = this.lastFetchedDOM;
-      } else if (this.platform === 'ios' && this.iosManager) {
-        dom = await this.iosManager.wdaDomParsed(this.deviceId);
+      } else if (this.isIos) {
+        dom = await this.iosOrThrow().wdaDomParsed(this.deviceId);
         this.lastFetchedDOM = dom;
         this.lastDOMFetchTime = Date.now();
       } else {

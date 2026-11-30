@@ -1,0 +1,701 @@
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { eq } from 'drizzle-orm';
+import * as schema from '../db/schema';
+import { createTestDb } from '../test-utils/create-test-db';
+import type { AppDatabase } from '../db/index';
+import { IosDeviceManager, toSyslogEntry } from './ios-device-manager';
+import type { GoIosClient, ManagedProcess, IosOsTraceEntry } from './ios/go-ios-client';
+import type { IosTunnelSupervisor } from './ios/ios-tunnel-supervisor';
+import type { WdaClient } from './ios/wda-client';
+import { WdaError } from './ios/wda-client';
+import { GoIosError } from './ios/go-ios-errors';
+
+const broadcast = vi.hoisted(() => vi.fn());
+vi.mock('../websocket/index', () => ({ broadcastToAll: broadcast }));
+
+const UDID = '00008030-001A2B3C4D5E6F';
+
+const LOCKDOWN_17 = {
+  DeviceName: "Test iPhone", ProductType: 'iPhone15,2', ProductVersion: '17.5.1', BuildVersion: '21F90',
+  SerialNumber: 'F2LXYZ', WiFiAddress: 'aa:bb:cc', BluetoothAddress: 'dd:ee:ff', PhoneNumber: '+1555', CPUArchitecture: 'arm64e',
+  ModelNumber: 'MQ0G3', HardwareModel: 'D73AP',
+};
+
+function deferredProcess(): { proc: ManagedProcess; finish: (r?: { code: number | null; error?: GoIosError }) => void; kill: ReturnType<typeof vi.fn> } {
+  let resolve!: (v: any) => void;
+  const exited = new Promise<any>((r) => { resolve = r; });
+  const kill = vi.fn(() => resolve({ code: null, signal: 'SIGTERM' }));
+  return { proc: { pid: 99, exited, kill }, finish: (r = { code: 0 }) => resolve({ code: r.code, signal: null, error: (r as any).error }), kill };
+}
+
+function makeClient(overrides: Record<string, any> = {}) {
+  return {
+    listUdids: vi.fn().mockResolvedValue([]),
+    lockdownValues: vi.fn().mockResolvedValue(LOCKDOWN_17),
+    batteryValues: vi.fn().mockResolvedValue({ BatteryCurrentCapacity: 81, BatteryIsCharging: true }),
+    developerModeEnabled: vi.fn().mockResolvedValue(true),
+    mountDeveloperImage: vi.fn().mockResolvedValue(undefined),
+    listMountedImages: vi.fn().mockResolvedValue([{ x: 1 }]),
+    listApps: vi.fn().mockResolvedValue([]),
+    launch: vi.fn().mockResolvedValue(123),
+    kill: vi.fn().mockResolvedValue(true),
+    screenshot: vi.fn().mockResolvedValue(Buffer.from('PNG')),
+    processes: vi.fn().mockResolvedValue([]),
+    listCrashReports: vi.fn().mockResolvedValue([]),
+    readCrashReport: vi.fn().mockResolvedValue(''),
+    pair: vi.fn().mockResolvedValue(undefined),
+    reboot: vi.fn().mockResolvedValue(undefined),
+    shutdown: vi.fn().mockResolvedValue(undefined),
+    start: vi.fn(),
+    streamOsTrace: vi.fn(),
+    ...overrides,
+  } as unknown as GoIosClient & Record<string, any>;
+}
+
+function makeTunnel(overrides: Record<string, any> = {}) {
+  return {
+    ensureRunning: vi.fn().mockResolvedValue(undefined),
+    tunnelFor: vi.fn().mockResolvedValue({ udid: UDID, address: 'fd::1', rsdPort: 1, userspace: true, userspacePort: 2 }),
+    listTunnels: vi.fn().mockResolvedValue([]),
+    refresh: vi.fn().mockResolvedValue(undefined),
+    stop: vi.fn().mockResolvedValue(undefined),
+    state: 'running',
+    lastError: null,
+    ...overrides,
+  } as unknown as IosTunnelSupervisor & Record<string, any>;
+}
+
+function makeWda(overrides: Record<string, any> = {}) {
+  return {
+    baseUrl: 'http://127.0.0.1:9400',
+    isReachable: vi.fn().mockResolvedValue(true),
+    screenshot: vi.fn().mockResolvedValue('V0RB'),
+    tap: vi.fn().mockResolvedValue(undefined),
+    launchApp: vi.fn().mockResolvedValue(undefined),
+    terminateApp: vi.fn().mockResolvedValue(undefined),
+    lock: vi.fn().mockResolvedValue(undefined),
+    activeApp: vi.fn().mockResolvedValue({ bundleId: 'com.apple.Preferences', name: 'Settings', pid: 5 }),
+    ...overrides,
+  } as unknown as WdaClient & Record<string, any>;
+}
+
+describe('IosDeviceManager', () => {
+  let db: AppDatabase;
+  let client: ReturnType<typeof makeClient>;
+  let tunnel: ReturnType<typeof makeTunnel>;
+  let wda: ReturnType<typeof makeWda>;
+  let mgr: IosDeviceManager;
+
+  const poll = () => (mgr as any).poll() as Promise<void>;
+
+  beforeEach(() => {
+    db = createTestDb();
+    broadcast.mockClear();
+    client = makeClient();
+    tunnel = makeTunnel();
+    wda = makeWda();
+    mgr = new IosDeviceManager(db, { client, tunnel, imageDir: '/tmp/imgs', wdaClientFactory: () => wda });
+  });
+
+  afterEach(() => {
+    mgr.stop();
+  });
+
+  const row = (id = UDID) => db.select().from(schema.devices).where(eq(schema.devices.id, id)).all()[0];
+
+  describe('discovery', () => {
+    it('adds a paired device to the database with its lockdown details', async () => {
+      client.listUdids.mockResolvedValue([UDID]);
+      await poll();
+
+      expect(row()).toMatchObject({
+        id: UDID, platform: 'ios', manufacturer: 'Apple', name: "Test iPhone", model: 'iPhone 14 Pro',
+        iosVersion: '17.5.1', serialNumber: 'F2LXYZ', cpuAbi: 'arm64e',
+      });
+      expect(mgr.isOnline(UDID)).toBe(true);
+      expect(broadcast).toHaveBeenCalledWith({ type: 'device-status', deviceId: UDID, status: 'online' });
+    });
+
+    it('starts the tunnel agent for iOS 17.4+ only', async () => {
+      client.listUdids.mockResolvedValue([UDID]);
+      await poll();
+      expect(tunnel.ensureRunning).toHaveBeenCalledTimes(1);
+
+      const older = makeTunnel();
+      const m2 = new IosDeviceManager(createTestDb(), {
+        client: makeClient({ listUdids: vi.fn().mockResolvedValue([UDID]), lockdownValues: vi.fn().mockResolvedValue({ ...LOCKDOWN_17, ProductVersion: '16.7.2' }) }),
+        tunnel: older, imageDir: '/x',
+      });
+      await (m2 as any).poll();
+      expect(older.ensureRunning).not.toHaveBeenCalled();
+      m2.stop();
+    });
+
+    it('does not start the tunnel for iOS 17.0–17.3 (userspace tunnel unsupported there)', async () => {
+      const t = makeTunnel();
+      const m = new IosDeviceManager(createTestDb(), {
+        client: makeClient({ listUdids: vi.fn().mockResolvedValue([UDID]), lockdownValues: vi.fn().mockResolvedValue({ ...LOCKDOWN_17, ProductVersion: '17.3' }) }),
+        tunnel: t, imageDir: '/x',
+      });
+      await (m as any).poll();
+      expect(t.ensureRunning).not.toHaveBeenCalled();
+      m.stop();
+    });
+
+    it('records an unpaired device without details and retries only after a delay', async () => {
+      client.listUdids.mockResolvedValue([UDID]);
+      client.lockdownValues.mockRejectedValue(new GoIosError('could not retrieve PairRecord', 'NOT_PAIRED'));
+      await poll();
+
+      expect(row()).toMatchObject({ id: UDID, platform: 'ios', name: null });
+      expect(mgr.isOnline(UDID)).toBe(true);
+      expect(client.lockdownValues).toHaveBeenCalledTimes(1);
+
+      await poll(); // immediately again: throttled
+      expect(client.lockdownValues).toHaveBeenCalledTimes(1);
+
+      (mgr as any).unpairedCheckedAt.set(UDID, Date.now() - 60_000);
+      client.lockdownValues.mockResolvedValue(LOCKDOWN_17);
+      await poll();
+      expect(row().name).toBe("Test iPhone"); // picks up the pairing once the user taps Trust
+    });
+
+    it('stops re-reading lockdown once a device is paired', async () => {
+      client.listUdids.mockResolvedValue([UDID]);
+      await poll();
+      await poll();
+      await poll();
+      expect(client.lockdownValues).toHaveBeenCalledTimes(1);
+    });
+
+    it('marks a vanished device offline, stops its WDA and syslog, and tells viewers', async () => {
+      client.listUdids.mockResolvedValue([UDID]);
+      await poll();
+      const killWda = vi.spyOn(mgr as any, 'killWda');
+      broadcast.mockClear();
+
+      client.listUdids.mockResolvedValue([]);
+      await poll();
+
+      expect(mgr.isOnline(UDID)).toBe(false);
+      expect(killWda).toHaveBeenCalledWith(UDID);
+      expect(broadcast).toHaveBeenCalledWith({ type: 'device-status', deviceId: UDID, status: 'offline' });
+    });
+
+    it('reports iOS as unavailable with a remedy when the Apple USB stack is missing', async () => {
+      client.listUdids.mockRejectedValue(new GoIosError('Could not connect to usbmuxd socket, is it running?', 'USBMUXD_UNAVAILABLE'));
+      expect(mgr.isAvailable()).toBe(true); // optimistic until a poll says otherwise
+      await poll();
+      expect(mgr.isAvailable()).toBe(false);
+      expect(mgr.unavailableReason()).toContain('Apple Devices');
+      expect((mgr as any).pollBackoff).toBe(true);
+
+      client.listUdids.mockResolvedValue([]);
+      await poll();
+      expect(mgr.isAvailable()).toBe(true);
+      expect((mgr as any).pollBackoff).toBe(false);
+    });
+
+    it('lists known iOS devices with their online state', async () => {
+      client.listUdids.mockResolvedValue([UDID]);
+      await poll();
+      client.listUdids.mockResolvedValue([]);
+      await poll();
+      expect(await mgr.getDevices()).toEqual([{ udid: UDID, name: "Test iPhone", isOnline: false }]);
+    });
+  });
+
+  describe('device info and status', () => {
+    it('combines lockdown and battery values and caches them briefly', async () => {
+      const info = await mgr.getDeviceInfo(UDID);
+      expect(info).toMatchObject({ device_name: "Test iPhone", model_name: 'iPhone 14 Pro', ios_version: '17.5.1', battery: { level: 81, charging: true } });
+      await mgr.getDeviceInfo(UDID);
+      expect(client.lockdownValues).toHaveBeenCalledTimes(1);
+    });
+
+    it('still returns device info when the battery read fails', async () => {
+      client.batteryValues.mockRejectedValue(new Error('nope'));
+      const info = await mgr.getDeviceInfo(UDID);
+      expect(info.battery).toEqual({});
+    });
+
+    it('builds a DeviceStatus for an online device', async () => {
+      client.listUdids.mockResolvedValue([UDID]);
+      await poll();
+      const status = await mgr.getDeviceStatus(UDID);
+      expect(status).toMatchObject({ id: UDID, platform: 'ios', isOnline: true, isRooted: false, batteryLevel: 81, wifiAddress: 'aa:bb:cc', iosVersion: '17.5.1' });
+    });
+
+    it('returns null for an unknown or non-iOS device', async () => {
+      expect(await mgr.getDeviceStatus('nope')).toBeNull();
+    });
+
+    it('pairs and refreshes the device', async () => {
+      client.listUdids.mockResolvedValue([UDID]);
+      client.lockdownValues.mockRejectedValueOnce(new GoIosError('x', 'NOT_PAIRED'));
+      await poll();
+      expect(row().name).toBeNull();
+      expect(await mgr.pair(UDID)).toEqual({ success: true });
+      expect(client.pair).toHaveBeenCalledWith(UDID);
+      expect(row().name).toBe("Test iPhone");
+    });
+
+    it('reports whether a device is paired', async () => {
+      expect(await mgr.checkPaired(UDID)).toEqual({ paired: true });
+      client.lockdownValues.mockRejectedValue(new Error('x'));
+      expect(await mgr.checkPaired(UDID)).toEqual({ paired: false });
+    });
+  });
+
+  describe('developer services', () => {
+    beforeEach(async () => {
+      client.listUdids.mockResolvedValue([UDID]);
+      await poll();
+    });
+
+    it('mounts the developer image once and retries when a command needs it', async () => {
+      client.screenshot
+        .mockRejectedValueOnce(new GoIosError("Could not start service with reason:'InvalidService'. Have you mounted the Developer Image?", 'DEV_IMAGE_REQUIRED'))
+        .mockResolvedValueOnce(Buffer.from('PNGDATA'));
+
+      const shot = await mgr.screenshotNative(UDID);
+
+      expect(shot).toEqual({ image: Buffer.from('PNGDATA').toString('base64'), format: 'png' });
+      expect(client.developerModeEnabled).toHaveBeenCalledWith(UDID);
+      expect(client.mountDeveloperImage).toHaveBeenCalledWith(UDID, '/tmp/imgs');
+      expect(tunnel.refresh).toHaveBeenCalledWith(UDID); // services only appear after the tunnel reconnects
+    });
+
+    it('does not mount twice for one failing command', async () => {
+      client.screenshot.mockRejectedValue(new GoIosError('InvalidService', 'DEV_IMAGE_REQUIRED'));
+      await expect(mgr.screenshotNative(UDID)).rejects.toThrow(/developer disk image/i);
+      expect(client.mountDeveloperImage).toHaveBeenCalledTimes(1);
+    });
+
+    it('explains that Developer Mode is off instead of trying to mount', async () => {
+      client.developerModeEnabled.mockResolvedValue(false);
+      client.screenshot.mockRejectedValue(new GoIosError('InvalidService', 'DEV_IMAGE_REQUIRED'));
+      await expect(mgr.screenshotNative(UDID)).rejects.toThrow(/Developer Mode/);
+      expect(client.mountDeveloperImage).not.toHaveBeenCalled();
+    });
+
+    it('waits for the tunnel and retries when it is missing', async () => {
+      client.screenshot
+        .mockRejectedValueOnce(new GoIosError('missing tunnel address and RSD port', 'TUNNEL_REQUIRED'))
+        .mockResolvedValueOnce(Buffer.from('OK'));
+      await mgr.screenshotNative(UDID);
+      expect(tunnel.ensureRunning).toHaveBeenCalled();
+      expect(tunnel.tunnelFor).toHaveBeenCalledWith(UDID);
+      expect(client.screenshot).toHaveBeenCalledTimes(2);
+    });
+
+    it('adds a hint to errors it cannot fix itself', async () => {
+      client.screenshot.mockRejectedValue(new GoIosError('device is locked', 'DEVICE_LOCKED'));
+      await expect(mgr.screenshotNative(UDID)).rejects.toThrow(/Unlock the device/);
+    });
+
+    it('passes non-go-ios errors through untouched', async () => {
+      client.screenshot.mockRejectedValue(new TypeError('boom'));
+      await expect(mgr.screenshotNative(UDID)).rejects.toThrow('boom');
+    });
+
+    it('prepareDevice brings up the tunnel and mounts the image, then reports readiness', async () => {
+      const readiness = await mgr.prepareDevice(UDID);
+      expect(client.mountDeveloperImage).toHaveBeenCalled();
+      expect(readiness).toMatchObject({ udid: UDID, paired: true, iosVersion: '17.5.1', developerMode: true, developerImage: true });
+      expect(readiness.tunnel).toMatchObject({ required: true, up: true });
+    });
+
+    it('prepareDevice fails clearly when no tunnel can be established', async () => {
+      tunnel.tunnelFor.mockResolvedValue(null);
+      tunnel.lastError = 'agent exited';
+      vi.useFakeTimers();
+      const p = mgr.prepareDevice(UDID).catch((e) => e);
+      await vi.advanceTimersByTimeAsync(12_000);
+      const err = await p;
+      vi.useRealTimers();
+      expect(String(err.message)).toMatch(/no tunnel for this device/);
+    });
+  });
+
+  describe('readiness', () => {
+    it('reports an unpaired device without probing developer services', async () => {
+      client.lockdownValues.mockRejectedValue(new Error('x'));
+      const r = await mgr.getReadiness(UDID);
+      expect(r).toMatchObject({ paired: false, developerMode: null, developerImage: null, iosVersion: null });
+      expect(client.developerModeEnabled).not.toHaveBeenCalled();
+    });
+
+    it('treats an empty image list as "not mounted"', async () => {
+      client.listMountedImages.mockResolvedValue([]);
+      expect((await mgr.getReadiness(UDID)).developerImage).toBe(false);
+    });
+
+    it('says the tunnel is not required below iOS 17.4', async () => {
+      client.lockdownValues.mockResolvedValue({ ...LOCKDOWN_17, ProductVersion: '16.0' });
+      expect((await mgr.getReadiness(UDID)).tunnel).toMatchObject({ required: false, up: false });
+    });
+  });
+
+  describe('apps', () => {
+    const apps = [
+      { CFBundleIdentifier: 'com.example.app', CFBundleDisplayName: 'Example', CFBundleName: 'ex', CFBundleShortVersionString: '2.1', CFBundleVersion: '45', DynamicDiskUsage: 1024, Path: '/private/var/containers/Bundle/Application/X/Example.app' },
+      { CFBundleIdentifier: 'com.other', CFBundleName: 'Other' },
+    ];
+
+    it('maps installed apps to the shape the apps API returns', async () => {
+      client.listApps.mockResolvedValue(apps);
+      expect(await mgr.listApps(UDID)).toEqual([
+        { packageName: 'com.example.app', name: 'Example', versionName: '2.1', versionCode: '45', sizeBytes: 1024 },
+        { packageName: 'com.other', name: 'Other', versionName: '', versionCode: '', sizeBytes: 0 },
+      ]);
+      expect(client.listApps).toHaveBeenCalledWith(UDID, 'user');
+    });
+
+    it('returns app info in the automation AppInfo shape, caching the lookup', async () => {
+      client.listApps.mockResolvedValue(apps);
+      expect(await mgr.getAppInfo(UDID, 'com.example.app')).toEqual({
+        packageName: 'com.example.app', name: 'Example', versionCode: 45, versionName: '2.1',
+        apkPath: '/private/var/containers/Bundle/Application/X/Example.app',
+      });
+      await mgr.getAppInfo(UDID, 'com.other');
+      expect(client.listApps).toHaveBeenCalledTimes(1);
+      expect(client.listApps).toHaveBeenCalledWith(UDID, 'all');
+    });
+
+    it('throws for an app that is not installed', async () => {
+      client.listApps.mockResolvedValue(apps);
+      await expect(mgr.getAppInfo(UDID, 'com.missing')).rejects.toThrow(/not installed/);
+    });
+
+    it('launches an app through go-ios and invalidates the DOM cache', async () => {
+      const spy = vi.spyOn(mgr, 'invalidateDomCache');
+      await mgr.launchApp(UDID, 'com.example.app');
+      expect(client.launch).toHaveBeenCalledWith(UDID, 'com.example.app');
+      expect(spy).toHaveBeenCalledWith(UDID);
+    });
+
+    it('falls back to WebDriverAgent when go-ios cannot launch and WDA is running', async () => {
+      client.launch.mockRejectedValue(new GoIosError('boom', 'UNKNOWN'));
+      (mgr as any).wda.set(UDID, { port: 9400, client: wda, proc: deferredProcess().proc });
+      await mgr.launchApp(UDID, 'com.example.app');
+      expect(wda.launchApp).toHaveBeenCalledWith('com.example.app');
+    });
+
+    it('surfaces the go-ios error when there is no WDA to fall back on', async () => {
+      client.launch.mockRejectedValue(new GoIosError('boom', 'UNKNOWN'));
+      await expect(mgr.launchApp(UDID, 'com.example.app')).rejects.toThrow('boom');
+    });
+
+    it('treats stopping an app that is not running as success', async () => {
+      client.kill.mockResolvedValue(false);
+      await expect(mgr.killApp(UDID, 'com.example.app')).resolves.toBeUndefined();
+    });
+  });
+
+  describe('screenshots', () => {
+    beforeEach(() => { (mgr as any).wda.set(UDID, { port: 9400, client: wda, proc: deferredProcess().proc }); });
+
+    it('prefers WebDriverAgent when it is running', async () => {
+      expect(await mgr.screenshotWithFallback(UDID)).toEqual({ image: 'V0RB', format: 'png' });
+      expect(client.screenshot).not.toHaveBeenCalled();
+    });
+
+    it('falls back to the native service when WDA stops answering', async () => {
+      wda.screenshot.mockRejectedValue(new WdaError('gone', 'unreachable'));
+      const shot = await mgr.screenshotWithFallback(UDID);
+      expect(shot.image).toBe(Buffer.from('PNG').toString('base64'));
+    });
+
+    it('does not mask a non-WDA failure as a fallback', async () => {
+      wda.screenshot.mockRejectedValue(new TypeError('programming error'));
+      await expect(mgr.screenshotWithFallback(UDID)).rejects.toThrow('programming error');
+    });
+
+    it('uses the native service when WDA was never started', async () => {
+      (mgr as any).wda.clear();
+      const shot = await mgr.screenshotWithFallback(UDID);
+      expect(client.screenshot).toHaveBeenCalled();
+      expect(shot.format).toBe('png');
+    });
+  });
+
+  describe('WebDriverAgent lifecycle', () => {
+    beforeEach(async () => {
+      client.listUdids.mockResolvedValue([UDID]);
+      await poll();
+    });
+
+    it('runs the runner with the default bundle id and a port from the iOS range', async () => {
+      const p = deferredProcess();
+      client.start.mockResolvedValue(p.proc);
+
+      const result = await mgr.launchWda(UDID);
+
+      const args: string[] = client.start.mock.calls[0][0];
+      expect(args.slice(0, 3)).toEqual(['ui', 'run', 'wda']);
+      expect(args).toContain('--bundleid=com.facebook.WebDriverAgentRunner.xctrunner');
+      const port = Number(args.find((a) => a.startsWith('--host-port='))!.split('=')[1]);
+      expect(port).toBeGreaterThanOrEqual(9400);
+      expect(port).toBeLessThanOrEqual(9499);
+      expect(client.start.mock.calls[0][1]).toEqual({ udid: UDID });
+      expect(result).toEqual({ success: true, port });
+      expect(await mgr.wdaStatus(UDID)).toEqual({ running: true, port });
+    });
+
+    it('uses the bundle id from the ios_wda_bundle_id setting', async () => {
+      db.insert(schema.settings).values({ key: 'ios_wda_bundle_id', value: 'com.example.WDA.xctrunner' }).run();
+      client.start.mockResolvedValue(deferredProcess().proc);
+      await mgr.launchWda(UDID);
+      expect(client.start.mock.calls[0][0]).toContain('--bundleid=com.example.WDA.xctrunner');
+    });
+
+    it('reuses a runner that is already up', async () => {
+      client.start.mockResolvedValue(deferredProcess().proc);
+      await mgr.launchWda(UDID);
+      const again = await mgr.launchWda(UDID);
+      expect(again.already_running).toBe(true);
+      expect(client.start).toHaveBeenCalledTimes(1);
+    });
+
+    it('collapses concurrent launches into one runner', async () => {
+      client.start.mockResolvedValue(deferredProcess().proc);
+      await Promise.all([mgr.launchWda(UDID), mgr.launchWda(UDID)]);
+      expect(client.start).toHaveBeenCalledTimes(1);
+    });
+
+    it('fails with install guidance when the runner exits immediately', async () => {
+      const p = deferredProcess();
+      client.start.mockImplementation(async () => {
+        setImmediate(() => p.finish({ code: 1, error: new GoIosError('not installed', 'NOT_FOUND', 1) }));
+        return p.proc;
+      });
+      wda.isReachable.mockResolvedValue(false);
+
+      const err = await mgr.launchWda(UDID).catch((e) => e);
+
+      expect(err.message).toContain('com.facebook.WebDriverAgentRunner.xctrunner');
+      expect(err.message).toContain('not installed');
+      expect(err.message).toContain('docs/ios.md');
+      expect(await mgr.wdaStatus(UDID)).toEqual({ running: false });
+    });
+
+    it('mounts the developer image and retries when the runner needs it', async () => {
+      const first = deferredProcess();
+      const second = deferredProcess();
+      client.start
+        .mockImplementationOnce(async () => {
+          setImmediate(() => first.finish({ code: 1, error: new GoIosError("InvalidService. Have you mounted the Developer Image?", 'DEV_IMAGE_REQUIRED', 1) }));
+          return first.proc;
+        })
+        .mockResolvedValueOnce(second.proc);
+      let reachable = false;
+      wda.isReachable.mockImplementation(async () => reachable);
+      client.mountDeveloperImage.mockImplementation(async () => { reachable = true; });
+
+      const result = await mgr.launchWda(UDID);
+
+      expect(result.success).toBe(true);
+      expect(client.mountDeveloperImage).toHaveBeenCalledTimes(1);
+      expect(client.start).toHaveBeenCalledTimes(2);
+    });
+
+    it('drops the runner when its process ends', async () => {
+      const p = deferredProcess();
+      client.start.mockResolvedValue(p.proc);
+      await mgr.launchWda(UDID);
+      p.finish();
+      await new Promise((r) => setTimeout(r, 10));
+      expect(await mgr.wdaStatus(UDID)).toEqual({ running: false });
+    });
+
+    it('stopWda kills the runner', async () => {
+      const p = deferredProcess();
+      client.start.mockResolvedValue(p.proc);
+      await mgr.launchWda(UDID);
+      expect(await mgr.stopWda(UDID)).toEqual({ success: true });
+      expect(p.kill).toHaveBeenCalled();
+      expect(await mgr.wdaStatus(UDID)).toEqual({ running: false });
+    });
+
+    it('reports a runner that stopped answering as not running', async () => {
+      client.start.mockResolvedValue(deferredProcess().proc);
+      await mgr.launchWda(UDID);
+      wda.isReachable.mockResolvedValue(false);
+      expect((await mgr.wdaStatus(UDID)).running).toBe(false);
+    });
+
+    it('refuses WDA calls when no runner is started', async () => {
+      await expect(mgr.wdaTap(UDID, 1, 2)).rejects.toThrow(/not running/);
+      await expect(mgr.wdaDomParsed(UDID)).rejects.toThrow(/not running/);
+    });
+
+    it('delegates input to the runner and caches the parsed DOM', async () => {
+      client.start.mockResolvedValue(deferredProcess().proc);
+      await mgr.launchWda(UDID);
+      const dom = { className: 'root', text: '', resourceId: '', description: '', bounds: [0, 0, 0, 0], clickable: false, enabled: true, children: [] };
+      wda.domTree = vi.fn().mockResolvedValue(dom);
+      wda.swipe = vi.fn().mockResolvedValue(undefined);
+
+      await mgr.wdaTap(UDID, 5, 6);
+      await mgr.wdaSwipe(UDID, 1, 2, 3, 4);
+      expect(wda.tap).toHaveBeenCalledWith(5, 6);
+      expect(wda.swipe).toHaveBeenCalledWith(1, 2, 3, 4, 0.3);
+
+      expect(await mgr.wdaDomParsed(UDID)).toBe(dom);
+      await mgr.wdaDomParsed(UDID);
+      expect(wda.domTree).toHaveBeenCalledTimes(1);
+      mgr.invalidateDomCache(UDID);
+      await mgr.wdaDomParsed(UDID);
+      expect(wda.domTree).toHaveBeenCalledTimes(2);
+    });
+
+    it('cannot install WebDriverAgent yet and says why', async () => {
+      await expect(mgr.installWda(UDID)).rejects.toThrow(/signing identity/);
+    });
+
+    it('locks the screen through WDA for "sleep", and explains when WDA is missing', async () => {
+      await expect(mgr.sleepDevice(UDID)).rejects.toThrow(/not running/);
+      client.start.mockResolvedValue(deferredProcess().proc);
+      await mgr.launchWda(UDID);
+      expect(await mgr.sleepDevice(UDID)).toEqual({ status: 'sleeping' });
+      expect(wda.lock).toHaveBeenCalled();
+    });
+
+    it('reads the foreground app from WDA', async () => {
+      client.start.mockResolvedValue(deferredProcess().proc);
+      await mgr.launchWda(UDID);
+      expect(await mgr.wdaActiveAppId(UDID)).toBe('com.apple.Preferences');
+    });
+  });
+
+  describe('crash logs and processes', () => {
+    it('lists crash reports with their file names', async () => {
+      client.listCrashReports.mockResolvedValue(['Maps-2026.ips', 'Retired/old.ips']);
+      expect(await mgr.listCrashLogs(UDID)).toEqual([
+        { filename: 'Maps-2026.ips', path: 'Maps-2026.ips' },
+        { filename: 'old.ips', path: 'Retired/old.ips' },
+      ]);
+    });
+
+    it('caps the crash list at 50 like the old bridge did', async () => {
+      client.listCrashReports.mockResolvedValue(Array.from({ length: 80 }, (_, i) => `c${i}.ips`));
+      expect(await mgr.listCrashLogs(UDID)).toHaveLength(50);
+    });
+
+    it('reads a crash report', async () => {
+      client.readCrashReport.mockResolvedValue('{"bug_type":"309"}');
+      expect(await mgr.getCrashLog(UDID, 'a.ips')).toEqual({ content: '{"bug_type":"309"}' });
+    });
+
+    it('lists processes by app name when there is one', async () => {
+      client.processes.mockResolvedValue([
+        { IsApplication: true, Name: 'Maps', Pid: 9, RealAppName: 'Maps.app' },
+        { IsApplication: false, Name: 'launchd', Pid: 1, RealAppName: '' },
+      ]);
+      expect(await mgr.listProcesses(UDID)).toEqual([{ pid: 9, name: 'Maps.app' }, { pid: 1, name: 'launchd' }]);
+    });
+
+    it('reboots and shuts down through go-ios', async () => {
+      expect(await mgr.restartDevice(UDID)).toEqual({ status: 'rebooting' });
+      expect(await mgr.shutdownDevice(UDID)).toEqual({ status: 'shutting_down' });
+      expect(client.reboot).toHaveBeenCalledWith(UDID);
+      expect(client.shutdown).toHaveBeenCalledWith(UDID);
+    });
+
+    it('reports tunnel status in the shape the old bridge used', async () => {
+      tunnel.listTunnels.mockResolvedValue([{ udid: UDID, address: 'fd::1', rsdPort: 4242, userspace: true, userspacePort: 1 }]);
+      expect(await mgr.tunnelStatus()).toEqual({ available: true, devices: { [UDID]: { host: 'fd::1', port: 4242 } } });
+    });
+  });
+
+  describe('syslog', () => {
+    const entry = (over: Partial<IosOsTraceEntry> = {}): IosOsTraceEntry => ({
+      pid: 12, timestamp: '2026-11-30T10:00:00Z', level: 1, levelName: 'Info', threadId: 1, imageName: '/System/Lib/x.dylib',
+      imageOffset: 0, filename: '/usr/libexec/backboardd', message: 'hello', label: { subsystem: 'com.apple.bb', category: 'touch' }, ...over,
+    });
+
+    function stream() {
+      const p = deferredProcess();
+      let emit!: (e: IosOsTraceEntry) => void;
+      client.streamOsTrace.mockImplementation(async (_udid: string, o: { onEntry: (e: IosOsTraceEntry) => void }) => { emit = o.onEntry; return p.proc; });
+      return { p, emit: (e: IosOsTraceEntry) => emit(e) };
+    }
+
+    it('maps go-ios entries to the syslog panel format', () => {
+      expect(toSyslogEntry(entry())).toEqual({
+        timestamp: '2026-11-30T10:00:00Z', pid: 12, process: 'backboardd', level: 'INFO', message: 'hello', subsystem: 'com.apple.bb', category: 'touch',
+      });
+      expect(toSyslogEntry(entry({ levelName: 'Default', label: undefined })).level).toBe('NOTICE');
+      expect(toSyslogEntry(entry({ levelName: 'UserAction' })).level).toBe('USER_ACTION');
+      expect(toSyslogEntry(entry({ levelName: 'Fault' })).level).toBe('FAULT');
+      expect(toSyslogEntry(entry({ filename: '', imageName: '/a/b/Foo' })).process).toBe('Foo');
+      expect(toSyslogEntry(entry({ label: undefined })).subsystem).toBe('');
+    });
+
+    it('buffers entries and serves them by absolute index', async () => {
+      const s = stream();
+      await mgr.startSyslog(UDID);
+      s.emit(entry({ message: 'one' }));
+      s.emit(entry({ message: 'two' }));
+
+      let r = await mgr.pollSyslog(UDID, 0);
+      expect(r.entries.map((e) => e.message)).toEqual(['one', 'two']);
+      expect(r).toMatchObject({ running: true, nextIndex: 2 });
+
+      s.emit(entry({ message: 'three' }));
+      r = await mgr.pollSyslog(UDID, 2);
+      expect(r.entries.map((e) => e.message)).toEqual(['three']);
+
+      r = await mgr.pollSyslog(UDID, 3);
+      expect(r).toEqual({ entries: [], running: true, nextIndex: 3 });
+    });
+
+    it('keeps only the newest 1000 entries and clamps an old index to what remains', async () => {
+      const s = stream();
+      await mgr.startSyslog(UDID);
+      for (let i = 0; i < 1005; i++) s.emit(entry({ message: `m${i}` }));
+      const r = await mgr.pollSyslog(UDID, 0);
+      expect(r.entries).toHaveLength(1000);
+      expect(r.entries[0].message).toBe('m5');
+      expect(r.nextIndex).toBe(1005);
+    });
+
+    it('does not start a second stream while one is running', async () => {
+      stream();
+      await mgr.startSyslog(UDID);
+      await mgr.startSyslog(UDID);
+      expect(client.streamOsTrace).toHaveBeenCalledTimes(1);
+    });
+
+    it('stops the stream and forgets the buffer', async () => {
+      const s = stream();
+      await mgr.startSyslog(UDID);
+      await mgr.stopSyslog(UDID);
+      expect(s.p.kill).toHaveBeenCalled();
+      expect(await mgr.pollSyslog(UDID, 0)).toEqual({ entries: [], running: false, nextIndex: 0 });
+    });
+
+    it('puts a readable error in the log panel when the stream dies', async () => {
+      const s = stream();
+      await mgr.startSyslog(UDID);
+      s.p.finish({ code: 1, error: new GoIosError('Device not found', 'DEVICE_NOT_FOUND', 1) });
+      await new Promise((r) => setTimeout(r, 10));
+      const r = await mgr.pollSyslog(UDID, 0);
+      expect(r.running).toBe(false);
+      expect(r.entries[0]).toMatchObject({ level: 'ERROR', process: 'go-ios' });
+      expect(r.entries[0].message).toContain('Device not found');
+      expect(r.entries[0].message).toContain('Plug it in');
+    });
+  });
+
+  describe('busy tracking', () => {
+    it('acquires, refuses a second claim, and releases', () => {
+      expect(mgr.tryAcquireBusy(UDID, 'automation')).toBe(true);
+      expect(mgr.tryAcquireBusy(UDID, 'capture')).toBe(false);
+      expect(mgr.isBusy(UDID)).toBe(true);
+      mgr.markIdle(UDID);
+      expect(mgr.isBusy(UDID)).toBe(false);
+    });
+  });
+});

@@ -17,7 +17,7 @@ export const devices = sqliteTable('devices', {
   platform: text('platform').notNull().default('android'), // 'android' | 'ios'
   isRooted: integer('is_rooted', { mode: 'boolean' }).default(false),
   setupVersion: integer('setup_version').default(0),
-  bridgePort: integer('bridge_port'), // Allocated Python Bridge port (9100-9199 android, 9200-9299 ios)
+  bridgePort: integer('bridge_port'), // Allocated Python Bridge port (9100-9199, Android only; iOS has no Python bridge — its WebDriverAgent uses local ports 9400-9499)
   wgPort: integer('wg_port'), // WireGuard tunnel port for mitmproxy
   fridaVersion: text('frida_version'),
   lastSeen: integer('last_seen', { mode: 'timestamp' }),

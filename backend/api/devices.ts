@@ -163,7 +163,35 @@ export function registerDeviceEndpoints(deviceManager: DeviceManager, db?: AppDa
       res.json({ success: true, data: result });
     } catch (err: any) {
       error(`Failed to pair iOS device ${req.params.id}: ${err.message}`);
-      res.status(500).json({ success: false, error: 'Failed to pair iOS device' });
+      res.status(500).json({ success: false, error: `Failed to pair iOS device: ${err.message}` });
+    }
+  }, { requires: ['core.devices:manage'] });
+
+  // GET /v1/device/ios-readiness/:id — what is and is not set up on an iOS device
+  registerEndpoint('GET', '/v1/device/ios-readiness/:id', async (req, res) => {
+    try {
+      if (!iosDeviceManager) {
+        res.status(400).json({ success: false, error: 'iOS support not available' });
+        return;
+      }
+      res.json({ success: true, data: await iosDeviceManager.getReadiness(req.params.id) });
+    } catch (err: any) {
+      error(`Failed to read iOS readiness for ${req.params.id}: ${err.message}`);
+      res.status(500).json({ success: false, error: `Failed to read iOS device state: ${err.message}` });
+    }
+  }, { requires: ['core.devices:read'] });
+
+  // POST /v1/device/ios-prepare/:id — bring up the tunnel and mount the developer disk image
+  registerEndpoint('POST', '/v1/device/ios-prepare/:id', async (req, res) => {
+    try {
+      if (!iosDeviceManager) {
+        res.status(400).json({ success: false, error: 'iOS support not available' });
+        return;
+      }
+      res.json({ success: true, data: await iosDeviceManager.prepareDevice(req.params.id) });
+    } catch (err: any) {
+      error(`Failed to prepare iOS device ${req.params.id}: ${err.message}`);
+      res.status(500).json({ success: false, error: err.message });
     }
   }, { requires: ['core.devices:manage'] });
 
@@ -179,7 +207,7 @@ export function registerDeviceEndpoints(deviceManager: DeviceManager, db?: AppDa
       res.json({ success: true, data: result });
     } catch (err: any) {
       error(`Failed to install WDA on ${req.params.id}: ${err.message}`);
-      res.status(500).json({ success: false, error: 'WDA installation failed' });
+      res.status(500).json({ success: false, error: err.message });
     }
   }, { requires: ['core.devices:manage'] });
 
@@ -195,7 +223,7 @@ export function registerDeviceEndpoints(deviceManager: DeviceManager, db?: AppDa
       res.json({ success: true, data: result });
     } catch (err: any) {
       error(`Failed to launch WDA on ${req.params.id}: ${err.message}`);
-      res.status(500).json({ success: false, error: 'WDA launch failed' });
+      res.status(500).json({ success: false, error: err.message });
     }
   }, { requires: ['core.devices:manage'] });
 
@@ -259,9 +287,15 @@ export function registerDeviceEndpoints(deviceManager: DeviceManager, db?: AppDa
           res.status(400).json({ success: false, error: 'Invalid iOS command. Must be reboot, shutdown, or sleep.' });
           return;
         }
-        if (command === 'reboot') await iosDeviceManager.restartDevice(deviceId);
-        else if (command === 'shutdown') await iosDeviceManager.shutdownDevice(deviceId);
-        else if (command === 'sleep') await iosDeviceManager.sleepDevice(deviceId);
+        try {
+          if (command === 'reboot') await iosDeviceManager.restartDevice(deviceId);
+          else if (command === 'shutdown') await iosDeviceManager.shutdownDevice(deviceId);
+          else if (command === 'sleep') await iosDeviceManager.sleepDevice(deviceId);
+        } catch (err: any) {
+          error(`iOS ${command} failed for ${deviceId}: ${err.message}`);
+          res.status(500).json({ success: false, error: err.message });
+          return;
+        }
         res.json({ success: true, data: { deviceId, command } });
         return;
       }
@@ -307,9 +341,10 @@ export function registerDeviceEndpoints(deviceManager: DeviceManager, db?: AppDa
           // DDI unavailable, all methods exhausted). These won't resolve without
           // user action, so log once per device then go quiet.
           const isPersistent = msg.includes('unavailable')
-            || msg.includes('tunneld')
-            || msg.includes('All screenshot methods failed')
-            || msg.includes('Screenshot failed for iOS');
+            || msg.includes('tunnel')
+            || msg.includes('developer disk image')
+            || msg.includes('Developer Mode')
+            || msg.includes('Trust');
           if (isPersistent) {
             if (!iosScreenshotUnavailable.has(deviceId)) {
               iosScreenshotUnavailable.add(deviceId);

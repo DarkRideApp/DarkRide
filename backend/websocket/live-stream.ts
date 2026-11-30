@@ -471,12 +471,29 @@ function startIosStream(deviceId: string): IosStream {
     screenHeight: 0,
   };
 
-  // Poll WDA screenshots and broadcast to viewers
-  const pollInterval = 200; // ~5 fps
+  // Poll screenshots and broadcast to viewers. WebDriverAgent when it is up
+  // (~5 fps), otherwise the device's native screenshot service, which is
+  // slower, so a capture still in flight skips the next tick instead of
+  // queueing behind it.
+  const pollInterval = 200;
+  const MAX_CONSECUTIVE_FAILURES = 10;
+  let inFlight = false;
+  let consecutiveFailures = 0;
+  let lastError = '';
+  const notifyViewers = (payload: object): void => {
+    const text = JSON.stringify(payload);
+    for (const [, ws] of stream.viewers) {
+      if (ws.readyState === 1) ws.send(text);
+    }
+  };
+
   stream.pollTimer = setInterval(async () => {
-    if (!_iosDeviceManagerRef || stream.viewers.size === 0) return;
+    if (inFlight || !_iosDeviceManagerRef || stream.viewers.size === 0) return;
+    inFlight = true;
     try {
-      const { image } = await _iosDeviceManagerRef.wdaScreenshot(deviceId);
+      const { image } = await _iosDeviceManagerRef.screenshotWithFallback(deviceId);
+      consecutiveFailures = 0;
+      lastError = '';
       if (!image) return;
 
       const msg = JSON.stringify({
@@ -493,20 +510,25 @@ function startIosStream(deviceId: string): IosStream {
         }
       }
     } catch (err: any) {
-      // WDA may have died — notify viewers
-      if (err.message?.includes('not running')) {
-        for (const [, ws] of stream.viewers) {
-          if (ws.readyState === 1) {
-            ws.send(JSON.stringify({ type: 'error', error: 'WDA disconnected — stream stopped.' }));
-          }
-        }
+      consecutiveFailures++;
+      const message = err?.message ?? String(err);
+      // Say what is wrong once per distinct problem, not once per tick.
+      if (message !== lastError) {
+        lastError = message;
+        error(`iOS screen capture failed for ${deviceId}: ${message}`);
+        notifyViewers({ type: 'error', error: `Screen capture failed: ${message}` });
+      }
+      if (consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) {
+        notifyViewers({ type: 'error', error: 'Screen capture keeps failing — stream stopped.' });
         stopIosStream(deviceId);
       }
+    } finally {
+      inFlight = false;
     }
   }, pollInterval);
 
   activeIosStreams.set(deviceId, stream);
-  log(`iOS stream started for ${deviceId} (WDA screenshot polling @ ${1000 / pollInterval} fps)`);
+  log(`iOS stream started for ${deviceId} (screenshot polling, up to ${1000 / pollInterval} fps)`);
   return stream;
 }
 
@@ -2016,15 +2038,15 @@ export function registerLiveStreamEndpoints(deviceManager: DeviceManager, iosDev
         return;
       }
 
-      // Check WDA is running
+      // WebDriverAgent gives touch input and fast frames. Without it (it needs
+      // a signing identity to install) the view still works read-only from the
+      // native screenshot service, so a failed launch is not fatal.
       const wdaStatus = await iosDeviceManager.wdaStatus(deviceId);
       if (!wdaStatus.running) {
-        // Try to auto-launch WDA
         try {
           await iosDeviceManager.launchWda(deviceId);
         } catch (err: any) {
-          socket.send(JSON.stringify({ type: 'error', error: `WDA not available: ${err.message}. Install and launch WDA first.` }));
-          return;
+          log(`WebDriverAgent unavailable for ${deviceId} — streaming read-only from native screenshots: ${err.message}`);
         }
       }
 
@@ -2186,8 +2208,8 @@ export function registerLiveStreamEndpoints(deviceManager: DeviceManager, iosDev
         try {
           await iosDeviceManager.launchWda(deviceId);
         } catch (err: any) {
-          socket.send(JSON.stringify({ type: 'error', error: `WDA restart failed: ${err.message}` }));
-          return;
+          // Not fatal: the view carries on read-only from native screenshots.
+          log(`WebDriverAgent unavailable on restart for ${deviceId}: ${err.message}`);
         }
         const iosStream = runOutsideCaller(() => startIosStream(deviceId));
         iosStream.viewers.set(viewerId, socket);

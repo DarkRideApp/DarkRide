@@ -26,7 +26,7 @@
 
 </div>
 
-Self-hosted toolkit for Android device control, network traffic capture, APK analysis, and Frida instrumentation — all driven from a single web UI, with a TypeScript automation engine and a plugin system for extending it. iOS support is limited to USB device discovery and traffic capture today; screen control, automation, and Frida are Android-only ([see roadmap](ROADMAP.md)).
+Self-hosted toolkit for Android device control, network traffic capture, APK analysis, and Frida instrumentation — all driven from a single web UI, with a TypeScript automation engine and a plugin system for extending it. iPhones and iPads are supported through [go-ios](https://github.com/danielpaulus/go-ios) — no Mac or Apple account needed for discovery, screenshots, app control, logs, crash reports and traffic capture; touch automation needs WebDriverAgent installed ([iOS guide](docs/ios.md)). Frida and shell access are Android-only ([see roadmap](ROADMAP.md)).
 
 ## Features
 
@@ -74,7 +74,7 @@ docker run -d --name darkride \
 docker logs darkride 2>&1 | grep -E "bootstrap|claim"   # find the admin password printed in logs
 ```
 
-Open `http://localhost:3000/ui`. The container ships with Node 24 + Python 3.13 + `adb` + the mitmproxy/frida/pymobiledevice3 Python bridges, ready to talk to a USB-attached Android device once you mount it with `--device` (Linux hosts) or set up `adb connect` over the network.
+Open `http://localhost:3000/ui`. The container ships with Node 24 + Python 3.13 + `adb` + the mitmproxy/frida Python bridges, ready to talk to a USB-attached Android device once you mount it with `--device` (Linux hosts) or set up `adb connect` over the network.
 
 To let other machines use those devices through the [ADB proxy](docs/adb-proxy.md), also publish its port range (6500 to 6599 unless you change it in Settings) with `-p 6500-6599:6500-6599`, and set `-e WG_SERVER_IP=<the host's address>`. The proxy is off until you turn it on. [Running in Docker](docs/adb-proxy.md#running-in-docker) explains the firewall behaviour and what happens if you change the range.
 
@@ -93,7 +93,7 @@ npm install
 npm run dev
 ```
 
-Open http://localhost:5173/ui — connect Android devices via USB with USB debugging enabled. (iOS devices show up via USB but full feature support is Android-only today — see [roadmap](ROADMAP.md).)
+Open http://localhost:5173/ui — connect Android devices via USB with USB debugging enabled. (For iPhones and iPads see the [iOS guide](docs/ios.md).)
 
 ### Production
 

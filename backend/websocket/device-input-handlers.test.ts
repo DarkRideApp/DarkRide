@@ -227,6 +227,7 @@ describe('device-stream-started', () => {
       wdaStatus: async () => ({ running: true }),
       launchWda: async () => {},
       wdaScreenshot: async () => ({ image: null }),
+      screenshotWithFallback: async () => ({ image: null }),
     };
     fakeDm.getDeviceStatus = async () => ({ platform: 'ios' });
     registerLiveStreamEndpoints(fakeDm, ios);
@@ -1162,7 +1163,7 @@ describe('a token socket that loses core.devices:read', () => {
   it('drops its iOS viewers too', async () => {
     vi.useFakeTimers();
     clearWebsocketHandlers();
-    const ios: any = { isOnline: () => true, wdaStatus: async () => ({ running: true }), launchWda: async () => {}, wdaScreenshot: async () => ({ image: null }) };
+    const ios: any = { isOnline: () => true, wdaStatus: async () => ({ running: true }), launchWda: async () => {}, wdaScreenshot: async () => ({ image: null }), screenshotWithFallback: async () => ({ image: null }) };
     fakeDm.getDeviceStatus = async () => ({ platform: 'ios' });
     registerLiveStreamEndpoints(fakeDm, ios);
     const ws = fakeWs();

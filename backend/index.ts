@@ -337,6 +337,9 @@ setServerMitmproxyPool(new ServerMitmproxyPool());
 const runner = new AutomationRunner(db, bridgeManager, compiler, mitmproxyManager, deviceManager, trafficHookRegistry);
 const scheduler = new AutomationScheduler(db, runner, deviceManager);
 const iosDeviceManager = new IosDeviceManager(db);
+// Registered so iOS devices get a device_instances row like every other
+// provider. DeviceManager's Android poller skips this provider's instances.
+providerRegistry.register(createIosDeviceProvider(iosDeviceManager));
 const captureManager = new CaptureSessionManager(db, mitmproxyManager, deviceManager, runner, trafficHookRegistry);
 captureManager.setIosDeviceManager(iosDeviceManager);
 captureManager.setCaptureModeRegistry(captureModeRegistry);
@@ -657,6 +660,7 @@ registerSystemEndpoints(systemStateService);
 registerAllTools(aiToolRegistry, db, {
   bridgeManager,
   deviceManager,
+  iosDeviceManager,
   runner,
   scheduler,
   compiler,
