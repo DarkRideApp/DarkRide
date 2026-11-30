@@ -745,7 +745,11 @@ describe('scrcpy server args and control socket', () => {
     const args = buildScrcpyServerArgs({ version: '3.3.4', maxSize: 900, maxFps: 30, bitrate: 4_000_000, iframeIntervalS: 10 });
     expect(args).toContain('control=true');
     expect(args).toContain('clipboard_autosync=false');
-    expect(args).toContain('raw_stream=true');
+    // Framed video: each packet arrives with its size, so the host never forwards a frame cut at a socket read.
+    expect(args).not.toContain('raw_stream=true');
+    expect(args).toEqual(expect.arrayContaining([
+      'send_frame_meta=true', 'send_device_meta=false', 'send_codec_meta=false', 'send_dummy_byte=false',
+    ]));
     expect(args).toContain('max_size=900');
     expect(args).toContain('max_fps=30');
     expect(args).toContain('video_bit_rate=4000000');
