@@ -32,7 +32,10 @@ export function registerDeviceEndpoints(deviceManager: DeviceManager, db?: AppDa
     try {
       const androidStatuses = await deviceManager.getAllDeviceStatuses();
       const iosStatuses = iosDeviceManager ? await iosDeviceManager.getAllDeviceStatuses() : [];
-      res.json({ success: true, data: [...androidStatuses, ...iosStatuses] });
+      // The Android manager reads every row of the shared devices table, iOS rows included, and never sees them
+      // online. When the iOS manager reports a device, its status is the live one: list that device once.
+      const iosIds = new Set(iosStatuses.map((s) => s.id));
+      res.json({ success: true, data: [...androidStatuses.filter((s) => !iosIds.has(s.id)), ...iosStatuses] });
     } catch (err: any) {
       error(`Failed to list devices: ${err.message}`);
       res.status(500).json({ success: false, error: 'Failed to list devices' });
