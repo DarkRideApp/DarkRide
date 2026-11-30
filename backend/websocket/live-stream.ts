@@ -83,6 +83,12 @@ async function pushIfNeeded(deviceId: string, localPath: string, remotePath: str
 }
 
 // Port range for minicap/minitouch forwarding
+/**
+ * How long opening an iOS live view waits for WebDriverAgent before showing
+ * the read-only view. The start continues in the background.
+ */
+const IOS_VIEW_WDA_WAIT_MS = 10_000;
+
 const STREAM_PORT_START = 9200;
 const STREAM_PORT_END = 9399;
 let nextPort = STREAM_PORT_START;
@@ -2017,6 +2023,22 @@ export function registerLiveStreamEndpoints(deviceManager: DeviceManager, iosDev
     clearDeviceStreamCache(deviceId);
   });
 
+  /**
+   * The screen size, in points, that iOS viewers should scale their clicks
+   * into. WebDriverAgent taps in points while frames are pixel screenshots
+   * (2x or 3x on Retina), so reporting the pixel size would make every tap
+   * miss. 0x0 when WebDriverAgent is not up: the view is read-only then.
+   */
+  const iosPointSize = async (deviceId: string): Promise<{ width: number; height: number }> => {
+    try {
+      const size = await iosDeviceManager!.wdaWindowSize(deviceId);
+      if (size.width > 0 && size.height > 0) return size;
+    } catch {
+      // WebDriverAgent not running: read-only view
+    }
+    return { width: 0, height: 0 };
+  };
+
   /** Check if a device is iOS (cheap — synchronous Set lookup, no DB query). */
   const isIosDevice = (deviceId: string): boolean =>
     iosDeviceManager?.isOnline(deviceId) ?? false;
@@ -2044,7 +2066,7 @@ export function registerLiveStreamEndpoints(deviceManager: DeviceManager, iosDev
       const wdaStatus = await iosDeviceManager.wdaStatus(deviceId);
       if (!wdaStatus.running) {
         try {
-          await iosDeviceManager.launchWda(deviceId);
+          await iosDeviceManager.launchWda(deviceId, { waitMs: IOS_VIEW_WDA_WAIT_MS });
         } catch (err: any) {
           log(`WebDriverAgent unavailable for ${deviceId} — streaming read-only from native screenshots: ${err.message}`);
         }
@@ -2058,6 +2080,9 @@ export function registerLiveStreamEndpoints(deviceManager: DeviceManager, iosDev
         iosStream = runOutsideCaller(() => startIosStream(deviceId));
       }
 
+      const size = await iosPointSize(deviceId);
+      iosStream.screenWidth = size.width;
+      iosStream.screenHeight = size.height;
       iosStream.viewers.set(viewerId, socket);
       log(`iOS viewer connected to device ${deviceId} (${iosStream.viewers.size} viewers)`);
 
@@ -2206,14 +2231,17 @@ export function registerLiveStreamEndpoints(deviceManager: DeviceManager, iosDev
       stopIosStream(deviceId);
       if (iosDeviceManager) {
         try {
-          await iosDeviceManager.launchWda(deviceId);
+          await iosDeviceManager.launchWda(deviceId, { waitMs: IOS_VIEW_WDA_WAIT_MS });
         } catch (err: any) {
           // Not fatal: the view carries on read-only from native screenshots.
           log(`WebDriverAgent unavailable on restart for ${deviceId}: ${err.message}`);
         }
         const iosStream = runOutsideCaller(() => startIosStream(deviceId));
+        const size = await iosPointSize(deviceId);
+        iosStream.screenWidth = size.width;
+        iosStream.screenHeight = size.height;
         iosStream.viewers.set(viewerId, socket);
-        sendIosStarted(socket, deviceId, 0, 0);
+        sendIosStarted(socket, deviceId, iosStream.screenWidth, iosStream.screenHeight);
         registerIosSocketClose(deviceId, iosStream, socket);
       }
       return;

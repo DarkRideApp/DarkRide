@@ -124,13 +124,13 @@ export class CaptureSessionManager {
 
     // Guard: reject if device is already busy (e.g. an automation is running)
     const platform = this.getDevicePlatform(deviceId);
-    if (platform === 'ios' && this.iosDeviceManager) {
-      this.iosDeviceManager.markBusy(deviceId, 'capture');
-    } else {
-      const acquired = this.deviceManager.tryAcquireBusy(deviceId, 'capture');
-      if (!acquired) {
-        throw new Error(`Device ${deviceId} is busy — cannot start capture while an automation is running`);
-      }
+    // iOS devices have their own busy set, which the automation runner also
+    // locks. Both must refuse a busy device: an unconditional markBusy here
+    // would let capture start under a running automation, and its markIdle on
+    // stop would then release the automation's lock.
+    const busyOwner = platform === 'ios' && this.iosDeviceManager ? this.iosDeviceManager : this.deviceManager;
+    if (!busyOwner.tryAcquireBusy(deviceId, 'capture')) {
+      throw new Error(`Device ${deviceId} is busy — cannot start capture while an automation is running`);
     }
 
     // Create session row. Use lastInsertRowid rather than .all().pop()! — the

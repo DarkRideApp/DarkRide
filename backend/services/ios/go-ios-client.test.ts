@@ -65,9 +65,18 @@ describe('log parsing', () => {
   it('classifies the errors users hit', () => {
     expect(classifyError('Device not found: : no iOS devices are attached to this host')).toBe('DEVICE_NOT_FOUND');
     expect(classifyError('Could not connect to usbmuxd socket, is it running?')).toBe('USBMUXD_UNAVAILABLE');
+    // Captured from go-ios v1.3.2 on Linux (Ubuntu, usbmuxd installed but not running), 2026-11-30.
+    expect(classifyError('failed getting device list: dial unix /var/run/usbmuxd: connect: no such file or directory')).toBe('USBMUXD_UNAVAILABLE');
     expect(classifyError('Could not start service:com.apple.mobile.screenshotr with reason:\'InvalidService\'. Have you mounted the Developer Image?')).toBe('DEV_IMAGE_REQUIRED');
     expect(classifyError('ConnectToServiceTunnelIface: Cannot connect to x, missing tunnel address and RSD port. To start the tunnel, run `ios tunnel start`')).toBe('TUNNEL_REQUIRED');
     expect(classifyError('could not retrieve PairRecord with error: x')).toBe('NOT_PAIRED');
+    expect(classifyError('lockdown: InvalidHostID')).toBe('NOT_PAIRED');
+    expect(classifyError('Waiting for the user to tap Trust This Computer')).toBe('NOT_PAIRED');
+    // A free-account WebDriverAgent whose developer is not trusted yet: the
+    // fix is in Settings, not pairing, so it must not read as NOT_PAIRED.
+    expect(classifyError('The app could not be launched because the Untrusted Developer has not been trusted')).toBe('DEVELOPER_NOT_TRUSTED');
+    expect(classifyError("profile has not been explicitly trusted by the user")).toBe('DEVELOPER_NOT_TRUSTED');
+    expect(classifyError('trusted certificate store updated')).toBe('UNKNOWN');
     expect(classifyError('something else entirely')).toBe('UNKNOWN');
   });
 });
@@ -147,6 +156,39 @@ describe('GoIosClient.run', () => {
     const { spawn, killed } = fakeSpawn({ neverExit: true });
     const err = await client(spawn).run(['syslog'], { timeoutMs: 20 }).catch((e) => e);
     expect(err.code).toBe('TIMEOUT');
+    expect(killed()).toBe(true);
+  });
+
+  // A developer-image mount can run for minutes; server shutdown must be able
+  // to kill it rather than leave an orphaned `ios image auto` behind.
+  it('kills a running command when its signal aborts', async () => {
+    const { spawn, killed } = fakeSpawn({ neverExit: true });
+    const ac = new AbortController();
+    const pending = client(spawn).run(['image', 'auto'], { signal: ac.signal, timeoutMs: 60_000 }).catch((e) => e);
+    await new Promise((r) => setImmediate(r));
+    ac.abort();
+    const err = await pending;
+    expect(err).toBeInstanceOf(GoIosError);
+    expect(err.code).toBe('CANCELLED');
+    expect(killed()).toBe(true);
+  });
+
+  it('does not start a command whose signal is already aborted', async () => {
+    const { spawn, calls } = fakeSpawn({ stdout: '{}' });
+    const ac = new AbortController();
+    ac.abort();
+    const err = await client(spawn).run(['image', 'auto'], { signal: ac.signal }).catch((e) => e);
+    expect(err.code).toBe('CANCELLED');
+    expect(calls).toHaveLength(0);
+  });
+
+  it('passes the abort signal through to the developer image mount', async () => {
+    const { spawn, killed } = fakeSpawn({ neverExit: true });
+    const ac = new AbortController();
+    const pending = client(spawn).mountDeveloperImage('U1', '/imgs', ac.signal).catch((e) => e);
+    await new Promise((r) => setImmediate(r));
+    ac.abort();
+    expect((await pending).code).toBe('CANCELLED');
     expect(killed()).toBe(true);
   });
 

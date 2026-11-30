@@ -64,6 +64,15 @@ process list are unavailable.
 `POST /v1/device/ios-prepare/:udid` brings up the tunnel and mounts the developer image, returning the same
 report. Commands that need the developer image also do this on demand the first time they fail for lack of it.
 
+### Checking a device end to end
+
+`npx tsx scripts/ios-device-check.ts` runs everything in the **No Apple account** column against the first
+attached device (or `--udid <udid>`): pairing, details, battery, Developer Mode, the tunnel, the developer image
+(`--mount` mounts it if missing), apps, processes, launching and killing Settings, a screenshot, crash reports and
+the device log. It prints a pass/fail table and writes `report.md` and the raw output of each command, with
+serial numbers, phone numbers, MAC addresses and the UDID redacted, to `./ios-device-check-<timestamp>`. Stop
+DarkRide first, or the script shares its tunnel agent.
+
 ## WebDriverAgent (UI automation)
 
 Tap, swipe, typing and the accessibility tree are only available to code running inside a signed XCUITest
@@ -98,7 +107,9 @@ about once a day for this.
 
 ### Starting it
 
-DarkRide starts WebDriverAgent when you open the live view and at the start of an automation run. You can also
+DarkRide starts WebDriverAgent when you open the live view and at the start of an automation run. It waits up to
+10 seconds (live view) or 30 seconds (automation) and then carries on without it while the start finishes in the
+background: the live view is read-only until then, and UI calls in a script fail with "not running". You can also
 use `POST /v1/device/wda/launch/:udid`, `…/wda/stop/:udid` and `GET …/wda/status/:udid`. WebDriverAgent listens
 on a local port in `9400–9499`.
 
@@ -130,6 +141,7 @@ The go-ios release is pinned in `backend/services/ios/go-ios-binary.ts`, with it
 | "developer disk image is not mounted" | Use `ios-prepare`, with the device unlocked and the server online. |
 | Screenshots, launch or process list fail on iOS 17.x | The userspace tunnel needs iOS 17.4 or later. |
 | "Could not start WebDriverAgent" | It is not installed, its signature expired (free accounts: 7 days), the developer is not trusted, or the bundle id setting is wrong. |
+| "Trust the app's developer on the device" | WebDriverAgent was signed with an account the phone does not trust yet: Settings → General → VPN & Device Management. |
 | Device has a passcode and UI automation stops after a day | Apple re-prompts for the passcode to keep "Enable UI Automation" on; there is no supported way to automate it. |
 
 ## Limits

@@ -112,6 +112,30 @@ describe('resolveGoIosBinary', () => {
     await expect(resolveGoIosBinary({ dir })).rejects.toThrow(/missing file/);
   });
 
+  // The real v1.3.2 Linux archive holds `ios-amd64` and `ios-arm64` and no
+  // plain `ios`; looking for `ios` made iOS support unusable on every Linux host.
+  describe('Linux archive with one build per CPU', () => {
+    const linuxZip = makeZip({ 'ios-amd64': 'ELF-amd64', 'ios-arm64': 'ELF-arm64' });
+    const linuxAssets = { linux: { ...GO_IOS_ASSETS.linux, sha256: sha(linuxZip) } };
+
+    it('the pinned Linux release maps x64 and arm64 to the entries the archive really has', () => {
+      expect(GO_IOS_ASSETS.linux.archBinaries).toEqual({ x64: 'ios-amd64', arm64: 'ios-arm64' });
+    });
+
+    it.each([['x64', 'ELF-amd64'], ['arm64', 'ELF-arm64']])('installs the %s build as `ios`', async (arch, content) => {
+      const bin = await resolveGoIosBinary({ dir, platform: 'linux', arch, fetchFn: fakeFetch(linuxZip).fn, assets: linuxAssets });
+      expect(bin).toBe(path.join(dir, GO_IOS_VERSION, 'ios'));
+      expect(fs.readFileSync(bin, 'utf8')).toBe(content);
+    });
+
+    it('refuses a CPU with no build, before downloading', async () => {
+      const { fn, urls } = fakeFetch(linuxZip);
+      await expect(resolveGoIosBinary({ dir, platform: 'linux', arch: 'ia32', fetchFn: fn, assets: linuxAssets }))
+        .rejects.toThrow(/No go-ios linux build for CPU "ia32".*GO_IOS_PATH/);
+      expect(urls).toEqual([]);
+    });
+  });
+
   it('reports an unsupported platform', async () => {
     await expect(resolveGoIosBinary({ dir, platform: 'freebsd' })).rejects.toThrow(/No go-ios build/);
   });

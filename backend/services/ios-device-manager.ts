@@ -153,6 +153,16 @@ export class IosDeviceManager {
   private imageMounting = new Map<string, Promise<void>>();
   private wda = new Map<string, WdaRuntime>();
   private wdaStarting = new Map<string, Promise<WdaRuntime>>();
+  /**
+   * WDA ports handed out, from allocation until the runner ends. Held from the
+   * moment a port is picked: go-ios binds it seconds later, so a free-port
+   * probe alone would give two devices starting together the same port.
+   */
+  private wdaPorts = new Set<number>();
+  /** Bumped whenever a device's WDA is stopped; a start in flight that sees a new value gives up. */
+  private wdaEpoch = new Map<string, number>();
+  /** Aborted by stop(), cancelling long go-ios commands (developer-image mounts). */
+  private lifetime = new AbortController();
   private syslogStreams = new Map<string, SyslogStream>();
   private tunnelUnsupportedLogged = new Set<string>();
 
@@ -174,6 +184,7 @@ export class IosDeviceManager {
   start(): void {
     log('Starting iOS device manager');
     this.stopped = false;
+    if (this.lifetime.signal.aborted) this.lifetime = new AbortController();
     this.poll().finally(() => this.schedulePoll());
   }
 
@@ -183,8 +194,10 @@ export class IosDeviceManager {
       clearTimeout(this.pollTimer);
       this.pollTimer = null;
     }
+    // Starts still in flight see `stopped` and kill their runner themselves.
     for (const udid of [...this.wda.keys()]) this.killWda(udid);
     for (const udid of [...this.syslogStreams.keys()]) void this.stopSyslog(udid);
+    this.lifetime.abort();
     void this.tunnel.stop();
     log('iOS device manager stopped');
   }
@@ -412,7 +425,7 @@ export class IosDeviceManager {
         throw new GoIosError('Developer Mode is off on the device', 'DEVELOPER_MODE_OFF');
       }
       log(`Mounting the developer disk image on ${udid} (the first mount downloads it)`);
-      await this.client.mountDeveloperImage(udid, this.imageDir);
+      await this.client.mountDeveloperImage(udid, this.imageDir, this.lifetime.signal);
       // A fresh image adds services the tunnel agent only learns about on reconnect.
       await this.tunnel.refresh(udid);
     })().finally(() => this.imageMounting.delete(udid));
@@ -512,12 +525,19 @@ export class IosDeviceManager {
     return row?.value?.trim() || process.env.IOS_WDA_BUNDLE_ID?.trim() || DEFAULT_WDA_BUNDLE_ID;
   }
 
+  /** Pick a WDA port and hold it until releaseWdaPort. The hold is taken before any await. */
   private async allocateWdaPort(): Promise<number> {
-    const used = new Set([...this.wda.values()].map((w) => w.port));
     for (let port = WDA_PORT_START; port <= WDA_PORT_END; port++) {
-      if (!used.has(port) && await isFreePort(port)) return port;
+      if (this.wdaPorts.has(port)) continue;
+      this.wdaPorts.add(port);
+      if (await isFreePort(port)) return port;
+      this.wdaPorts.delete(port);
     }
     throw new Error(`No free local port for WebDriverAgent in ${WDA_PORT_START}-${WDA_PORT_END}`);
+  }
+
+  private releaseWdaPort(port: number): void {
+    this.wdaPorts.delete(port);
   }
 
   /** Not supported yet: installing WebDriverAgent needs a signing identity. */
@@ -528,15 +548,39 @@ export class IosDeviceManager {
     );
   }
 
-  async launchWda(udid: string): Promise<{ success: boolean; port?: number; already_running?: boolean }> {
+  /**
+   * Start WebDriverAgent (or reuse a running one). With `waitMs`, give up
+   * waiting after that long: the start carries on in the background and a
+   * later call picks it up. Callers that must not stall (opening the live
+   * view, an automation's setup) pass it; a first start can otherwise take
+   * minutes when it has to mount the developer image.
+   */
+  async launchWda(udid: string, opts: { waitMs?: number } = {}): Promise<{ success: boolean; port?: number; already_running?: boolean }> {
     const existing = this.wda.get(udid);
     if (existing && await existing.client.isReachable()) {
       return { success: true, port: existing.port, already_running: true };
     }
     if (existing) this.killWda(udid);
 
-    const pending = this.wdaStarting.get(udid);
-    const runtime = await (pending ?? this.startWda(udid));
+    const pending = this.wdaStarting.get(udid) ?? this.startWda(udid);
+    let runtime: WdaRuntime;
+    if (opts.waitMs === undefined) {
+      runtime = await pending;
+    } else {
+      pending.catch(() => {}); // the caller may stop listening; its failure is not unhandled
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const waited = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new GoIosError(
+          `WebDriverAgent is still starting after ${Math.round(opts.waitMs! / 1000)}s; it carries on in the background`,
+          'TIMEOUT',
+        )), opts.waitMs);
+      });
+      try {
+        runtime = await Promise.race([pending, waited]);
+      } finally {
+        clearTimeout(timer);
+      }
+    }
     return { success: true, port: runtime.port };
   }
 
@@ -547,31 +591,49 @@ export class IosDeviceManager {
   }
 
   private async doStartWda(udid: string): Promise<WdaRuntime> {
+    // stopWda, the device going offline and stop() all bump the epoch or set
+    // `stopped`; a start that sees either kills its runner instead of
+    // registering it, so nothing outlives the device or the server.
+    const epoch = this.wdaEpoch.get(udid) ?? 0;
+    const cancelled = (): boolean => this.stopped || (this.wdaEpoch.get(udid) ?? 0) !== epoch;
+    const cancelError = () => new GoIosError('WebDriverAgent start was cancelled', 'CANCELLED');
+
     const bundleId = this.wdaBundleId();
     const info = await this.getDeviceInfo(udid);
     if (needsTunnel(info.ios_version)) await this.waitForTunnel(udid).catch(() => false);
+    if (cancelled()) throw cancelError();
 
     const port = await this.allocateWdaPort();
     const baseUrl = `http://127.0.0.1:${port}`;
 
     const attempt = async (): Promise<WdaRuntime> => {
+      if (cancelled()) throw cancelError();
       const proc = await this.client.start(
         ['ui', 'run', 'wda', `--bundleid=${bundleId}`, `--host-port=${port}`],
         { udid },
       );
       const client = this.wdaClientFactory(baseUrl);
-      const failed = proc.exited.then((r) => { throw r.error ?? new GoIosError(`WebDriverAgent runner exited (code ${r.code})`, 'UNKNOWN', r.code); });
+      let exited = false;
+      const failed = proc.exited.then((r) => {
+        exited = true;
+        throw r.error ?? new GoIosError(`WebDriverAgent runner exited (code ${r.code})`, 'UNKNOWN', r.code);
+      });
       failed.catch(() => {});
       const ready = (async () => {
         const deadline = Date.now() + WDA_START_TIMEOUT_MS;
-        while (Date.now() < deadline) {
+        // Stop polling once the runner has exited (`failed` carries the error) or the start is cancelled.
+        while (!exited && Date.now() < deadline) {
+          if (cancelled()) throw cancelError();
           if (await client.isReachable()) return;
           await new Promise((r) => setTimeout(r, 500));
         }
+        if (exited) return;
         throw new GoIosError(`WebDriverAgent did not answer on ${baseUrl} within ${WDA_START_TIMEOUT_MS / 1000}s`, 'TIMEOUT');
       })();
       try {
         await Promise.race([ready, failed]);
+        if (exited) await failed;
+        if (cancelled()) throw cancelError();
       } catch (err) {
         proc.kill();
         throw err;
@@ -583,6 +645,8 @@ export class IosDeviceManager {
     try {
       runtime = await this.withDeveloperServices(udid, attempt);
     } catch (err: any) {
+      this.releaseWdaPort(port);
+      if (err instanceof GoIosError && err.code === 'CANCELLED') throw err;
       throw new Error(
         `Could not start WebDriverAgent (${bundleId}): ${err?.message ?? err}. `
         + 'WebDriverAgent must already be installed and trusted on the device — see docs/ios.md.',
@@ -591,6 +655,7 @@ export class IosDeviceManager {
 
     this.wda.set(udid, runtime);
     void runtime.proc.exited.then(() => {
+      this.releaseWdaPort(runtime.port);
       if (this.wda.get(udid) === runtime) {
         this.wda.delete(udid);
         this.domCache.delete(udid);
@@ -602,6 +667,8 @@ export class IosDeviceManager {
   }
 
   private killWda(udid: string): void {
+    // Also cancels a start still in flight (it checks the epoch).
+    this.wdaEpoch.set(udid, (this.wdaEpoch.get(udid) ?? 0) + 1);
     const runtime = this.wda.get(udid);
     if (!runtime) return;
     this.wda.delete(udid);
@@ -858,9 +925,21 @@ export class IosDeviceManager {
     const stream: SyslogStream = { proc: null, buffer: [], total: 0, running: true };
     this.syslogStreams.set(deviceId, stream);
 
-    const proc = await this.client.streamOsTrace(deviceId, {
-      onEntry: (e) => this.appendSyslog(stream, toSyslogEntry(e)),
-    });
+    let proc: ManagedProcess;
+    try {
+      proc = await this.client.streamOsTrace(deviceId, {
+        onEntry: (e) => this.appendSyslog(stream, toSyslogEntry(e)),
+      });
+    } catch (err) {
+      // Do not leave a "running" stream with no process behind.
+      if (this.syslogStreams.get(deviceId) === stream) this.syslogStreams.delete(deviceId);
+      throw err;
+    }
+    if (this.syslogStreams.get(deviceId) !== stream) {
+      // stopSyslog ran while the process was starting; it could not kill it then.
+      proc.kill();
+      return { status: 'stopped' };
+    }
     stream.proc = proc;
     void proc.exited.then((result) => {
       stream.running = false;

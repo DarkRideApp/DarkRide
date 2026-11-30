@@ -19,8 +19,14 @@ export const GO_IOS_VERSION = '1.3.2';
 interface ReleaseAsset {
   asset: string;
   sha256: string;
-  /** Names the executable may have inside the zip. */
+  /** Names the executable may have inside the zip. The first is also the name it is installed under. */
   binaryNames: string[];
+  /**
+   * For archives holding one build per CPU (the Linux zip has `ios-amd64` and
+   * `ios-arm64`, and no plain `ios`): the entry to extract for each
+   * `process.arch`. It is installed under `binaryNames[0]`.
+   */
+  archBinaries?: Partial<Record<string, string>>;
 }
 
 export const GO_IOS_ASSETS: Record<string, ReleaseAsset> = {
@@ -33,6 +39,8 @@ export const GO_IOS_ASSETS: Record<string, ReleaseAsset> = {
     asset: 'go-ios-linux.zip',
     sha256: 'a55fdb4c507391c0548252e01d1deb6ae3c7fd99cfbce842c6f80569cc125604',
     binaryNames: ['ios'],
+    // Verified by listing the v1.3.2 archive: it contains only these two.
+    archBinaries: { x64: 'ios-amd64', arm64: 'ios-arm64' },
   },
   darwin: {
     asset: 'go-ios-mac.zip',
@@ -45,6 +53,8 @@ export interface GoIosBinaryOptions {
   /** Directory the release is unpacked into. Defaults to `<DATA_ROOT>/go-ios`. */
   dir?: string;
   platform?: NodeJS.Platform;
+  /** CPU architecture, for archives with one build per CPU. Defaults to process.arch. */
+  arch?: string;
   version?: string;
   fetchFn?: typeof fetch;
   /** Overrides the pinned release (tests). */
@@ -79,8 +89,17 @@ export async function resolveGoIosBinary(opts: GoIosBinaryOptions = {}): Promise
       'BINARY_MISSING',
     );
   }
-  if (platform === 'linux' && process.arch !== 'x64' && !opts.assets) {
-    log(`Warning: the go-ios Linux release is built for x64 but this host is ${process.arch}; set GO_IOS_PATH if it fails to run`);
+  const arch = opts.arch ?? process.arch;
+  let entryNames = release.binaryNames;
+  if (release.archBinaries) {
+    const name = release.archBinaries[arch];
+    if (!name) {
+      throw new GoIosError(
+        `No go-ios ${platform} build for CPU "${arch}". Install go-ios yourself and set GO_IOS_PATH.`,
+        'BINARY_MISSING',
+      );
+    }
+    entryNames = [name];
   }
 
   const dir = path.join(opts.dir ?? path.join(getDataRoot(), 'go-ios'), version);
@@ -112,10 +131,10 @@ export async function resolveGoIosBinary(opts: GoIosBinaryOptions = {}): Promise
   }
 
   const zip = new AdmZip(zipBytes);
-  const entry = zip.getEntries().find((e) => !e.isDirectory && release.binaryNames.includes(path.basename(e.entryName).toLowerCase()));
+  const entry = zip.getEntries().find((e) => !e.isDirectory && entryNames.includes(path.basename(e.entryName).toLowerCase()));
   if (!entry) {
     const names = zip.getEntries().map((e) => e.entryName).join(', ');
-    throw new GoIosError(`go-ios archive did not contain ${release.binaryNames.join(' or ')} (found: ${names})`, 'BINARY_MISSING');
+    throw new GoIosError(`go-ios archive did not contain ${entryNames.join(' or ')} (found: ${names})`, 'BINARY_MISSING');
   }
 
   // Write to a temp name and rename so a crash mid-write never leaves a

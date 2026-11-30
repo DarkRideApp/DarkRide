@@ -57,9 +57,11 @@ export function describeLog(line: GoIosLogLine): string {
 export type GoIosErrorCode =
   | 'BINARY_MISSING'
   | 'TIMEOUT'
+  | 'CANCELLED'
   | 'DEVICE_NOT_FOUND'
   | 'USBMUXD_UNAVAILABLE'
   | 'NOT_PAIRED'
+  | 'DEVELOPER_NOT_TRUSTED'
   | 'DEVICE_LOCKED'
   | 'DEVELOPER_MODE_OFF'
   | 'DEV_IMAGE_REQUIRED'
@@ -82,9 +84,13 @@ export class GoIosError extends Error {
 
 const CLASSIFIERS: Array<[RegExp, GoIosErrorCode]> = [
   [/no iOS devices are attached|Device not found/i, 'DEVICE_NOT_FOUND'],
-  [/could not connect to usbmuxd|usbmuxd is not running|USBMuxConnection failed/i, 'USBMUXD_UNAVAILABLE'],
+  // The Linux form is verbatim from go-ios v1.3.2 with no usbmuxd running.
+  [/could not connect to usbmuxd|usbmuxd is not running|USBMuxConnection failed|dial unix \S*usbmuxd|usbmuxd: connect/i, 'USBMUXD_UNAVAILABLE'],
   [/PasswordProtected|device is locked|unlock (the )?device|DeviceLocked/i, 'DEVICE_LOCKED'],
-  [/could not retrieve PairRecord|not paired|pairing (failed|dialog)|UserDeniedPairing|PairingDialogResponsePending|trust/i, 'NOT_PAIRED'],
+  // Before NOT_PAIRED: an app signed by an untrusted developer (a WebDriverAgent
+  // built with a free Apple ID) also says "trust", but the fix is on the device.
+  [/untrusted developer|developer (is )?not trusted|has not been explicitly trusted|profile has not been trusted/i, 'DEVELOPER_NOT_TRUSTED'],
+  [/could not retrieve PairRecord|not paired|pairing (failed|dialog)|UserDeniedPairing|PairingDialogResponsePending|InvalidHostID|trust this computer/i, 'NOT_PAIRED'],
   [/developer mode/i, 'DEVELOPER_MODE_OFF'],
   [/missing tunnel address|tunnel not running|ios tunnel start|failed to connect to tunnel|ConnectUserSpaceTunnel/i, 'TUNNEL_REQUIRED'],
   [/InvalidService|Have you mounted the Developer Image|dev image installed|developer disk image|not available in RSD|ios image auto/i, 'DEV_IMAGE_REQUIRED'],
@@ -107,6 +113,8 @@ export function remedyFor(code: GoIosErrorCode): string | null {
       return 'No iOS device is connected. Plug it in, unlock it and tap Trust.';
     case 'NOT_PAIRED':
       return 'Unlock the device and tap "Trust This Computer", then pair it from the device page.';
+    case 'DEVELOPER_NOT_TRUSTED':
+      return 'Trust the app\'s developer on the device: Settings → General → VPN & Device Management.';
     case 'DEVICE_LOCKED':
       return 'Unlock the device and try again.';
     case 'DEVELOPER_MODE_OFF':

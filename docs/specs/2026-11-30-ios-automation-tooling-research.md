@@ -495,6 +495,19 @@ Code is in `backend/services/ios/` (go-ios client, binary manager, tunnel superv
   HTTP API answers on `127.0.0.1:60105`. A second supervisor adopts it; stopping it leaves no process behind.
 - Error output and exit codes match the source (below).
 
+### Verified on Linux (Ubuntu 24.04, x64, usbmuxd installed but not running, no iPhone attached)
+
+- The v1.3.2 Linux archive holds **`ios-amd64` and `ios-arm64` and no plain `ios`**, so the first version of
+  the downloader could never install go-ios on Linux. It now picks the entry by `process.arch` and installs it
+  as `ios`. The macOS archive holds one universal `ios`, the Windows one `ios.exe`. All three match their
+  pinned sha256.
+- `ios version` → `{"version":"1.3.2"}` in ~0.6 s.
+- With no usbmuxd socket, `ios list` fails with
+  `failed getting device list: dial unix /var/run/usbmuxd: connect: no such file or directory`. This is now
+  classified as `USBMUXD_UNAVAILABLE`, so the provider shows the install-usbmuxd hint.
+- `ios tunnel start --userspace` runs as an ordinary user (uid 1000): `/health` answers 200 within ~1 s,
+  `/ready` stays 503 while no device can be swept, `/tunnels` is `[]`, and SIGTERM stops it cleanly.
+
 ### Corrections to this document, from the go-ios v1.3.2 source and from running it
 
 | Earlier claim | Reality |
@@ -524,7 +537,36 @@ go-ios has no "sleep device" command, so `device sleep` on iOS locks the screen 
 - iOS rule automations skipped ATX-free mode and would have called the Android bridge.
 - Discovery cached a battery-less device-info object, so the status endpoint showed no battery for 10 s.
 
+Found in review, fixed with regression tests:
+
+- **Live-view taps missed by the screen scale.** The viewer scales clicks into the screen size the stream
+  reports, the iOS stream reported 0×0, so clicks arrived in screenshot pixels while WebDriverAgent taps in
+  points (2× or 3× smaller). The stream now reports WebDriverAgent's window size in points.
+- **`capture_screenshot` (AI tool) said every iPhone was offline.** It checked `DeviceManager`'s online set,
+  which deliberately excludes iOS. It now asks the iOS manager.
+- **Two devices starting WebDriverAgent together could get the same port** (the free-port probe passes until
+  go-ios binds it, seconds later), and the second device would then drive the first one's runner. Ports are now
+  held from allocation until the runner ends.
+- **Starts were not cancellable.** A WebDriverAgent start still in flight survived `stopWda`, unplugging the
+  device and server shutdown, leaving a runner behind; a developer-image mount (up to 10 minutes) survived
+  shutdown. Starts now check a per-device epoch and `stopped`; `stop()` aborts the mount.
+- **Opening the live view or starting an automation could stall for minutes** waiting for WebDriverAgent
+  (before the run's own timeout and cancel exist). `launchWda` takes `waitMs`: 10 s for the live view, 30 s
+  for an automation; the start carries on in the background.
+- **A failed syslog start stayed "running" forever**, and stopping a stream while it was starting leaked the
+  `ostrace` process.
+- **Capture could release an automation's iOS lock**: it marked the device busy without checking and idle on
+  stop. It now uses `tryAcquireBusy` like Android.
+- **The iOS-only endpoints accepted Android serials** (`ios-prepare` would start the tunnel agent and run
+  `image auto` against them). They now answer 400 for a device that is not an iPhone.
+- iOS `click(selector, timeout)` ignored `timeout`, wrote an extra `getDOM` entry to the execution log, and
+  could hide a WebDriverAgent failure. "trust" anywhere in an error read as "not paired", so an untrusted
+  free-account WebDriverAgent got pairing advice; it is now `DEVELOPER_NOT_TRUSTED` with the Settings path.
+
 ### Still unverified — needs a real device (Appendix A)
+
+`npx tsx scripts/ios-device-check.ts` runs every no-signing step below against an attached iPhone, checks
+each output has the keys the code reads, and saves the redacted raw output for use as test fixtures.
 
 - Output shapes that could only be read from source: `lockdown get` keys, `batteryValues`
   (`com.apple.mobile.battery`), `image list`, `ps`, `crash ls`, `ostrace` entries, the tunnel JSON field names.

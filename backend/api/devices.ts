@@ -27,6 +27,24 @@ export function registerDeviceEndpoints(deviceManager: DeviceManager, db?: AppDa
     return (device?.platform as 'android' | 'ios') ?? 'android';
   }
 
+  /**
+   * Guard for the iOS-only endpoints. Without it an Android serial would start
+   * the go-ios tunnel agent, run `image auto` or launch a WDA runner against a
+   * device that is not an iPhone. Sends the error response and returns false
+   * when the request cannot go ahead.
+   */
+  function requireIosDevice(deviceId: string, res: { status(code: number): { json(body: unknown): void } }): boolean {
+    if (!iosDeviceManager) {
+      res.status(400).json({ success: false, error: 'iOS support not available' });
+      return false;
+    }
+    if (getDevicePlatform(deviceId) !== 'ios' && !iosDeviceManager.isOnline(deviceId)) {
+      res.status(400).json({ success: false, error: 'iOS device required' });
+      return false;
+    }
+    return true;
+  }
+
   // GET /v1/device/list — list all devices with status (merged Android + iOS)
   registerEndpoint('GET', '/v1/device/list', async (_req, res) => {
     try {
@@ -155,10 +173,7 @@ export function registerDeviceEndpoints(deviceManager: DeviceManager, db?: AppDa
   registerEndpoint('POST', '/v1/device/pair/:id', async (req, res) => {
     try {
       const deviceId = req.params.id;
-      if (!iosDeviceManager) {
-        res.status(400).json({ success: false, error: 'iOS support not available' });
-        return;
-      }
+      if (!requireIosDevice(deviceId, res) || !iosDeviceManager) return;
       const result = await iosDeviceManager.pair(deviceId);
       res.json({ success: true, data: result });
     } catch (err: any) {
@@ -170,10 +185,7 @@ export function registerDeviceEndpoints(deviceManager: DeviceManager, db?: AppDa
   // GET /v1/device/ios-readiness/:id — what is and is not set up on an iOS device
   registerEndpoint('GET', '/v1/device/ios-readiness/:id', async (req, res) => {
     try {
-      if (!iosDeviceManager) {
-        res.status(400).json({ success: false, error: 'iOS support not available' });
-        return;
-      }
+      if (!requireIosDevice(req.params.id, res) || !iosDeviceManager) return;
       res.json({ success: true, data: await iosDeviceManager.getReadiness(req.params.id) });
     } catch (err: any) {
       error(`Failed to read iOS readiness for ${req.params.id}: ${err.message}`);
@@ -184,10 +196,7 @@ export function registerDeviceEndpoints(deviceManager: DeviceManager, db?: AppDa
   // POST /v1/device/ios-prepare/:id — bring up the tunnel and mount the developer disk image
   registerEndpoint('POST', '/v1/device/ios-prepare/:id', async (req, res) => {
     try {
-      if (!iosDeviceManager) {
-        res.status(400).json({ success: false, error: 'iOS support not available' });
-        return;
-      }
+      if (!requireIosDevice(req.params.id, res) || !iosDeviceManager) return;
       res.json({ success: true, data: await iosDeviceManager.prepareDevice(req.params.id) });
     } catch (err: any) {
       error(`Failed to prepare iOS device ${req.params.id}: ${err.message}`);
@@ -199,10 +208,7 @@ export function registerDeviceEndpoints(deviceManager: DeviceManager, db?: AppDa
   registerEndpoint('POST', '/v1/device/wda/install/:id', async (req, res) => {
     try {
       const deviceId = req.params.id;
-      if (!iosDeviceManager) {
-        res.status(400).json({ success: false, error: 'iOS support not available' });
-        return;
-      }
+      if (!requireIosDevice(deviceId, res) || !iosDeviceManager) return;
       const result = await iosDeviceManager.installWda(deviceId);
       res.json({ success: true, data: result });
     } catch (err: any) {
@@ -215,10 +221,7 @@ export function registerDeviceEndpoints(deviceManager: DeviceManager, db?: AppDa
   registerEndpoint('POST', '/v1/device/wda/launch/:id', async (req, res) => {
     try {
       const deviceId = req.params.id;
-      if (!iosDeviceManager) {
-        res.status(400).json({ success: false, error: 'iOS support not available' });
-        return;
-      }
+      if (!requireIosDevice(deviceId, res) || !iosDeviceManager) return;
       const result = await iosDeviceManager.launchWda(deviceId);
       res.json({ success: true, data: result });
     } catch (err: any) {
@@ -231,10 +234,7 @@ export function registerDeviceEndpoints(deviceManager: DeviceManager, db?: AppDa
   registerEndpoint('POST', '/v1/device/wda/stop/:id', async (req, res) => {
     try {
       const deviceId = req.params.id;
-      if (!iosDeviceManager) {
-        res.status(400).json({ success: false, error: 'iOS support not available' });
-        return;
-      }
+      if (!requireIosDevice(deviceId, res) || !iosDeviceManager) return;
       const result = await iosDeviceManager.stopWda(deviceId);
       res.json({ success: true, data: result });
     } catch (err: any) {
@@ -247,10 +247,7 @@ export function registerDeviceEndpoints(deviceManager: DeviceManager, db?: AppDa
   registerEndpoint('GET', '/v1/device/wda/status/:id', async (req, res) => {
     try {
       const deviceId = req.params.id;
-      if (!iosDeviceManager) {
-        res.status(400).json({ success: false, error: 'iOS support not available' });
-        return;
-      }
+      if (!requireIosDevice(deviceId, res) || !iosDeviceManager) return;
       const result = await iosDeviceManager.wdaStatus(deviceId);
       res.json({ success: true, data: result });
     } catch (err: any) {

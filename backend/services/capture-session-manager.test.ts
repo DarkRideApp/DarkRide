@@ -215,6 +215,48 @@ describe('CaptureSessionManager', () => {
     });
   });
 
+  describe('iOS busy lock', () => {
+    const iosManager = () => {
+      const busy = new Set<string>();
+      return {
+        busy,
+        tryAcquireBusy: vi.fn((id: string) => { if (busy.has(id)) return false; busy.add(id); return true; }),
+        markBusy: vi.fn((id: string) => { busy.add(id); }),
+        markIdle: vi.fn((id: string) => { busy.delete(id); }),
+      };
+    };
+
+    beforeEach(() => {
+      db.insert(schema.devices).values({ id: 'IOS001', name: 'iPhone', platform: 'ios' }).run();
+    });
+
+    // The automation runner locks iOS devices on the iOS manager. Capture must
+    // respect that lock, or stopping the capture would release the
+    // automation's lock and let a second automation onto the same phone.
+    it('refuses to start while an automation holds the iOS lock, and leaves the lock alone', async () => {
+      const ios = iosManager();
+      manager.setIosDeviceManager(ios as any);
+      ios.busy.add('IOS001'); // automation running
+
+      await expect(manager.startCapture('IOS001')).rejects.toThrow(/busy/);
+      expect(ios.markBusy).not.toHaveBeenCalled();
+      expect(ios.busy.has('IOS001')).toBe(true);
+      expect(mockDm.tryAcquireBusy).not.toHaveBeenCalled();
+    });
+
+    it('takes and releases the lock on the iOS manager for an idle iOS device', async () => {
+      const ios = iosManager();
+      manager.setIosDeviceManager(ios as any);
+
+      await manager.startCapture('IOS001');
+      expect(ios.tryAcquireBusy).toHaveBeenCalledWith('IOS001', 'capture');
+      expect(ios.busy.has('IOS001')).toBe(true);
+
+      await manager.stopCapture('IOS001');
+      expect(ios.busy.has('IOS001')).toBe(false);
+    });
+  });
+
   describe('stopCapture', () => {
     it('should stop capture and update session', async () => {
       const { sessionId } = await manager.startCapture('DEV001');

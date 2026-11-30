@@ -28,6 +28,13 @@ import type { HookBus } from '@darkrideapp/plugin-sdk';
 const { log, error } = createLoggers('automation-runner');
 
 const DEFAULT_TIMEOUT_MS = 300_000; // 5 minutes
+/**
+ * How long an iOS run's setup waits for WebDriverAgent. This happens before the
+ * run's own timeout and cancel are armed, and a first start can take minutes
+ * (developer-image mount), so it is capped; the start carries on in the
+ * background and UI calls work once it is up.
+ */
+const WDA_SETUP_WAIT_MS = 30_000;
 
 export class AutomationRunner implements IAutomationRunner {
   private compiler: AutomationCompiler;
@@ -457,7 +464,7 @@ export class AutomationRunner implements IAutomationRunner {
         // is logged, not fatal.
         if (isIos && this.iosDeviceManager) {
           try {
-            await this.iosDeviceManager.launchWda(deviceId);
+            await this.iosDeviceManager.launchWda(deviceId, { waitMs: WDA_SETUP_WAIT_MS });
           } catch (err: any) {
             log(`WebDriverAgent could not be started (UI calls such as click/setText/getDOM will fail): ${err.message}`);
           }

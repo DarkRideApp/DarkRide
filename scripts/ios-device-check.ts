@@ -1,0 +1,88 @@
+/**
+ * Checks DarkRide's go-ios integration against a real iPhone, for everything
+ * that needs no Apple signing identity: discovery, pairing, device details,
+ * battery, Developer Mode, the tunnel agent, the developer image, apps, the
+ * process list, app launch/kill, screenshots, crash reports and the device log.
+ *
+ *   npx tsx scripts/ios-device-check.ts [--udid <udid>] [--mount] [--out <dir>] [--bundle <id>]
+ *
+ * Before running: connect the phone by USB, unlock it, tap Trust, and turn on
+ * Developer Mode. On Linux, usbmuxd must be running. Stop the DarkRide server
+ * first, or this script adopts the tunnel agent the server started.
+ *
+ * It writes report.md plus the raw (redacted) output of each command to the
+ * output directory, default ./ios-device-check-<timestamp>. Those files are
+ * the fixtures the unit tests should be built from. Read them before
+ * committing any.
+ */
+import { mkdirSync, writeFileSync } from 'fs';
+import { platform, release } from 'os';
+import path from 'path';
+import { GoIosClient, DEFAULT_AGENT_HOST, DEFAULT_AGENT_PORT } from '../backend/services/ios/go-ios-client';
+import { resolveGoIosBinary, GO_IOS_VERSION } from '../backend/services/ios/go-ios-binary';
+import { IosTunnelSupervisor } from '../backend/services/ios/ios-tunnel-supervisor';
+import { runDeviceCheck, formatReport } from '../backend/services/ios/device-check';
+
+const USAGE = 'Usage: npx tsx scripts/ios-device-check.ts [--udid <udid>] [--mount] [--out <dir>] [--bundle <id>]';
+
+export interface Args { udid?: string; mount: boolean; out: string; bundle?: string }
+
+export function parseArgs(argv: string[], now: Date): Args {
+  const args: Args = { mount: false, out: `ios-device-check-${now.toISOString().replace(/[:.]/g, '-')}` };
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    const value = (): string => {
+      const v = argv[++i];
+      if (!v || v.startsWith('--')) throw new Error(`${a} needs a value\n${USAGE}`);
+      return v;
+    };
+    if (a === '--udid') args.udid = value();
+    else if (a === '--out') args.out = value();
+    else if (a === '--bundle') args.bundle = value();
+    else if (a === '--mount') args.mount = true;
+    else if (a === '--help' || a === '-h') { console.log(USAGE); process.exit(0); }
+    else throw new Error(`Unknown argument ${a}\n${USAGE}`);
+  }
+  return args;
+}
+
+async function main(): Promise<number> {
+  const args = parseArgs(process.argv.slice(2), new Date());
+  const out = path.resolve(args.out);
+  mkdirSync(out, { recursive: true });
+
+  const client = new GoIosClient({
+    binary: () => resolveGoIosBinary(),
+    agentHost: process.env.GO_IOS_AGENT_HOST || DEFAULT_AGENT_HOST,
+    agentPort: Number(process.env.GO_IOS_AGENT_PORT) || DEFAULT_AGENT_PORT,
+    scratchDir: out,
+  });
+  const tunnel = new IosTunnelSupervisor(client, { dir: path.join(out, 'tunnel') });
+  // Harmless on iOS < 17.4; the check skips the tunnel step there.
+  await tunnel.ensureRunning().catch((err) => console.error(`tunnel agent: ${err?.message ?? err}`));
+
+  try {
+    const steps = await runDeviceCheck(client, {
+      writeFile: (rel, data) => writeFileSync(path.join(out, rel), data),
+      now: () => Date.now(),
+      sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
+      fetchJson: async (url) => (await fetch(url, { signal: AbortSignal.timeout(2000) })).json(),
+    }, { udid: args.udid, mount: args.mount, imageDir: path.join(out, 'devimages'), launchBundleId: args.bundle });
+
+    const report = formatReport(steps, {
+      date: new Date().toISOString(),
+      goIos: GO_IOS_VERSION,
+      host: `${platform()} ${release()}`,
+    });
+    writeFileSync(path.join(out, 'report.md'), report);
+    console.log(report);
+    console.log(`Raw output: ${out}`);
+    return steps.some((s) => !s.ok) ? 1 : 0;
+  } finally {
+    await tunnel.stop();
+  }
+}
+
+if (require.main === module) {
+  main().then((code) => process.exit(code), (err) => { console.error(err?.message ?? err); process.exit(2); });
+}

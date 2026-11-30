@@ -1,0 +1,158 @@
+import { describe, it, expect, vi } from 'vitest';
+import { runDeviceCheck, redact, missingKeys, formatReport, type CheckIo } from './device-check';
+import { GoIosError } from './go-ios-errors';
+
+const UDID = '00008110-001122334455667A';
+const PNG = Buffer.concat([
+  Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52]),
+  Buffer.from([0, 0, 0x04, 0x9b, 0, 0, 0x0a, 0x50]), // 1179 x 2640
+]);
+
+function fakeIo(tunnels: unknown = [{ Udid: UDID, Address: 'fd00::1', RsdPort: 58783, UserspaceTUN: true, UserspaceTUNPort: 60106 }]) {
+  const files = new Map<string, string | Buffer>();
+  let t = 0;
+  const io: CheckIo = {
+    writeFile: (rel, data) => { files.set(rel, data); },
+    now: () => (t += 10),
+    sleep: async () => {},
+    fetchJson: vi.fn(async () => tunnels),
+  };
+  return { io, files };
+}
+
+function fakeClient(over: Record<string, any> = {}) {
+  const runs: Record<string, { stdout: string }> = {
+    version: { stdout: '{"version":"1.3.2"}' },
+    'devmode get': { stdout: '{"DeveloperModeEnabled":true}' },
+    'image list': { stdout: '[{"signature":"abc"}]' },
+  };
+  return {
+    agentHost: '127.0.0.1',
+    agentPort: 60105,
+    run: vi.fn(async (args: string[]) => {
+      const r = runs[args.join(' ')];
+      if (!r) throw new Error(`unexpected run ${args.join(' ')}`);
+      return { ...r, stderr: '', logs: [], exitCode: 0 };
+    }),
+    listUdids: vi.fn(async () => [UDID]),
+    lockdownValues: vi.fn(async () => ({
+      ProductType: 'iPhone15,2', ProductVersion: '17.5.1', DeviceName: "Alex's iPhone", BuildVersion: '21F90',
+      SerialNumber: 'F2LXYZ123', PhoneNumber: '+44 7700 900000', WiFiAddress: 'aa:bb:cc:dd:ee:ff', UniqueDeviceID: UDID,
+    })),
+    batteryValues: vi.fn(async () => ({ BatteryCurrentCapacity: 81, BatteryIsCharging: true })),
+    mountDeveloperImage: vi.fn(async () => {}),
+    listApps: vi.fn(async () => [{ CFBundleIdentifier: 'com.example', CFBundleShortVersionString: '1.0', CFBundleVersion: '7' }]),
+    processes: vi.fn(async () => [{ Pid: 1, Name: 'launchd', RealAppName: '/sbin/launchd', IsApplication: false }]),
+    launch: vi.fn(async () => 4321),
+    kill: vi.fn(async () => true),
+    screenshot: vi.fn(async () => PNG),
+    listCrashReports: vi.fn(async () => ['JetsamEvent.ips']),
+    streamOsTrace: vi.fn(async (_u: string, o: { onEntry: (e: any) => void }) => {
+      o.onEntry({ pid: 9, timestamp: 't', levelName: 'Info', message: 'hi', filename: '/usr/libexec/x' });
+      return { pid: 1, kill: vi.fn(), exited: Promise.resolve({ code: null, signal: 'SIGTERM' }) };
+    }),
+    ...over,
+  } as any;
+}
+
+describe('device check', () => {
+  it('passes every step against outputs in the shapes the code expects', async () => {
+    const { io, files } = fakeIo();
+    const steps = await runDeviceCheck(fakeClient(), io);
+    expect(steps.filter((s) => !s.ok)).toEqual([]);
+    expect(steps.map((s) => s.name)).toContain('screenshot');
+    expect(steps.find((s) => s.name === 'screenshot')!.detail).toContain('1179x2640');
+    expect([...files.keys()]).toEqual(expect.arrayContaining(['lockdown.json', 'battery.json', 'tunnels.json', 'ps.json', 'ostrace.json', 'screenshot.png']));
+  });
+
+  // The repo is public and these files are meant to become fixtures.
+  it('redacts identifiers in every saved file', async () => {
+    const { io, files } = fakeIo();
+    await runDeviceCheck(fakeClient(), io);
+    const text = [...files.entries()].filter(([k]) => !k.endsWith('.png')).map(([, v]) => String(v)).join('\n');
+    for (const secret of [UDID, 'F2LXYZ123', '+44 7700 900000', 'aa:bb:cc:dd:ee:ff', "Alex's iPhone"]) {
+      expect(text).not.toContain(secret);
+    }
+    expect(text).toContain('iPhone15,2');
+  });
+
+  it('flags an output that lacks a key the manager reads', async () => {
+    const { io } = fakeIo();
+    const client = fakeClient({ batteryValues: vi.fn(async () => ({ BatteryLevel: 80 })) });
+    const steps = await runDeviceCheck(client, io);
+    const battery = steps.find((s) => s.name === 'battery')!;
+    expect(battery.ok).toBe(false);
+    expect(battery.detail).toContain('BatteryCurrentCapacity');
+  });
+
+  it('flags tunnel JSON whose field names do not parse', async () => {
+    const { io } = fakeIo([{ Udid: UDID, addr: 'x' }]);
+    const steps = await runDeviceCheck(fakeClient(), io);
+    expect(steps.find((s) => s.name.startsWith('tunnel'))).toMatchObject({ ok: false });
+  });
+
+  it('skips the tunnel step below iOS 17.4', async () => {
+    const { io } = fakeIo();
+    const client = fakeClient({ lockdownValues: vi.fn(async () => ({ ProductType: 'iPhone12,1', ProductVersion: '17.2', DeviceName: 'x', BuildVersion: 'y' })) });
+    const steps = await runDeviceCheck(client, io);
+    expect(steps.find((s) => s.name.startsWith('tunnel'))).toMatchObject({ ok: true, skipped: true });
+    expect(io.fetchJson).not.toHaveBeenCalled();
+  });
+
+  it('stops after discovery when no device is attached, with what to do', async () => {
+    const { io } = fakeIo();
+    const steps = await runDeviceCheck(fakeClient({ listUdids: vi.fn(async () => []) }), io);
+    expect(steps).toHaveLength(2);
+    expect(steps[1]).toMatchObject({ ok: false });
+    expect(steps[1].detail).toMatch(/Trust/);
+  });
+
+  it('stops after lockdown when the device is not paired, with the remedy', async () => {
+    const { io } = fakeIo();
+    const client = fakeClient({ lockdownValues: vi.fn(async () => { throw new GoIosError('could not retrieve PairRecord', 'NOT_PAIRED'); }) });
+    const steps = await runDeviceCheck(client, io);
+    expect(steps).toHaveLength(3);
+    expect(steps[2].detail).toMatch(/NOT_PAIRED.*Trust This Computer/);
+  });
+
+  it('only mounts the developer image when asked to', async () => {
+    const unmounted = (c: any) => { const run = c.run; c.run = vi.fn(async (a: string[]) => a.join(' ') === 'image list' ? { stdout: '', stderr: '', logs: [], exitCode: 0 } : run(a)); return c; };
+    const a = unmounted(fakeClient());
+    const steps = await runDeviceCheck(a, fakeIo().io);
+    expect(steps.find((s) => s.name === 'developer image')).toMatchObject({ ok: false });
+    expect(a.mountDeveloperImage).not.toHaveBeenCalled();
+
+    const b = unmounted(fakeClient());
+    const steps2 = await runDeviceCheck(b, fakeIo().io, { mount: true, imageDir: '/tmp/img' });
+    expect(steps2.find((s) => s.name === 'developer image')).toMatchObject({ ok: true, detail: 'mounted now' });
+    expect(b.mountDeveloperImage).toHaveBeenCalledWith(UDID, '/tmp/img');
+  });
+
+  it('fails the launch step when go-ios reports no pid', async () => {
+    const { io } = fakeIo();
+    const steps = await runDeviceCheck(fakeClient({ launch: vi.fn(async () => null) }), io);
+    expect(steps.find((s) => s.name.startsWith('launch'))!.ok).toBe(false);
+  });
+});
+
+describe('helpers', () => {
+  it('redact replaces sensitive keys recursively and the udid anywhere', () => {
+    expect(redact({ a: { SerialNumber: 'x', path: `/var/${UDID}/y` }, list: [{ PhoneNumber: '1' }] }, UDID))
+      .toEqual({ a: { SerialNumber: '<redacted>', path: '/var/<udid>/y' }, list: [{ PhoneNumber: '<redacted>' }] });
+  });
+
+  it('missingKeys lists absent keys, and all of them for a non-object', () => {
+    expect(missingKeys({ a: 1 }, ['a', 'b'])).toEqual(['b']);
+    expect(missingKeys(null, ['a'])).toEqual(['a']);
+  });
+
+  it('formatReport tallies pass, fail and skip', () => {
+    const r = formatReport([
+      { name: 'a', ok: true, ms: 1, detail: 'x|y', files: [] },
+      { name: 'b', ok: false, ms: 2, detail: 'bad', files: [] },
+      { name: 'c', ok: true, skipped: true, ms: 0, detail: 'n/a', files: [] },
+    ], { date: 'd', goIos: '1.3.2', host: 'linux' });
+    expect(r).toContain('1 passed, 1 failed, 1 skipped.');
+    expect(r).toContain('x\\|y');
+  });
+});

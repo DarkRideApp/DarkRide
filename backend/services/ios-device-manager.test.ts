@@ -262,7 +262,7 @@ describe('IosDeviceManager', () => {
 
       expect(shot).toEqual({ image: Buffer.from('PNGDATA').toString('base64'), format: 'png' });
       expect(client.developerModeEnabled).toHaveBeenCalledWith(UDID);
-      expect(client.mountDeveloperImage).toHaveBeenCalledWith(UDID, '/tmp/imgs');
+      expect(client.mountDeveloperImage).toHaveBeenCalledWith(UDID, '/tmp/imgs', expect.any(AbortSignal));
       expect(tunnel.refresh).toHaveBeenCalledWith(UDID); // services only appear after the tunnel reconnects
     });
 
@@ -304,6 +304,20 @@ describe('IosDeviceManager', () => {
       expect(client.mountDeveloperImage).toHaveBeenCalled();
       expect(readiness).toMatchObject({ udid: UDID, paired: true, iosVersion: '17.5.1', developerMode: true, developerImage: true });
       expect(readiness.tunnel).toMatchObject({ required: true, up: true });
+    });
+
+    // `image auto` can run for ten minutes; shutting down must not leave it running.
+    it('stop() cancels a developer-image mount in progress', async () => {
+      let signal: AbortSignal | undefined;
+      client.mountDeveloperImage.mockImplementation((_u: string, _d: string, s?: AbortSignal) => {
+        signal = s;
+        return new Promise<void>(() => {});
+      });
+      void mgr.prepareDevice(UDID).catch(() => {});
+      await new Promise((r) => setTimeout(r, 20));
+      expect(signal?.aborted).toBe(false);
+      mgr.stop();
+      expect(signal?.aborted).toBe(true);
     });
 
     it('prepareDevice fails clearly when no tunnel can be established', async () => {
@@ -518,6 +532,121 @@ describe('IosDeviceManager', () => {
       expect(await mgr.wdaStatus(UDID)).toEqual({ running: false });
     });
 
+    // go-ios binds the port seconds after it is picked, so a free-port probe
+    // alone hands the same port to two devices starting together, and the
+    // second device then drives the first device's WebDriverAgent.
+    it('gives two devices starting at the same time different ports', async () => {
+      const UDID2 = '00008110-000A1B2C3D4E5F';
+      client.listUdids.mockResolvedValue([UDID, UDID2]);
+      await poll();
+      // The window that matters: device A has picked its port and its probe
+      // has closed, but go-ios has not bound it yet (WDA not answering), when
+      // device B picks a port.
+      let release!: () => void;
+      const answering = new Promise<void>((r) => { release = r; });
+      client.start.mockImplementation(async () => deferredProcess().proc);
+      wda.isReachable.mockImplementation(async () => { await answering; return true; });
+
+      const launchA = mgr.launchWda(UDID);
+      await vi.waitFor(() => expect(client.start).toHaveBeenCalledTimes(1));
+      const launchB = mgr.launchWda(UDID2);
+      await vi.waitFor(() => expect(client.start).toHaveBeenCalledTimes(2));
+      release();
+      const [a, b] = await Promise.all([launchA, launchB]);
+
+      expect(a.port).not.toBe(b.port);
+      const hostPorts = client.start.mock.calls.map((c: any[]) => c[0].find((x: string) => x.startsWith('--host-port=')));
+      expect(new Set(hostPorts).size).toBe(2);
+    });
+
+    it('frees the port of a runner that failed to start', async () => {
+      const p = deferredProcess();
+      client.start.mockImplementationOnce(async () => {
+        setImmediate(() => p.finish({ code: 1, error: new GoIosError('not installed', 'NOT_FOUND', 1) }));
+        return p.proc;
+      });
+      wda.isReachable.mockResolvedValueOnce(false);
+      await mgr.launchWda(UDID).catch(() => {});
+      const failedPort = client.start.mock.calls[0][0].find((x: string) => x.startsWith('--host-port='));
+
+      client.start.mockResolvedValueOnce(deferredProcess().proc);
+      wda.isReachable.mockResolvedValue(true);
+      await mgr.launchWda(UDID);
+      expect(client.start.mock.calls[1][0]).toContain(failedPort);
+    });
+
+    it('stops polling for readiness as soon as the runner exits', async () => {
+      const p = deferredProcess();
+      client.start.mockImplementation(async () => {
+        setImmediate(() => p.finish({ code: 1, error: new GoIosError('not installed', 'NOT_FOUND', 1) }));
+        return p.proc;
+      });
+      wda.isReachable.mockResolvedValue(false);
+      await mgr.launchWda(UDID).catch(() => {});
+      const calls = wda.isReachable.mock.calls.length;
+      await new Promise((r) => setTimeout(r, 1200));
+      expect(wda.isReachable.mock.calls.length).toBe(calls);
+    });
+
+    describe('a start still in flight', () => {
+      // Runner process up, WDA not answering yet.
+      function slowRunner() {
+        const p = deferredProcess();
+        client.start.mockResolvedValue(p.proc);
+        let reachable = false;
+        wda.isReachable.mockImplementation(async () => reachable);
+        return { p, becomeReachable: () => { reachable = true; } };
+      }
+
+      it('is cancelled by stopWda: the runner is killed, not registered', async () => {
+        const r = slowRunner();
+        const launch = mgr.launchWda(UDID).catch((e) => e);
+        await new Promise((res) => setTimeout(res, 50));
+        await mgr.stopWda(UDID);
+        r.becomeReachable();
+
+        const err = await launch;
+        expect(err.code).toBe('CANCELLED');
+        expect(r.p.kill).toHaveBeenCalled();
+        expect(await mgr.wdaStatus(UDID)).toEqual({ running: false });
+      });
+
+      it('is cancelled when the device goes offline', async () => {
+        const r = slowRunner();
+        const launch = mgr.launchWda(UDID).catch((e) => e);
+        await new Promise((res) => setTimeout(res, 50));
+        client.listUdids.mockResolvedValue([]);
+        await poll();
+        r.becomeReachable();
+
+        expect((await launch).code).toBe('CANCELLED');
+        expect(r.p.kill).toHaveBeenCalled();
+      });
+
+      it('is cancelled by stop()', async () => {
+        const r = slowRunner();
+        const launch = mgr.launchWda(UDID).catch((e) => e);
+        await new Promise((res) => setTimeout(res, 50));
+        mgr.stop();
+        r.becomeReachable();
+
+        expect((await launch).code).toBe('CANCELLED');
+        expect(r.p.kill).toHaveBeenCalled();
+      });
+
+      it('with waitMs, stops waiting but keeps starting, and a later call picks it up', async () => {
+        const r = slowRunner();
+        const err = await mgr.launchWda(UDID, { waitMs: 100 }).catch((e) => e);
+        expect(err.code).toBe('TIMEOUT');
+        expect(r.p.kill).not.toHaveBeenCalled();
+
+        r.becomeReachable();
+        const ok = await mgr.launchWda(UDID);
+        expect(ok.success).toBe(true);
+        expect(client.start).toHaveBeenCalledTimes(1);
+      });
+    });
+
     it('reports a runner that stopped answering as not running', async () => {
       client.start.mockResolvedValue(deferredProcess().proc);
       await mgr.launchWda(UDID);
@@ -674,6 +803,30 @@ describe('IosDeviceManager', () => {
       await mgr.stopSyslog(UDID);
       expect(s.p.kill).toHaveBeenCalled();
       expect(await mgr.pollSyslog(UDID, 0)).toEqual({ entries: [], running: false, nextIndex: 0 });
+    });
+
+    it('does not report a stream as running when it failed to start, and can start again', async () => {
+      client.streamOsTrace.mockRejectedValueOnce(new GoIosError('go-ios binary unavailable', 'BINARY_MISSING'));
+      await expect(mgr.startSyslog(UDID)).rejects.toThrow(/unavailable/);
+      expect((await mgr.pollSyslog(UDID, 0)).running).toBe(false);
+
+      stream();
+      await mgr.startSyslog(UDID);
+      expect(client.streamOsTrace).toHaveBeenCalledTimes(2);
+      expect((await mgr.pollSyslog(UDID, 0)).running).toBe(true);
+    });
+
+    it('kills the process when the stream is stopped while it was starting', async () => {
+      const p = deferredProcess();
+      let release!: () => void;
+      client.streamOsTrace.mockImplementation(() => new Promise((res) => { release = () => res(p.proc); }));
+      const starting = mgr.startSyslog(UDID);
+      await new Promise((r) => setImmediate(r));
+      await mgr.stopSyslog(UDID);
+      release();
+      expect(await starting).toEqual({ status: 'stopped' });
+      expect(p.kill).toHaveBeenCalled();
+      expect((await mgr.pollSyslog(UDID, 0)).running).toBe(false);
     });
 
     it('puts a readable error in the log panel when the stream dies', async () => {

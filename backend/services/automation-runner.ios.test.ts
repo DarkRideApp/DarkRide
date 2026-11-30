@@ -119,7 +119,8 @@ describe('AutomationRunner with an iOS device', () => {
 
     await makeRunner().runAutomation(auto.id, IOS, 'manual');
 
-    expect(iosDm.launchWda).toHaveBeenCalledWith(IOS);
+    // Bounded: setup runs before the run's timeout and cancel are armed.
+    expect(iosDm.launchWda).toHaveBeenCalledWith(IOS, { waitMs: 30_000 });
     expect(order).toEqual(['wda', 'script']);
   });
 

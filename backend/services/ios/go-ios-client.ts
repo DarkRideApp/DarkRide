@@ -45,6 +45,8 @@ export interface RunOptions {
   cwd?: string;
   /** Accept ERROR log lines on a zero exit instead of treating them as failure. */
   tolerateErrorLogs?: boolean;
+  /** Kills the command and rejects with code CANCELLED when aborted. */
+  signal?: AbortSignal;
 }
 
 export interface RunResult {
@@ -152,6 +154,10 @@ export class GoIosClient {
     const commandLabel = `ios ${args.join(' ')}`;
     const timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
 
+    if (opts.signal?.aborted) {
+      throw new GoIosError(`${commandLabel} was cancelled`, 'CANCELLED', null, commandLabel);
+    }
+
     return new Promise<RunResult>((resolve, reject) => {
       let child: SpawnedProcess;
       try {
@@ -170,14 +176,26 @@ export class GoIosClient {
       const timer = setTimeout(() => {
         if (settled) return;
         settled = true;
+        detachAbort();
         child.kill('SIGKILL');
         reject(new GoIosError(`${commandLabel} timed out after ${timeoutMs}ms`, 'TIMEOUT', null, commandLabel, parseLogLines(stderr)));
       }, timeoutMs);
+
+      const onAbort = (): void => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        child.kill('SIGKILL');
+        reject(new GoIosError(`${commandLabel} was cancelled`, 'CANCELLED', null, commandLabel, parseLogLines(stderr)));
+      };
+      opts.signal?.addEventListener('abort', onAbort, { once: true });
+      const detachAbort = (): void => opts.signal?.removeEventListener('abort', onAbort);
 
       child.on('error', (err: Error) => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
+        detachAbort();
         const code: GoIosErrorCode = (err as NodeJS.ErrnoException).code === 'ENOENT' ? 'BINARY_MISSING' : 'UNKNOWN';
         reject(new GoIosError(`failed to run ios: ${err.message}`, code, null, commandLabel));
       });
@@ -186,6 +204,7 @@ export class GoIosClient {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
+        detachAbort();
         const logs = parseLogLines(stderr);
         const exitCode = code ?? -1;
         const errorLogs = logs.filter((l) => l.level === 'ERROR');
@@ -301,8 +320,8 @@ export class GoIosClient {
   }
 
   /** Download (cached under `baseDir`) and mount the developer disk image. */
-  async mountDeveloperImage(udid: string, baseDir: string): Promise<void> {
-    await this.run(['image', 'auto', `--basedir=${baseDir}`], { udid, timeoutMs: 10 * 60_000 });
+  async mountDeveloperImage(udid: string, baseDir: string, signal?: AbortSignal): Promise<void> {
+    await this.run(['image', 'auto', `--basedir=${baseDir}`], { udid, timeoutMs: 10 * 60_000, signal });
   }
 
   /** Raw `image list` output; the shape is not documented, so callers only test for non-empty. */

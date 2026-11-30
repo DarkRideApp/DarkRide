@@ -3524,11 +3524,32 @@ class AuthManager {
     });
 
     describe('with an iOS device manager', () => {
-      const iosRegistry = (screenshotWithFallback: any) => {
+      const iosRegistry = (screenshotWithFallback: any, isOnline: (id: string) => boolean = () => true) => {
         const r = new AiToolRegistry();
-        registerAllTools(r, db as any, { deviceManager: fakeDeviceManagerRef as any, iosDeviceManager: { screenshotWithFallback } });
+        registerAllTools(r, db as any, { deviceManager: fakeDeviceManagerRef as any, iosDeviceManager: { isOnline, screenshotWithFallback } });
         return r;
       };
+
+      // DeviceManager never puts iOS UDIDs in its online set (the iOS manager
+      // owns them), so its status always says offline for an iPhone. The tool
+      // must ask the iOS manager instead.
+      it('takes the screenshot when DeviceManager says offline but the iOS manager says online', async () => {
+        fakeDeviceManagerRef.getDeviceStatus.mockResolvedValue({ isOnline: false, platform: 'ios' });
+        const shot = vi.fn().mockResolvedValue({ image: 'UE5H', format: 'png' });
+
+        const result = await iosRegistry(shot).executeTool('capture_screenshot', { deviceId: 'udid-1' });
+
+        expect(result).toEqual({ _mcpImage: true, data: 'UE5H', mimeType: 'image/png' });
+      });
+
+      it('refuses when the iOS manager says the device is offline', async () => {
+        fakeDeviceManagerRef.getDeviceStatus.mockResolvedValue({ isOnline: false, platform: 'ios' });
+        const shot = vi.fn();
+
+        await expect(iosRegistry(shot, () => false).executeTool('capture_screenshot', { deviceId: 'udid-1' }))
+          .rejects.toThrow(/offline/);
+        expect(shot).not.toHaveBeenCalled();
+      });
 
       it('returns the iOS screenshot as an _mcpImage and never touches adb', async () => {
         fakeDeviceManagerRef.getDeviceStatus.mockResolvedValue({ isOnline: true, platform: 'ios' });

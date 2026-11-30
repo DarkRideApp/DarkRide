@@ -248,6 +248,117 @@ describe('device-stream-started', () => {
     ws2.emit('close');
     vi.clearAllTimers();
   });
+
+  // WebDriverAgent taps in points; screenshots are in pixels (2x or 3x on
+  // Retina). The viewer scales clicks into whatever screen size the started
+  // message reports, so it must be the point size or every tap misses.
+  it('iOS streams report the WebDriverAgent window size in points, on start and restart', async () => {
+    vi.useFakeTimers();
+    clearWebsocketHandlers();
+    const ios: any = {
+      isOnline: () => true,
+      wdaStatus: async () => ({ running: false }),
+      launchWda: vi.fn(async () => ({ success: true })),
+      wdaWindowSize: vi.fn(async () => ({ width: 393, height: 852 })),
+      wdaTap: vi.fn(async () => ({ success: true })),
+      screenshotWithFallback: async () => ({ image: null }),
+    };
+    fakeDm.getDeviceStatus = async () => ({ platform: 'ios' });
+    registerLiveStreamEndpoints(fakeDm, ios);
+
+    const ws = fakeWs();
+    await handler('device-stream-start')({ deviceId: 'ios-pt', viewerId: 'v1' }, ws);
+    expect(ws.ofType('device-stream-started')[0]).toMatchObject({ screenWidth: 393, screenHeight: 852 });
+
+    expect(ios.launchWda).toHaveBeenCalledWith('ios-pt', { waitMs: 10_000 });
+
+    // Taps arrive in the reported (point) space and go to WDA unchanged.
+    await handler('device-touch')({ deviceId: 'ios-pt', eventType: 'down', x: 196, y: 426 }, ws);
+    expect(ios.wdaTap).toHaveBeenCalledWith('ios-pt', 196, 426);
+
+    const ws2 = fakeWs();
+    await handler('device-stream-restart')({ deviceId: 'ios-pt', viewerId: 'v2' }, ws2);
+    expect(ws2.ofType('device-stream-started')[0]).toMatchObject({ screenWidth: 393, screenHeight: 852 });
+    ws.emit('close');
+    ws2.emit('close');
+    vi.clearAllTimers();
+  });
+
+  it('iOS live view: reports each distinct capture error once, and stops after 10 failures in a row', async () => {
+    vi.useFakeTimers();
+    clearWebsocketHandlers();
+    const ios: any = {
+      isOnline: () => true,
+      wdaStatus: async () => ({ running: false }),
+      launchWda: async () => { throw new Error('not installed'); },
+      wdaWindowSize: async () => { throw new Error('not running'); },
+      screenshotWithFallback: vi.fn(async () => { throw new Error('Developer Mode is off'); }),
+    };
+    fakeDm.getDeviceStatus = async () => ({ platform: 'ios' });
+    registerLiveStreamEndpoints(fakeDm, ios);
+    const ws = fakeWs();
+    await handler('device-stream-start')({ deviceId: 'ios-fail', viewerId: 'v1' }, ws);
+
+    await vi.advanceTimersByTimeAsync(200 * 5);
+    expect(ws.ofType('error')).toEqual([{ type: 'error', error: 'Screen capture failed: Developer Mode is off' }]);
+    expect(hasActiveViewers('ios-fail')).toBe(true);
+
+    await vi.advanceTimersByTimeAsync(200 * 10);
+    expect(ws.ofType('error').map((m: any) => m.error)).toEqual([
+      'Screen capture failed: Developer Mode is off',
+      'Screen capture keeps failing — stream stopped.',
+    ]);
+    expect(hasActiveViewers('ios-fail')).toBe(false);
+    const calls = ios.screenshotWithFallback.mock.calls.length;
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(ios.screenshotWithFallback.mock.calls.length).toBe(calls);
+    vi.clearAllTimers();
+  });
+
+  it('iOS live view: a successful frame resets the failure count', async () => {
+    vi.useFakeTimers();
+    clearWebsocketHandlers();
+    let n = 0;
+    const ios: any = {
+      isOnline: () => true,
+      wdaStatus: async () => ({ running: false }),
+      launchWda: async () => { throw new Error('not installed'); },
+      wdaWindowSize: async () => { throw new Error('not running'); },
+      // fail 9 times, succeed once, repeat
+      screenshotWithFallback: vi.fn(async () => {
+        if (++n % 10 === 0) return { image: 'UE5H', format: 'png' };
+        throw new Error('slow device');
+      }),
+    };
+    fakeDm.getDeviceStatus = async () => ({ platform: 'ios' });
+    registerLiveStreamEndpoints(fakeDm, ios);
+    const ws = fakeWs();
+    await handler('device-stream-start')({ deviceId: 'ios-flaky', viewerId: 'v1' }, ws);
+    await vi.advanceTimersByTimeAsync(200 * 35);
+    expect(hasActiveViewers('ios-flaky')).toBe(true);
+    expect(ws.ofType('device-frame').length).toBeGreaterThanOrEqual(3);
+    ws.emit('close');
+    vi.clearAllTimers();
+  });
+
+  it('iOS streams report no screen size when WebDriverAgent is not running (read-only view)', async () => {
+    vi.useFakeTimers();
+    clearWebsocketHandlers();
+    const ios: any = {
+      isOnline: () => true,
+      wdaStatus: async () => ({ running: false }),
+      launchWda: async () => { throw new Error('not installed'); },
+      wdaWindowSize: vi.fn(async () => { throw new Error('WebDriverAgent is not running'); }),
+      screenshotWithFallback: async () => ({ image: null }),
+    };
+    fakeDm.getDeviceStatus = async () => ({ platform: 'ios' });
+    registerLiveStreamEndpoints(fakeDm, ios);
+    const ws = fakeWs();
+    await handler('device-stream-start')({ deviceId: 'ios-ro', viewerId: 'v1' }, ws);
+    expect(ws.ofType('device-stream-started')[0]).toMatchObject({ screenWidth: 0, screenHeight: 0 });
+    ws.emit('close');
+    vi.clearAllTimers();
+  });
 });
 
 // ---- device-input -----------------------------------------------------------

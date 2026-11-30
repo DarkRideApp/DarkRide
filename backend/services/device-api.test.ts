@@ -1622,6 +1622,33 @@ describe('DeviceAPIImpl', () => {
       expect(mockFetch).not.toHaveBeenCalled();
     });
 
+    it('click is a single execution-log entry (no extra getDOM entry)', async () => {
+      await iosApi.click({ text: 'Sign in' });
+      expect(iosApi.getExecutionLog().map((e: any) => e.method)).toEqual(['click']);
+    });
+
+    it('click waits up to its timeout for the element to appear', async () => {
+      const empty = { ...dom, children: [] };
+      ios.wdaDomParsed.mockResolvedValueOnce(empty).mockResolvedValueOnce(empty).mockResolvedValue(dom);
+      await iosApi.click({ text: 'Sign in' }, 5000);
+      expect(ios.wdaTap).toHaveBeenCalledWith(UDID, 60, 40);
+      // later reads bypass the manager's short DOM cache
+      expect(ios.wdaDomParsed).toHaveBeenLastCalledWith(UDID, true);
+    });
+
+    it('click without a timeout does not wait for a missing element', async () => {
+      const empty = { ...dom, children: [] };
+      ios.wdaDomParsed.mockResolvedValue(empty);
+      const err = await iosApi.click({ text: 'Sign in' }).catch((e) => e);
+      expect(err.message).toBe('Element not found');
+      expect(ios.wdaDomParsed).toHaveBeenCalledTimes(1);
+    });
+
+    it('surfaces a WebDriverAgent failure instead of "Element not found"', async () => {
+      ios.wdaDomParsed.mockRejectedValue(new Error('WebDriverAgent is not running for this device'));
+      await expect(iosApi.click({ text: 'Sign in' })).rejects.toThrow(/WebDriverAgent is not running/);
+    });
+
     it('click taps the centre of the matched element', async () => {
       await iosApi.click({ text: 'Sign in' });
       expect(ios.wdaTap).toHaveBeenCalledWith(UDID, 60, 40);

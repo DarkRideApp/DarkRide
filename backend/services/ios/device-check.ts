@@ -1,0 +1,271 @@
+/**
+ * A one-shot check of the go-ios integration against a real iPhone, for the
+ * parts that need no Apple signing identity. It runs each command DarkRide
+ * relies on, times it, checks the output has the shape the code assumes
+ * (several shapes were read from go-ios source, never from a device), and
+ * saves the raw output so it can become a test fixture.
+ *
+ * Saved output is redacted: serial numbers, phone numbers, MAC addresses and
+ * similar identifiers are replaced, so the files are safe to commit. Read
+ * them before committing anyway.
+ *
+ * Entry point: scripts/ios-device-check.ts.
+ */
+import type { GoIosClient } from './go-ios-client';
+import { GoIosError, remedyFor } from './go-ios-errors';
+import { normalizeTunnel } from './ios-tunnel-supervisor';
+
+export interface CheckStep {
+  name: string;
+  ok: boolean;
+  /** Skipped steps are neither passes nor failures (e.g. tunnel on iOS < 17.4). */
+  skipped?: boolean;
+  ms: number;
+  detail: string;
+  /** Files written for this step, relative to the output directory. */
+  files: string[];
+}
+
+export interface CheckIo {
+  writeFile(relPath: string, data: string | Buffer): void;
+  now(): number;
+  sleep(ms: number): Promise<void>;
+  fetchJson(url: string): Promise<unknown>;
+}
+
+export interface CheckOptions {
+  udid?: string;
+  /** Mount the developer image when it is missing (downloads it the first time). */
+  mount?: boolean;
+  /** Where the developer image is cached when mounting. */
+  imageDir?: string;
+  /** Bundle id launched and killed to check app control. */
+  launchBundleId?: string;
+  /** How long to collect os_trace entries. */
+  ostraceMs?: number;
+}
+
+/** Lockdown and other keys whose values identify a device or its owner. */
+const SENSITIVE_KEYS = new Set([
+  'SerialNumber', 'UniqueDeviceID', 'UniqueChipID', 'DieID', 'ChipID', 'PhoneNumber', 'InternationalMobileEquipmentIdentity',
+  'InternationalMobileEquipmentIdentity2', 'MobileEquipmentIdentifier', 'IntegratedCircuitCardIdentity', 'InternationalMobileSubscriberIdentity',
+  'WiFiAddress', 'BluetoothAddress', 'EthernetAddress', 'DeviceName', 'Udid', 'udid', 'UDID', 'MLBSerialNumber', 'ProductionSOC',
+  'HostAttached', 'ProposalTicket', 'DeviceCertificate', 'DevicePublicKey', 'EscrowBag', 'ActivationPublicKey', 'BasebandSerialNumber',
+]);
+
+/** Replace identifying values (recursively) and any occurrence of the UDID. */
+export function redact(value: unknown, udid: string): unknown {
+  if (Array.isArray(value)) return value.map((v) => redact(v, udid));
+  if (value && typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      out[k] = SENSITIVE_KEYS.has(k) ? '<redacted>' : redact(v, udid);
+    }
+    return out;
+  }
+  if (typeof value === 'string' && udid && value.includes(udid)) return value.split(udid).join('<udid>');
+  return value;
+}
+
+function redactText(text: string, udid: string): string {
+  return udid ? text.split(udid).join('<udid>') : text;
+}
+
+/** Keys the manager reads, per command. Missing ones mean the code's assumption is wrong. */
+export function missingKeys(obj: unknown, keys: string[]): string[] {
+  if (!obj || typeof obj !== 'object') return keys;
+  return keys.filter((k) => !(k in (obj as Record<string, unknown>)));
+}
+
+function describe(err: unknown): string {
+  if (err instanceof GoIosError) {
+    const hint = remedyFor(err.code);
+    return `${err.code}: ${err.message}${hint ? ` (${hint})` : ''}`;
+  }
+  return err instanceof Error ? err.message : String(err);
+}
+
+function needsTunnel(version: string | null): boolean {
+  const m = /^(\d+)(?:\.(\d+))?/.exec(version ?? '');
+  if (!m) return false;
+  const major = Number(m[1]);
+  const minor = Number(m[2] ?? 0);
+  return major > 17 || (major === 17 && minor >= 4);
+}
+
+export async function runDeviceCheck(client: GoIosClient, io: CheckIo, opts: CheckOptions = {}): Promise<CheckStep[]> {
+  const steps: CheckStep[] = [];
+  let udid = opts.udid ?? '';
+
+  /** Run one step; `fn` returns a detail line, or throws. A thrown 'SKIP:' message marks it skipped. */
+  const step = async (name: string, fn: (files: string[]) => Promise<string>): Promise<boolean> => {
+    const files: string[] = [];
+    const t0 = io.now();
+    try {
+      const detail = await fn(files);
+      steps.push({ name, ok: true, ms: io.now() - t0, detail, files });
+      return true;
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      if (message.startsWith('SKIP:')) {
+        steps.push({ name, ok: true, skipped: true, ms: io.now() - t0, detail: message.slice(5).trim(), files });
+        return true;
+      }
+      steps.push({ name, ok: false, ms: io.now() - t0, detail: describe(err), files });
+      return false;
+    }
+  };
+
+  const save = (files: string[], rel: string, data: unknown): void => {
+    const body = typeof data === 'string' ? redactText(data, udid) : JSON.stringify(redact(data, udid), null, 2) + '\n';
+    io.writeFile(rel, body);
+    files.push(rel);
+  };
+
+  const shapeCheck = (obj: unknown, keys: string[]): string => {
+    const missing = missingKeys(obj, keys);
+    if (missing.length) throw new Error(`output is missing keys the code reads: ${missing.join(', ')}`);
+    return `has ${keys.join(', ')}`;
+  };
+
+  await step('go-ios version', async (files) => {
+    const r = await client.run(['version']);
+    save(files, 'version.json', r.stdout.trim());
+    return r.stdout.trim();
+  });
+
+  const listed = await step('list devices', async (files) => {
+    const udids = await client.listUdids();
+    if (udids.length === 0) throw new Error('no device attached: plug it in, unlock it and tap Trust');
+    if (!udid) udid = udids[0];
+    else if (!udids.includes(udid)) throw new Error(`device ${udid} is not attached (attached: ${udids.length})`);
+    save(files, 'list.json', { deviceList: udids });
+    return `${udids.length} device(s); using <udid>`;
+  });
+  if (!listed) return steps;
+
+  let version: string | null = null;
+  const paired = await step('lockdown get (pairing, device details)', async (files) => {
+    const v = await client.lockdownValues(udid);
+    save(files, 'lockdown.json', v);
+    version = typeof v.ProductVersion === 'string' ? v.ProductVersion : null;
+    return `iOS ${version ?? '?'}, ${String(v.ProductType ?? '?')}; ${shapeCheck(v, ['ProductType', 'ProductVersion', 'DeviceName', 'BuildVersion'])}`;
+  });
+  if (!paired) return steps;
+
+  await step('battery', async (files) => {
+    const b = await client.batteryValues(udid);
+    save(files, 'battery.json', b);
+    return `${String(b.BatteryCurrentCapacity)}%; ${shapeCheck(b, ['BatteryCurrentCapacity', 'BatteryIsCharging'])}`;
+  });
+
+  await step('developer mode', async (files) => {
+    const r = await client.run(['devmode', 'get'], { udid });
+    save(files, 'devmode.json', r.stdout.trim());
+    const parsed = JSON.parse(r.stdout);
+    shapeCheck(parsed, ['DeveloperModeEnabled']);
+    if (parsed.DeveloperModeEnabled !== true) throw new Error('Developer Mode is off: Settings → Privacy & Security → Developer Mode');
+    return 'on';
+  });
+
+  await step('tunnel agent (iOS 17.4+)', async (files) => {
+    if (!needsTunnel(version)) throw new Error(`SKIP: iOS ${version ?? '?'} does not use the userspace tunnel`);
+    const url = `http://${client.agentHost}:${client.agentPort}/tunnels`;
+    for (let i = 0; i < 30; i++) {
+      const raw = await io.fetchJson(url).catch(() => null);
+      if (Array.isArray(raw)) {
+        const mine = raw.map(normalizeTunnel).find((t) => t?.udid === udid);
+        if (mine) {
+          save(files, 'tunnels.json', raw);
+          if (!mine.address || !mine.rsdPort) throw new Error('tunnel entry found but address/rsdPort did not parse; check tunnels.json field names');
+          return `up (userspace=${mine.userspace})`;
+        }
+      }
+      await io.sleep(1000);
+    }
+    throw new Error(`no tunnel for this device after 30s at ${url}; is the agent running (the script starts one)?`);
+  });
+
+  let imageMounted = false;
+  await step('developer image', async (files) => {
+    const r = await client.run(['image', 'list'], { udid });
+    save(files, 'image-list.txt', r.stdout);
+    const text = r.stdout.trim();
+    imageMounted = text !== '' && text !== '[]' && text !== 'null';
+    if (imageMounted) return 'mounted';
+    if (!opts.mount) throw new Error('not mounted; rerun with --mount to mount it (downloads it the first time)');
+    if (!opts.imageDir) throw new Error('not mounted, and no image directory was given to mount into');
+    await client.mountDeveloperImage(udid, opts.imageDir);
+    imageMounted = true;
+    return 'mounted now';
+  });
+
+  await step('apps', async (files) => {
+    const apps = await client.listApps(udid, 'user');
+    save(files, 'apps.json', apps.slice(0, 5));
+    if (apps.length === 0) return 'no user apps installed (nothing to check)';
+    return `${apps.length} user app(s); ${shapeCheck(apps[0], ['CFBundleIdentifier', 'CFBundleShortVersionString', 'CFBundleVersion'])}`;
+  });
+
+  await step('process list', async (files) => {
+    const ps = await client.processes(udid);
+    save(files, 'ps.json', ps.slice(0, 20));
+    if (ps.length === 0) throw new Error('empty process list');
+    return `${ps.length} processes; ${shapeCheck(ps[0], ['Pid', 'Name', 'RealAppName', 'IsApplication'])}`;
+  });
+
+  const bundle = opts.launchBundleId ?? 'com.apple.Preferences';
+  await step(`launch and kill ${bundle}`, async (files) => {
+    const pid = await client.launch(udid, bundle, { killExisting: true });
+    await io.sleep(1500);
+    const killed = await client.kill(udid, bundle);
+    save(files, 'launch.json', { pid, killed });
+    if (pid === null) throw new Error('launched, but no pid in the "process launched" log line; the log shape differs from v1.3.2 source');
+    return `pid ${pid}, killed=${killed}`;
+  });
+
+  await step('screenshot', async (files) => {
+    const png = await client.screenshot(udid);
+    io.writeFile('screenshot.png', png);
+    files.push('screenshot.png');
+    if (png.length < 8 || png.readUInt32BE(0) !== 0x89504e47) throw new Error('output is not a PNG');
+    return `${png.length} bytes, ${png.readUInt32BE(16)}x${png.readUInt32BE(20)} px`;
+  });
+
+  await step('crash reports', async (files) => {
+    const list = await client.listCrashReports(udid);
+    save(files, 'crash-ls.json', list.slice(0, 20));
+    return `${list.length} report(s)`;
+  });
+
+  await step('device log (os_trace)', async (files) => {
+    const entries: unknown[] = [];
+    const proc = await client.streamOsTrace(udid, { onEntry: (e) => { if (entries.length < 50) entries.push(e); } });
+    await io.sleep(opts.ostraceMs ?? 5000);
+    proc.kill();
+    const ended = await proc.exited;
+    save(files, 'ostrace.json', entries);
+    if (entries.length === 0) throw new Error(ended.error ? describe(ended.error) : 'no entries in the sample window');
+    return `${entries.length} entries; ${shapeCheck(entries[0], ['pid', 'timestamp', 'levelName', 'message', 'filename'])}`;
+  });
+
+  return steps;
+}
+
+/** Markdown summary written next to the raw outputs. */
+export function formatReport(steps: CheckStep[], meta: { date: string; goIos: string; host: string }): string {
+  const mark = (s: CheckStep) => (s.skipped ? 'skip' : s.ok ? 'pass' : 'FAIL');
+  const lines = [
+    `# iOS device check, ${meta.date}`,
+    '',
+    `Host: ${meta.host}. go-ios: ${meta.goIos}.`,
+    '',
+    '| Step | Result | Time | Detail |',
+    '|---|---|---|---|',
+    ...steps.map((s) => `| ${s.name} | ${mark(s)} | ${s.ms} ms | ${s.detail.replace(/\|/g, '\\|')} |`),
+    '',
+    `${steps.filter((s) => s.ok && !s.skipped).length} passed, ${steps.filter((s) => !s.ok).length} failed, ${steps.filter((s) => s.skipped).length} skipped.`,
+    '',
+  ];
+  return lines.join('\n');
+}

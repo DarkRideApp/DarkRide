@@ -90,12 +90,24 @@ export class DeviceAPIImpl implements DeviceAPI {
   /**
    * iOS has no uiautomator2, so a selector is resolved against the
    * WebDriverAgent accessibility tree and pressed at the centre of its
-   * bounds. `durationMs` turns the press into a long press.
+   * bounds. `durationMs` turns the press into a long press. With `timeoutMs`
+   * the tree is re-read until the element appears or time runs out, as
+   * `click(selector, timeout)` promises. The tree is read straight from the
+   * manager, so a click is one entry in the execution log, not two; and a
+   * WebDriverAgent failure surfaces as itself, not as "Element not found".
    */
-  private iosPressSelector = async (selector: Selector, durationMs?: number): Promise<void> => {
+  private iosPressSelector = async (selector: Selector, durationMs?: number, timeoutMs = 0): Promise<void> => {
     const ios = this.iosOrThrow();
-    const dom = this.cachedDOM ?? await this.getDOM();
-    const match = this.findFirstMatchingNode(dom, selector);
+    const deadline = Date.now() + timeoutMs;
+    let pollInterval = DeviceAPIImpl.POLL_INTERVAL_START_MS;
+    let dom: DOMNode = this.cachedDOM ?? await ios.wdaDomParsed(this.deviceId);
+    let match = this.findFirstMatchingNode(dom, selector);
+    while (!match && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, Math.min(pollInterval, Math.max(0, deadline - Date.now()))));
+      pollInterval = Math.min(pollInterval * 2, DeviceAPIImpl.POLL_INTERVAL_MAX_MS);
+      dom = await ios.wdaDomParsed(this.deviceId, true);
+      match = this.findFirstMatchingNode(dom, selector);
+    }
     if (!match) {
       throw new BridgeError(BridgeErrorCode.ELEMENT_NOT_FOUND, 'Element not found', { selector });
     }
@@ -304,7 +316,7 @@ export class DeviceAPIImpl implements DeviceAPI {
   async click(selector: Selector, timeout?: number): Promise<void> {
     await this.logCall('click', { selector, timeout }, async () => {
       if (this.isIos) {
-        await this.iosPressSelector(selector);
+        await this.iosPressSelector(selector, undefined, timeout);
       } else if (this.atxFree) {
         // ATX-free: skip bridge click, go directly to DOM match + tap
         const match = await this.findDOMMatch(selector);
@@ -349,7 +361,7 @@ export class DeviceAPIImpl implements DeviceAPI {
   async longClick(selector: Selector, duration?: number, timeout?: number): Promise<void> {
     await this.logCall('longClick', { selector, duration, timeout }, async () => {
       if (this.isIos) {
-        await this.iosPressSelector(selector, duration ?? 1000);
+        await this.iosPressSelector(selector, duration ?? 1000, timeout);
       } else if (this.atxFree) {
         const match = await this.findDOMMatch(selector);
         if (match) {
@@ -395,7 +407,7 @@ export class DeviceAPIImpl implements DeviceAPI {
         // iOS: tap the element to focus it, then send the text through WDA's
         // keys endpoint. Unlike uiautomator2's setText this appends rather
         // than replacing the field's existing content.
-        await this.iosPressSelector(selector);
+        await this.iosPressSelector(selector, undefined, timeout);
         await new Promise((r) => setTimeout(r, 300));
         await this.iosOrThrow().wdaTypeText(this.deviceId, text);
       } else if (this.atxFree) {
