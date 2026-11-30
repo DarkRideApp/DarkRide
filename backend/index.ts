@@ -340,6 +340,7 @@ const iosDeviceManager = new IosDeviceManager(db);
 // Registered so iOS devices get a device_instances row like every other
 // provider. DeviceManager's Android poller skips this provider's instances.
 providerRegistry.register(createIosDeviceProvider(iosDeviceManager));
+scheduler.setIosDeviceManager(iosDeviceManager);
 const captureManager = new CaptureSessionManager(db, mitmproxyManager, deviceManager, runner, trafficHookRegistry);
 captureManager.setIosDeviceManager(iosDeviceManager);
 captureManager.setCaptureModeRegistry(captureModeRegistry);

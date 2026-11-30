@@ -10,10 +10,13 @@
  * Developer Mode. On Linux, usbmuxd must be running. Stop the DarkRide server
  * first, or this script adopts the tunnel agent the server started.
  *
- * It writes report.md plus the raw (redacted) output of each command to the
- * output directory, default ./ios-device-check-<timestamp>. Those files are
- * the fixtures the unit tests should be built from. Read them before
- * committing any.
+ * It writes to the output directory (default <data root>/ios-device-check-<timestamp>):
+ *   report.md    pass/fail per step
+ *   fixtures/    shape-only JSON (keys and types, no values) to build unit tests from
+ *   raw/         the real output with identifiers redacted; still personal (apps,
+ *                processes, log lines, a screenshot). Never commit it.
+ * go-ios's pair records and the developer image stay in the data root, where
+ * the server keeps them, not in the output directory.
  */
 import { mkdirSync, writeFileSync } from 'fs';
 import { platform, release } from 'os';
@@ -22,13 +25,14 @@ import { GoIosClient, DEFAULT_AGENT_HOST, DEFAULT_AGENT_PORT } from '../backend/
 import { resolveGoIosBinary, GO_IOS_VERSION } from '../backend/services/ios/go-ios-binary';
 import { IosTunnelSupervisor } from '../backend/services/ios/ios-tunnel-supervisor';
 import { runDeviceCheck, formatReport } from '../backend/services/ios/device-check';
+import { getDataRoot } from '../backend/config/paths';
 
 const USAGE = 'Usage: npx tsx scripts/ios-device-check.ts [--udid <udid>] [--mount] [--out <dir>] [--bundle <id>]';
 
 export interface Args { udid?: string; mount: boolean; out: string; bundle?: string }
 
-export function parseArgs(argv: string[], now: Date): Args {
-  const args: Args = { mount: false, out: `ios-device-check-${now.toISOString().replace(/[:.]/g, '-')}` };
+export function parseArgs(argv: string[], now: Date, dataRoot: string): Args {
+  const args: Args = { mount: false, out: path.join(dataRoot, `ios-device-check-${now.toISOString().replace(/[:.]/g, '-')}`) };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     const value = (): string => {
@@ -47,17 +51,20 @@ export function parseArgs(argv: string[], now: Date): Args {
 }
 
 async function main(): Promise<number> {
-  const args = parseArgs(process.argv.slice(2), new Date());
+  const args = parseArgs(process.argv.slice(2), new Date(), getDataRoot());
   const out = path.resolve(args.out);
-  mkdirSync(out, { recursive: true });
+  mkdirSync(path.join(out, 'raw'), { recursive: true });
+  mkdirSync(path.join(out, 'fixtures'), { recursive: true });
+  const iosDir = path.join(getDataRoot(), 'ios');
 
   const client = new GoIosClient({
     binary: () => resolveGoIosBinary(),
     agentHost: process.env.GO_IOS_AGENT_HOST || DEFAULT_AGENT_HOST,
     agentPort: Number(process.env.GO_IOS_AGENT_PORT) || DEFAULT_AGENT_PORT,
-    scratchDir: out,
+    scratchDir: path.join(out, 'raw'),
   });
-  const tunnel = new IosTunnelSupervisor(client, { dir: path.join(out, 'tunnel') });
+  // Same places the server uses: pair records are host keys and must not land in the output.
+  const tunnel = new IosTunnelSupervisor(client, { dir: path.join(iosDir, 'tunnel') });
   // Harmless on iOS < 17.4; the check skips the tunnel step there.
   await tunnel.ensureRunning().catch((err) => console.error(`tunnel agent: ${err?.message ?? err}`));
 
@@ -67,7 +74,7 @@ async function main(): Promise<number> {
       now: () => Date.now(),
       sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
       fetchJson: async (url) => (await fetch(url, { signal: AbortSignal.timeout(2000) })).json(),
-    }, { udid: args.udid, mount: args.mount, imageDir: path.join(out, 'devimages'), launchBundleId: args.bundle });
+    }, { udid: args.udid, mount: args.mount, imageDir: path.join(iosDir, 'devimages'), launchBundleId: args.bundle });
 
     const report = formatReport(steps, {
       date: new Date().toISOString(),
@@ -76,7 +83,7 @@ async function main(): Promise<number> {
     });
     writeFileSync(path.join(out, 'report.md'), report);
     console.log(report);
-    console.log(`Raw output: ${out}`);
+    console.log(`Output: ${out} (fixtures/ is shape-only; raw/ is personal, never commit it)`);
     return steps.some((s) => !s.ok) ? 1 : 0;
   } finally {
     await tunnel.stop();

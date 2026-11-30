@@ -3,11 +3,14 @@
  * parts that need no Apple signing identity. It runs each command DarkRide
  * relies on, times it, checks the output has the shape the code assumes
  * (several shapes were read from go-ios source, never from a device), and
- * saves the raw output so it can become a test fixture.
+ * saves what it saw in two forms:
  *
- * Saved output is redacted: serial numbers, phone numbers, MAC addresses and
- * similar identifiers are replaced, so the files are safe to commit. Read
- * them before committing anyway.
+ * - `fixtures/<name>.json`: the shape only. Every key is kept and every value
+ *   is replaced by a placeholder of its type, so it carries nothing from the
+ *   phone. This is what unit tests should be built from.
+ * - `raw/<name>`: the output itself, with known identifiers (serial, phone
+ *   number, MAC addresses, UDID…) replaced. It still holds personal data (app
+ *   list, process list, log lines, a screenshot) and is never to be committed.
  *
  * Entry point: scripts/ios-device-check.ts.
  */
@@ -22,7 +25,7 @@ export interface CheckStep {
   skipped?: boolean;
   ms: number;
   detail: string;
-  /** Files written for this step, relative to the output directory. */
+  /** Files written for this step, relative to the output directory (raw/ and fixtures/). */
   files: string[];
 }
 
@@ -65,6 +68,25 @@ export function redact(value: unknown, udid: string): unknown {
   }
   if (typeof value === 'string' && udid && value.includes(udid)) return value.split(udid).join('<udid>');
   return value;
+}
+
+/**
+ * Keys and types only: strings become "<string>", numbers 0, booleans false,
+ * nulls stay null. Arrays keep their first three elements (shaped), enough to
+ * show the element shape without carrying a whole app or process list.
+ */
+export function shapeOf(value: unknown): unknown {
+  if (Array.isArray(value)) return value.slice(0, 3).map(shapeOf);
+  if (value === null || value === undefined) return null;
+  if (typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) out[k] = shapeOf(v);
+    return out;
+  }
+  if (typeof value === 'string') return '<string>';
+  if (typeof value === 'number') return 0;
+  if (typeof value === 'boolean') return false;
+  return null;
 }
 
 function redactText(text: string, udid: string): string {
@@ -116,10 +138,18 @@ export async function runDeviceCheck(client: GoIosClient, io: CheckIo, opts: Che
     }
   };
 
+  /** Raw (redacted) under raw/, and for JSON-shaped output a shape-only copy under fixtures/. */
   const save = (files: string[], rel: string, data: unknown): void => {
     const body = typeof data === 'string' ? redactText(data, udid) : JSON.stringify(redact(data, udid), null, 2) + '\n';
-    io.writeFile(rel, body);
-    files.push(rel);
+    io.writeFile(`raw/${rel}`, body);
+    files.push(`raw/${rel}`);
+    let parsed: unknown = data;
+    if (typeof data === 'string') {
+      try { parsed = JSON.parse(data); } catch { return; }
+    }
+    const fixture = `fixtures/${rel.replace(/\.[a-z]+$/, '')}.json`;
+    io.writeFile(fixture, JSON.stringify(shapeOf(parsed), null, 2) + '\n');
+    files.push(fixture);
   };
 
   const shapeCheck = (obj: unknown, keys: string[]): string => {
@@ -226,8 +256,8 @@ export async function runDeviceCheck(client: GoIosClient, io: CheckIo, opts: Che
 
   await step('screenshot', async (files) => {
     const png = await client.screenshot(udid);
-    io.writeFile('screenshot.png', png);
-    files.push('screenshot.png');
+    io.writeFile('raw/screenshot.png', png);
+    files.push('raw/screenshot.png');
     if (png.length < 8 || png.readUInt32BE(0) !== 0x89504e47) throw new Error('output is not a PNG');
     return `${png.length} bytes, ${png.readUInt32BE(16)}x${png.readUInt32BE(20)} px`;
   });

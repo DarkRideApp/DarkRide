@@ -27,7 +27,24 @@ const SYSLOG_BUFFER_SIZE = 1000;
 const WDA_PORT_START = 9400;
 const WDA_PORT_END = 9499;
 const WDA_START_TIMEOUT_MS = 60_000;
-const DEFAULT_WDA_BUNDLE_ID = 'com.facebook.WebDriverAgentRunner.xctrunner';
+/**
+ * The bundle id `ios ui install wda` gives the WebDriverAgent it installs
+ * (go-ios v1.3.2, cmd_device_ui_install.go). Used when no setting names one
+ * and no runner is found among the installed apps.
+ */
+const DEFAULT_WDA_BUNDLE_ID = 'com.deviceboxhq.goios.WebDriverAgentRunner.xctrunner';
+
+/**
+ * Pick the WebDriverAgent runner from the installed apps. A free Apple ID
+ * cannot use the stock bundle id, so builds carry the user's own prefix
+ * (com.alex.WebDriverAgentRunner.xctrunner); matching the suffix finds them
+ * without a setting. Prefers the `.xctrunner` host app, which is what
+ * `ios ui run wda` launches.
+ */
+export function pickWdaBundleId(apps: Array<Record<string, unknown>>): string | null {
+  const ids = apps.map((a) => String(a.CFBundleIdentifier ?? '')).filter((id) => /WebDriverAgentRunner/i.test(id));
+  return ids.find((id) => /\.xctrunner$/i.test(id)) ?? ids[0] ?? null;
+}
 
 export interface IosDeviceInfo {
   udid: string;
@@ -500,7 +517,7 @@ export class IosDeviceManager {
         up: required ? !!(await this.tunnel.tunnelFor(udid)) : false,
         agent: this.tunnel.state,
       },
-      wda: { running: wda.running, bundleId: this.wdaBundleId(), port: wda.port },
+      wda: { running: wda.running, bundleId: await this.wdaBundleId(udid), port: wda.port },
     };
   }
 
@@ -520,9 +537,18 @@ export class IosDeviceManager {
 
   // ---- WebDriverAgent ------------------------------------------------------
 
-  private wdaBundleId(): string {
+  /** The setting, then IOS_WDA_BUNDLE_ID, then a runner found on the device, then go-ios's default. */
+  private async wdaBundleId(udid: string): Promise<string> {
     const row = this.db.select().from(settings).where(eq(settings.key, 'ios_wda_bundle_id')).all()[0];
-    return row?.value?.trim() || process.env.IOS_WDA_BUNDLE_ID?.trim() || DEFAULT_WDA_BUNDLE_ID;
+    const configured = row?.value?.trim() || process.env.IOS_WDA_BUNDLE_ID?.trim();
+    if (configured) return configured;
+    try {
+      const found = pickWdaBundleId(await this.userAndSystemApps(udid));
+      if (found) return found;
+    } catch {
+      // app list unavailable (not paired, locked): fall back
+    }
+    return DEFAULT_WDA_BUNDLE_ID;
   }
 
   /** Pick a WDA port and hold it until releaseWdaPort. The hold is taken before any await. */
@@ -544,7 +570,8 @@ export class IosDeviceManager {
   async installWda(_udid: string): Promise<{ success: boolean }> {
     throw new Error(
       'Installing WebDriverAgent from DarkRide is not supported yet because it needs an Apple signing identity. '
-      + `Install WebDriverAgent on the device yourself (see docs/ios.md), then set its bundle id in the ios_wda_bundle_id setting if it is not ${DEFAULT_WDA_BUNDLE_ID}.`,
+      + 'Install WebDriverAgent on the device yourself (see docs/ios.md). DarkRide finds an installed runner by its '
+      + 'bundle id (anything containing "WebDriverAgentRunner"); set ios_wda_bundle_id if it has a different name.',
     );
   }
 
@@ -598,7 +625,7 @@ export class IosDeviceManager {
     const cancelled = (): boolean => this.stopped || (this.wdaEpoch.get(udid) ?? 0) !== epoch;
     const cancelError = () => new GoIosError('WebDriverAgent start was cancelled', 'CANCELLED');
 
-    const bundleId = this.wdaBundleId();
+    const bundleId = await this.wdaBundleId(udid);
     const info = await this.getDeviceInfo(udid);
     if (needsTunnel(info.ios_version)) await this.waitForTunnel(udid).catch(() => false);
     if (cancelled()) throw cancelError();
@@ -688,6 +715,7 @@ export class IosDeviceManager {
     return { running: true, port: runtime.port };
   }
 
+  /** The running runner's client, without waiting. For calls polled often (screenshots, window size). */
   private requireWda(udid: string): WdaClient {
     const runtime = this.wda.get(udid);
     if (!runtime) {
@@ -696,31 +724,52 @@ export class IosDeviceManager {
     return runtime.client;
   }
 
+  /**
+   * The runner's client, waiting for a start still in progress. Live view and
+   * automation setup stop waiting for WebDriverAgent after a few seconds and
+   * let the start finish in the background, so a script's first tap can
+   * arrive before it is up; it waits here instead of failing, under the run's
+   * own timeout and cancel.
+   */
+  private async wdaReady(udid: string): Promise<WdaClient> {
+    const runtime = this.wda.get(udid);
+    if (runtime) return runtime.client;
+    const pending = this.wdaStarting.get(udid);
+    if (pending) {
+      try {
+        return (await pending).client;
+      } catch (err: any) {
+        throw new WdaError(`WebDriverAgent could not be started: ${err?.message ?? err}`, 'unreachable');
+      }
+    }
+    return this.requireWda(udid);
+  }
+
   async wdaScreenshot(udid: string): Promise<{ image: string; format: string }> {
     return { image: await this.requireWda(udid).screenshot(), format: 'png' };
   }
 
   async wdaDom(udid: string): Promise<{ source: string; format: string }> {
-    return { source: await this.requireWda(udid).sourceXml(), format: 'xml' };
+    return { source: await (await this.wdaReady(udid)).sourceXml(), format: 'xml' };
   }
 
   async wdaTap(udid: string, x: number, y: number): Promise<{ success: boolean }> {
-    await this.requireWda(udid).tap(x, y);
+    await (await this.wdaReady(udid)).tap(x, y);
     return { success: true };
   }
 
   async wdaLongPress(udid: string, x: number, y: number, durationSec = 1): Promise<{ success: boolean }> {
-    await this.requireWda(udid).longPress(x, y, durationSec);
+    await (await this.wdaReady(udid)).longPress(x, y, durationSec);
     return { success: true };
   }
 
   async wdaSwipe(udid: string, startX: number, startY: number, endX: number, endY: number, duration = 0.3): Promise<{ success: boolean }> {
-    await this.requireWda(udid).swipe(startX, startY, endX, endY, duration);
+    await (await this.wdaReady(udid)).swipe(startX, startY, endX, endY, duration);
     return { success: true };
   }
 
   async wdaTypeText(udid: string, text: string): Promise<{ success: boolean }> {
-    await this.requireWda(udid).typeText(text);
+    await (await this.wdaReady(udid)).typeText(text);
     this.invalidateDomCache(udid);
     return { success: true };
   }
@@ -730,12 +779,12 @@ export class IosDeviceManager {
   }
 
   async wdaPressButton(udid: string, button: string): Promise<{ success: boolean }> {
-    await this.requireWda(udid).pressButton(button);
+    await (await this.wdaReady(udid)).pressButton(button);
     return { success: true };
   }
 
   async wdaActiveAppId(udid: string): Promise<string> {
-    return (await this.requireWda(udid).activeApp()).bundleId;
+    return (await (await this.wdaReady(udid)).activeApp()).bundleId;
   }
 
   /**
@@ -749,7 +798,7 @@ export class IosDeviceManager {
         return cached.dom;
       }
     }
-    const dom = await this.requireWda(udid).domTree();
+    const dom = await (await this.wdaReady(udid)).domTree();
     this.domCache.set(udid, { dom, fetchedAt: Date.now() });
     return dom;
   }
@@ -768,7 +817,7 @@ export class IosDeviceManager {
     enabled: boolean;
     clickable: boolean;
   }> {
-    return this.requireWda(udid).findElement(selector);
+    return (await this.wdaReady(udid)).findElement(selector);
   }
 
   /** Find multiple elements via WDA server-side search. */
@@ -778,13 +827,13 @@ export class IosDeviceManager {
     text: string;
     className: string;
   }>> {
-    return this.requireWda(udid).findElements(selector);
+    return (await this.wdaReady(udid)).findElements(selector);
   }
 
   /** Click an element by WDA element ID. */
   async wdaClickElement(udid: string, elementId: string): Promise<{ success: boolean }> {
     this.invalidateDomCache(udid);
-    await this.requireWda(udid).clickElement(elementId);
+    await (await this.wdaReady(udid)).clickElement(elementId);
     return { success: true };
   }
 
@@ -892,7 +941,7 @@ export class IosDeviceManager {
 
   /** go-ios has no sleep command, so this locks the screen through WebDriverAgent. */
   async sleepDevice(deviceId: string): Promise<{ status: string }> {
-    await this.requireWda(deviceId).lock();
+    await (await this.wdaReady(deviceId)).lock();
     return { status: 'sleeping' };
   }
 

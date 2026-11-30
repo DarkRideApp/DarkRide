@@ -3,7 +3,7 @@ import { eq } from 'drizzle-orm';
 import * as schema from '../db/schema';
 import { createTestDb } from '../test-utils/create-test-db';
 import type { AppDatabase } from '../db/index';
-import { IosDeviceManager, toSyslogEntry } from './ios-device-manager';
+import { IosDeviceManager, toSyslogEntry, pickWdaBundleId } from './ios-device-manager';
 import type { GoIosClient, ManagedProcess, IosOsTraceEntry } from './ios/go-ios-client';
 import type { IosTunnelSupervisor } from './ios/ios-tunnel-supervisor';
 import type { WdaClient } from './ios/wda-client';
@@ -448,13 +448,34 @@ describe('IosDeviceManager', () => {
 
       const args: string[] = client.start.mock.calls[0][0];
       expect(args.slice(0, 3)).toEqual(['ui', 'run', 'wda']);
-      expect(args).toContain('--bundleid=com.facebook.WebDriverAgentRunner.xctrunner');
+      expect(args).toContain('--bundleid=com.deviceboxhq.goios.WebDriverAgentRunner.xctrunner');
       const port = Number(args.find((a) => a.startsWith('--host-port='))!.split('=')[1]);
       expect(port).toBeGreaterThanOrEqual(9400);
       expect(port).toBeLessThanOrEqual(9499);
       expect(client.start.mock.calls[0][1]).toEqual({ udid: UDID });
       expect(result).toEqual({ success: true, port });
       expect(await mgr.wdaStatus(UDID)).toEqual({ running: true, port });
+    });
+
+    // A free Apple ID cannot use the stock bundle id, so the runner carries
+    // the user's own prefix. It is found on the device without a setting.
+    it('finds an installed runner by bundle id when no setting names one', async () => {
+      client.listApps.mockResolvedValue([
+        { CFBundleIdentifier: 'com.example.app' },
+        { CFBundleIdentifier: 'com.alex.WebDriverAgentRunner' },
+        { CFBundleIdentifier: 'com.alex.WebDriverAgentRunner.xctrunner' },
+      ]);
+      client.start.mockResolvedValue(deferredProcess().proc);
+      await mgr.launchWda(UDID);
+      expect(client.start.mock.calls[0][0]).toContain('--bundleid=com.alex.WebDriverAgentRunner.xctrunner');
+    });
+
+    it('the setting wins over a runner found on the device', async () => {
+      db.insert(schema.settings).values({ key: 'ios_wda_bundle_id', value: 'com.example.WDA.xctrunner' }).run();
+      client.listApps.mockResolvedValue([{ CFBundleIdentifier: 'com.alex.WebDriverAgentRunner.xctrunner' }]);
+      client.start.mockResolvedValue(deferredProcess().proc);
+      await mgr.launchWda(UDID);
+      expect(client.start.mock.calls[0][0]).toContain('--bundleid=com.example.WDA.xctrunner');
     });
 
     it('uses the bundle id from the ios_wda_bundle_id setting', async () => {
@@ -488,7 +509,7 @@ describe('IosDeviceManager', () => {
 
       const err = await mgr.launchWda(UDID).catch((e) => e);
 
-      expect(err.message).toContain('com.facebook.WebDriverAgentRunner.xctrunner');
+      expect(err.message).toContain('com.deviceboxhq.goios.WebDriverAgentRunner.xctrunner');
       expect(err.message).toContain('not installed');
       expect(err.message).toContain('docs/ios.md');
       expect(await mgr.wdaStatus(UDID)).toEqual({ running: false });
@@ -632,6 +653,38 @@ describe('IosDeviceManager', () => {
 
         expect((await launch).code).toBe('CANCELLED');
         expect(r.p.kill).toHaveBeenCalled();
+      });
+
+      // A script's first tap can arrive while the start the runner stopped
+      // waiting for is still finishing; it waits for it instead of failing.
+      it('UI calls wait for a start in progress instead of failing "not running"', async () => {
+        const r = slowRunner();
+        void mgr.launchWda(UDID, { waitMs: 50 }).catch(() => {});
+        await new Promise((res) => setTimeout(res, 100));
+        const tap = mgr.wdaTap(UDID, 1, 2);
+        setTimeout(() => r.becomeReachable(), 100);
+        await expect(tap).resolves.toEqual({ success: true });
+        expect(wda.tap).toHaveBeenCalledWith(1, 2);
+      });
+
+      it('UI calls report why when the start they waited for fails', async () => {
+        const p = deferredProcess();
+        client.start.mockResolvedValue(p.proc);
+        wda.isReachable.mockResolvedValue(false);
+        void mgr.launchWda(UDID, { waitMs: 50 }).catch(() => {});
+        await new Promise((res) => setTimeout(res, 100));
+        const tap = mgr.wdaTap(UDID, 1, 2).catch((e) => e);
+        p.finish({ code: 1, error: new GoIosError('not installed', 'NOT_FOUND', 1) });
+        const err = await tap;
+        expect(err).toBeInstanceOf(WdaError);
+        expect(err.message).toMatch(/could not be started.*not installed/);
+      });
+
+      it('window size does not wait for a start in progress (the live view polls it)', async () => {
+        slowRunner();
+        void mgr.launchWda(UDID, { waitMs: 50 }).catch(() => {});
+        await new Promise((res) => setTimeout(res, 100));
+        await expect(mgr.wdaWindowSize(UDID)).rejects.toThrow(/not running/);
       });
 
       it('with waitMs, stops waiting but keeps starting, and a later call picks it up', async () => {
@@ -850,5 +903,14 @@ describe('IosDeviceManager', () => {
       mgr.markIdle(UDID);
       expect(mgr.isBusy(UDID)).toBe(false);
     });
+  });
+});
+
+describe('pickWdaBundleId', () => {
+  it('prefers the .xctrunner host, accepts any prefix, and returns null when none is installed', () => {
+    expect(pickWdaBundleId([{ CFBundleIdentifier: 'a.WebDriverAgentRunner' }, { CFBundleIdentifier: 'a.WebDriverAgentRunner.xctrunner' }]))
+      .toBe('a.WebDriverAgentRunner.xctrunner');
+    expect(pickWdaBundleId([{ CFBundleIdentifier: 'b.webdriveragentrunner' }])).toBe('b.webdriveragentrunner');
+    expect(pickWdaBundleId([{ CFBundleIdentifier: 'com.example' }, {}])).toBeNull();
   });
 });

@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from 'vitest';
-import { runDeviceCheck, redact, missingKeys, formatReport, type CheckIo } from './device-check';
+import { runDeviceCheck, redact, missingKeys, formatReport, shapeOf, type CheckIo } from './device-check';
 import { GoIosError } from './go-ios-errors';
 
 const UDID = '00008110-001122334455667A';
@@ -62,7 +62,25 @@ describe('device check', () => {
     expect(steps.filter((s) => !s.ok)).toEqual([]);
     expect(steps.map((s) => s.name)).toContain('screenshot');
     expect(steps.find((s) => s.name === 'screenshot')!.detail).toContain('1179x2640');
-    expect([...files.keys()]).toEqual(expect.arrayContaining(['lockdown.json', 'battery.json', 'tunnels.json', 'ps.json', 'ostrace.json', 'screenshot.png']));
+    expect([...files.keys()]).toEqual(expect.arrayContaining([
+      'raw/lockdown.json', 'raw/battery.json', 'raw/tunnels.json', 'raw/ps.json', 'raw/ostrace.json', 'raw/screenshot.png',
+      'fixtures/lockdown.json', 'fixtures/battery.json', 'fixtures/tunnels.json', 'fixtures/ps.json', 'fixtures/ostrace.json',
+    ]));
+  });
+
+  // fixtures/ is what may end up in the (public) repo: it must carry the
+  // shape the code depends on and nothing from the phone.
+  it('writes fixtures that keep every key and no value', async () => {
+    const { io, files } = fakeIo();
+    await runDeviceCheck(fakeClient(), io);
+    const lockdown = JSON.parse(String(files.get('fixtures/lockdown.json')));
+    expect(Object.keys(lockdown)).toEqual(expect.arrayContaining(['ProductType', 'ProductVersion', 'SerialNumber', 'PhoneNumber']));
+    expect(new Set(Object.values(lockdown))).toEqual(new Set(['<string>']));
+    expect(JSON.parse(String(files.get('fixtures/battery.json')))).toEqual({ BatteryCurrentCapacity: 0, BatteryIsCharging: false });
+    expect(JSON.parse(String(files.get('fixtures/version.json')))).toEqual({ version: '<string>' });
+    const fixtureText = [...files.entries()].filter(([k]) => k.startsWith('fixtures/')).map(([, v]) => String(v)).join('\n');
+    for (const value of ['iPhone15,2', '17.5.1', 'com.example', 'launchd', 'hi']) expect(fixtureText).not.toContain(value);
+    expect([...files.keys()].filter((k) => k.endsWith('.png'))).toEqual(['raw/screenshot.png']);
   });
 
   // The repo is public and these files are meant to become fixtures.
@@ -136,6 +154,11 @@ describe('device check', () => {
 });
 
 describe('helpers', () => {
+  it('shapeOf keeps keys and types, trims arrays to three, and drops values', () => {
+    expect(shapeOf({ a: 'x', b: 2, c: true, d: null, e: [{ f: 'y' }, 1, 2, 3, 4] }))
+      .toEqual({ a: '<string>', b: 0, c: false, d: null, e: [{ f: '<string>' }, 0, 0] });
+  });
+
   it('redact replaces sensitive keys recursively and the udid anywhere', () => {
     expect(redact({ a: { SerialNumber: 'x', path: `/var/${UDID}/y` }, list: [{ PhoneNumber: '1' }] }, UDID))
       .toEqual({ a: { SerialNumber: '<redacted>', path: '/var/<udid>/y' }, list: [{ PhoneNumber: '<redacted>' }] });

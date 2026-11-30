@@ -391,17 +391,35 @@ export function registerDeviceEndpoints(deviceManager: DeviceManager, db?: AppDa
         return;
       }
 
-      const status = await deviceManager.getDeviceStatus(deviceId);
-      if (!status) {
-        res.status(404).json({ success: false, error: 'Device not found' });
-        return;
+      let imageBuffer: Buffer;
+      if (getDevicePlatform(deviceId) === 'ios') {
+        // DeviceManager never marks iOS devices online; the iOS manager owns them.
+        if (!iosDeviceManager) {
+          res.status(400).json({ success: false, error: 'iOS support not available' });
+          return;
+        }
+        if (!iosDeviceManager.isOnline(deviceId)) {
+          res.status(400).json({ success: false, error: 'Device is offline' });
+          return;
+        }
+        try {
+          imageBuffer = Buffer.from((await iosDeviceManager.screenshotWithFallback(deviceId)).image, 'base64');
+        } catch (err: any) {
+          res.status(400).json({ success: false, error: err.message });
+          return;
+        }
+      } else {
+        const status = await deviceManager.getDeviceStatus(deviceId);
+        if (!status) {
+          res.status(404).json({ success: false, error: 'Device not found' });
+          return;
+        }
+        if (!status.isOnline) {
+          res.status(400).json({ success: false, error: 'Device is offline' });
+          return;
+        }
+        imageBuffer = await deviceManager.takeScreenshot(deviceId);
       }
-      if (!status.isOnline) {
-        res.status(400).json({ success: false, error: 'Device is offline' });
-        return;
-      }
-
-      const imageBuffer = await deviceManager.takeScreenshot(deviceId);
       const base64 = imageBuffer.toString('base64');
 
       const timestamp = Date.now();

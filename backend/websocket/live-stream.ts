@@ -493,8 +493,35 @@ function startIosStream(deviceId: string): IosStream {
     }
   };
 
+  // WebDriverAgent can come up after the viewer was told 0x0 (its start
+  // outlives the live view's wait). Until it does, touches are dropped; every
+  // ~2 s ask again, and once it answers, re-announce the stream with the point
+  // size so viewers scale their clicks correctly.
+  const SIZE_PROBE_EVERY_TICKS = 10;
+  let ticksSinceSizeProbe = 0;
+  let sizeProbe: Promise<void> | null = null;
+  const probeScreenSize = (): void => {
+    if (stream.screenWidth > 0 || sizeProbe || !_iosDeviceManagerRef) return;
+    if (++ticksSinceSizeProbe < SIZE_PROBE_EVERY_TICKS) return;
+    ticksSinceSizeProbe = 0;
+    sizeProbe = _iosDeviceManagerRef.wdaWindowSize(deviceId)
+      .then((size) => {
+        if (!(size.width > 0 && size.height > 0) || activeIosStreams.get(deviceId) !== stream) return;
+        stream.screenWidth = size.width;
+        stream.screenHeight = size.height;
+        log(`WebDriverAgent is up for ${deviceId}: touch input enabled (${size.width}x${size.height} pt)`);
+        for (const [, ws] of stream.viewers) {
+          if (ws.readyState === 1) sendIosStarted(ws, deviceId, size.width, size.height);
+        }
+      })
+      .catch(() => { /* still not running */ })
+      .finally(() => { sizeProbe = null; });
+  };
+
   stream.pollTimer = setInterval(async () => {
-    if (inFlight || !_iosDeviceManagerRef || stream.viewers.size === 0) return;
+    if (!_iosDeviceManagerRef || stream.viewers.size === 0) return;
+    probeScreenSize();
+    if (inFlight) return;
     inFlight = true;
     try {
       const { image } = await _iosDeviceManagerRef.screenshotWithFallback(deviceId);
@@ -2389,9 +2416,11 @@ export function registerLiveStreamEndpoints(deviceManager: DeviceManager, iosDev
 
     deviceManager.recordInteraction(deviceId);
 
-    // iOS: route touch through WDA (or drop if WDA unavailable)
+    // iOS: route touch through WDA. Dropped until the stream knows the screen
+    // size in points (WebDriverAgent up): without it the click is in pixels.
     if (isIosDevice(deviceId)) {
-      if (activeIosStreams.has(deviceId) && iosDeviceManager && eventType === 'down') {
+      const iosStream = activeIosStreams.get(deviceId);
+      if (iosStream && iosStream.screenWidth > 0 && iosDeviceManager && eventType === 'down') {
         try {
           await iosDeviceManager.wdaTap(deviceId, x, y);
         } catch (err: any) {
@@ -2449,9 +2478,14 @@ export function registerLiveStreamEndpoints(deviceManager: DeviceManager, iosDev
     deviceManager.recordInteraction(deviceId);
     const duration = durationMs ?? 300;
 
-    // iOS: route swipe through WDA (or drop if WDA unavailable)
+    // iOS: route swipe through WDA; refused until WebDriverAgent is up (see device-touch).
     if (isIosDevice(deviceId)) {
-      if (activeIosStreams.has(deviceId) && iosDeviceManager) {
+      const iosStream = activeIosStreams.get(deviceId);
+      if (iosStream && iosStream.screenWidth === 0) {
+        socket.send(JSON.stringify({ type: 'error', error: 'Touch input needs WebDriverAgent, which is not running on this device' }));
+        return;
+      }
+      if (iosStream && iosDeviceManager) {
         try {
           await iosDeviceManager.wdaSwipe(deviceId, startX, startY, endX, endY, duration / 1000);
           socket.send(JSON.stringify({ type: 'device-swipe-done', deviceId }));

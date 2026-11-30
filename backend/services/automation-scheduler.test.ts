@@ -440,6 +440,52 @@ describe('AutomationScheduler', () => {
     });
   });
 
+  // iOS rows share the devices table, but DeviceManager never marks them
+  // online, so asking it alone made every iPhone "offline" to the scheduler:
+  // scheduled automations never ran on iOS and the queue said "all devices offline".
+  describe('iOS devices', () => {
+    function insertAutomation(): number {
+      db.insert(schema.automations).values({ name: 'iOS', code: 'code', passcode: 'pass', createdAt: new Date(), updatedAt: new Date() }).run();
+      const rows = db.select().from(schema.automations).all();
+      return rows[rows.length - 1].id;
+    }
+    const androidDm = () => ({ isOnline: vi.fn(() => false), isBusy: vi.fn(() => false) });
+
+    it('runs a scheduled automation on an online iPhone, asking the iOS manager', async () => {
+      db.insert(schema.devices).values({ id: 'IPHONE1', platform: 'ios' }).run();
+      const s = new AutomationScheduler(db, runner, androidDm() as any);
+      const ios = { isOnline: vi.fn(() => true), isBusy: vi.fn(() => false) };
+      s.setIosDeviceManager(ios);
+      const mockRun = vi.spyOn(runner, 'runAutomation').mockResolvedValue({ sessionId: 1, success: true });
+
+      s.enqueue(insertAutomation(), 'schedule');
+      await new Promise((r) => setTimeout(r, 50));
+
+      expect(mockRun).toHaveBeenCalledWith(expect.any(Number), 'IPHONE1', 'schedule');
+      expect(ios.isOnline).toHaveBeenCalledWith('IPHONE1');
+      expect(s.getQueueStatus().devices).toEqual([{ id: 'IPHONE1', online: true, busy: false }]);
+    });
+
+    it('skips an iPhone the iOS manager says is busy', async () => {
+      db.insert(schema.devices).values({ id: 'IPHONE1', platform: 'ios' }).run();
+      const s = new AutomationScheduler(db, runner, androidDm() as any);
+      s.setIosDeviceManager({ isOnline: () => true, isBusy: () => true });
+      const mockRun = vi.spyOn(runner, 'runAutomation').mockResolvedValue({ sessionId: 1, success: true });
+
+      s.enqueue(insertAutomation(), 'schedule');
+      await new Promise((r) => setTimeout(r, 50));
+
+      expect(mockRun).not.toHaveBeenCalled();
+      expect(s.getQueueStatus().queue[0].reason).toBe('all online devices busy');
+    });
+
+    it('treats an iPhone as offline when no iOS manager is wired', () => {
+      db.insert(schema.devices).values({ id: 'IPHONE1', platform: 'ios' }).run();
+      const s = new AutomationScheduler(db, runner, androidDm() as any);
+      expect(s.getQueueStatus().devices).toEqual([{ id: 'IPHONE1', online: false, busy: false }]);
+    });
+  });
+
   describe('findAvailableDevice with device filter', () => {
     function insertAutomationWithFilter(name: string, deviceFilter: string | null): number {
       const now = Date.now();

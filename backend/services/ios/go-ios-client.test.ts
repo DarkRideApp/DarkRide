@@ -77,6 +77,8 @@ describe('log parsing', () => {
     expect(classifyError('The app could not be launched because the Untrusted Developer has not been trusted')).toBe('DEVELOPER_NOT_TRUSTED');
     expect(classifyError("profile has not been explicitly trusted by the user")).toBe('DEVELOPER_NOT_TRUSTED');
     expect(classifyError('trusted certificate store updated')).toBe('UNKNOWN');
+    // go-ios's own tunnel messages name the "untrusted" tunnel service; that is not a developer-trust problem.
+    expect(classifyError('could not connect to com.apple.internal.dt.coredevice.untrusted.tunnelservice')).not.toBe('DEVELOPER_NOT_TRUSTED');
     expect(classifyError('something else entirely')).toBe('UNKNOWN');
   });
 });

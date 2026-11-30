@@ -284,6 +284,53 @@ describe('device-stream-started', () => {
     vi.clearAllTimers();
   });
 
+  // WebDriverAgent's start outlives the live view's 10 s wait, so it can come
+  // up after the viewer was told 0x0. Touches in that window would be pixel
+  // coordinates sent to a points API, so they are dropped; once it answers,
+  // viewers get the point size and touch works.
+  it('iOS live view: drops touches until WebDriverAgent is up, then announces the point size', async () => {
+    vi.useFakeTimers();
+    clearWebsocketHandlers();
+    let up = false;
+    const ios: any = {
+      isOnline: () => true,
+      wdaStatus: async () => ({ running: false }),
+      launchWda: async () => { throw new Error('still starting'); },
+      wdaWindowSize: vi.fn(async () => { if (!up) throw new Error('not running'); return { width: 393, height: 852 }; }),
+      wdaTap: vi.fn(async () => ({ success: true })),
+      wdaSwipe: vi.fn(async () => ({ success: true })),
+      screenshotWithFallback: async () => ({ image: 'UE5H', format: 'png' }),
+    };
+    fakeDm.getDeviceStatus = async () => ({ platform: 'ios' });
+    registerLiveStreamEndpoints(fakeDm, ios);
+    const ws = fakeWs();
+    await handler('device-stream-start')({ deviceId: 'ios-late', viewerId: 'v1' }, ws);
+    expect(ws.ofType('device-stream-started')).toHaveLength(1);
+    expect(ws.ofType('device-stream-started')[0]).toMatchObject({ screenWidth: 0, screenHeight: 0 });
+
+    await handler('device-touch')({ deviceId: 'ios-late', eventType: 'down', x: 600, y: 1200 }, ws);
+    expect(ios.wdaTap).not.toHaveBeenCalled();
+    await handler('device-swipe')({ deviceId: 'ios-late', startX: 1, startY: 2, endX: 3, endY: 4 }, ws);
+    expect(ios.wdaSwipe).not.toHaveBeenCalled();
+    expect(ws.ofType('error').at(-1).error).toMatch(/needs WebDriverAgent/);
+
+    up = true;
+    await vi.advanceTimersByTimeAsync(200 * 11);
+    const started = ws.ofType('device-stream-started');
+    expect(started).toHaveLength(2);
+    expect(started[1]).toMatchObject({ screenWidth: 393, screenHeight: 852 });
+
+    await handler('device-touch')({ deviceId: 'ios-late', eventType: 'down', x: 196, y: 426 }, ws);
+    expect(ios.wdaTap).toHaveBeenCalledWith('ios-late', 196, 426);
+
+    // Once known, the size is not probed again.
+    const probes = ios.wdaWindowSize.mock.calls.length;
+    await vi.advanceTimersByTimeAsync(200 * 30);
+    expect(ios.wdaWindowSize.mock.calls.length).toBe(probes);
+    ws.emit('close');
+    vi.clearAllTimers();
+  });
+
   it('iOS live view: reports each distinct capture error once, and stops after 10 failures in a row', async () => {
     vi.useFakeTimers();
     clearWebsocketHandlers();

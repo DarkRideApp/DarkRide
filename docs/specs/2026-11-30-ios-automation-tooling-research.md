@@ -563,10 +563,32 @@ Found in review, fixed with regression tests:
   could hide a WebDriverAgent failure. "trust" anywhere in an error read as "not paired", so an untrusted
   free-account WebDriverAgent got pairing advice; it is now `DEVELOPER_NOT_TRUSTED` with the Settings path.
 
+Found by checking the code against the go-ios v1.3.2 source and the WebDriverAgent it installs:
+
+- **Every tap would have 404ed.** `ios ui download wda` fetches WebDriverAgent **13.2.0**, whose route table
+  (`WebDriverAgentLib/Commands`, `FBRoute`) has `POST /session/:id/wda/tap` with `x`/`y` in the body, and no
+  `/wda/tap/:uuid`. The client called `/wda/tap/0`. Fixed, and a test now runs every `WdaClient` method against
+  the 13.2.0 route table. Every other route and body the client uses exists in 13.2.0.
+- **The default runner bundle id was one nobody would have.** go-ios installs WebDriverAgent as
+  `com.deviceboxhq.goios.WebDriverAgentRunner.xctrunner`, and a free Apple ID needs its own prefix anyway.
+  DarkRide now finds an installed runner by name (`*WebDriverAgentRunner*`, preferring `.xctrunner`), then falls
+  back to go-ios's default; `ios_wda_bundle_id` still overrides.
+- `ios ui run wda` and `ostrace --follow` are missing from the v1.3.2 `--help` text but present in the source
+  (`cmd_device_ui_run.go`, `main.go`); the help is stale, the commands are fine.
+- **The scheduler never picked an iPhone**, and the capture-session screenshot endpoint said every iPhone was
+  offline: both asked `DeviceManager`, which never marks iOS devices online. They now ask the iOS manager.
+- **WebDriverAgent finishing after the live view's wait** left viewers at 0×0, sending pixel taps. Touches are
+  now dropped until the size is known, the size is re-checked every ~2 s, and viewers are re-announced with it.
+  Script UI calls wait for a start in progress rather than failing "not running".
+
 ### Still unverified — needs a real device (Appendix A)
 
+- Error strings that come from the device, not go-ios, so they could not be checked against its source: the
+  untrusted-developer message (`DEVELOPER_NOT_TRUSTED`), `InvalidHostID` and `UserDeniedPairing` (`NOT_PAIRED`).
+
 `npx tsx scripts/ios-device-check.ts` runs every no-signing step below against an attached iPhone, checks
-each output has the keys the code reads, and saves the redacted raw output for use as test fixtures.
+each output has the keys the code reads, and writes shape-only fixtures (keys and types, no values) to build
+tests from, plus the redacted raw output, which stays private.
 
 - Output shapes that could only be read from source: `lockdown get` keys, `batteryValues`
   (`com.apple.mobile.battery`), `image list`, `ps`, `crash ls`, `ostrace` entries, the tunnel JSON field names.

@@ -151,7 +151,7 @@ export class WdaClient {
   // ---- Input ---------------------------------------------------------------
 
   async tap(x: number, y: number): Promise<void> {
-    await this.withSession((id) => this.request('POST', `/session/${id}/wda/tap/0`, { x, y }));
+    await this.withSession((id) => this.request('POST', `/session/${id}/wda/tap`, { x, y }));
   }
 
   async swipe(fromX: number, fromY: number, toX: number, toY: number, durationSec = 0.3): Promise<void> {

@@ -57,7 +57,7 @@ process list are unavailable.
   "paired": true, "iosVersion": "17.5.1",
   "developerMode": true, "developerImage": false,
   "tunnel": { "required": true, "supported": true, "up": true, "agent": "running" },
-  "wda": { "running": false, "bundleId": "com.facebook.WebDriverAgentRunner.xctrunner" }
+  "wda": { "running": false, "bundleId": "com.yourname.WebDriverAgentRunner.xctrunner" }
 }
 ```
 
@@ -69,9 +69,11 @@ report. Commands that need the developer image also do this on demand the first 
 `npx tsx scripts/ios-device-check.ts` runs everything in the **No Apple account** column against the first
 attached device (or `--udid <udid>`): pairing, details, battery, Developer Mode, the tunnel, the developer image
 (`--mount` mounts it if missing), apps, processes, launching and killing Settings, a screenshot, crash reports and
-the device log. It prints a pass/fail table and writes `report.md` and the raw output of each command, with
-serial numbers, phone numbers, MAC addresses and the UDID redacted, to `./ios-device-check-<timestamp>`. Stop
-DarkRide first, or the script shares its tunnel agent.
+the device log. It prints a pass/fail table and writes, to `<data root>/ios-device-check-<timestamp>`:
+`report.md`; `fixtures/`, the shape of each output (keys and types, every value replaced) for building tests;
+and `raw/`, the output itself with serial numbers, phone numbers, MAC addresses and the UDID redacted. `raw/`
+still holds your app list, process list, log lines and a screenshot: keep it private. Stop DarkRide first, or
+the script shares its tunnel agent.
 
 ## WebDriverAgent (UI automation)
 
@@ -98,9 +100,12 @@ build the `WebDriverAgentRunner` scheme to your device with a unique bundle id).
 signing assets from any OS with `ios sign provision appstoreconnect` (an App Store Connect **team** API key is
 required). Either way you end up with WebDriverAgent installed on the device under some bundle id.
 
-Then tell DarkRide which bundle id to run. Set the `ios_wda_bundle_id` setting (or the `IOS_WDA_BUNDLE_ID`
-environment variable) to the runner's bundle id **including the `.xctrunner` suffix** if there is one, for
-example `com.yourname.WebDriverAgentRunner.xctrunner`.
+DarkRide finds the runner on the device by its bundle id (any installed app whose id contains
+`WebDriverAgentRunner`, preferring the `.xctrunner` one), so a custom prefix such as
+`com.yourname.WebDriverAgentRunner.xctrunner` needs no configuration. If yours is named differently, set the
+`ios_wda_bundle_id` setting (or the `IOS_WDA_BUNDLE_ID` environment variable) to it, **including the
+`.xctrunner` suffix** if there is one. With nothing found, DarkRide uses go-ios's default,
+`com.deviceboxhq.goios.WebDriverAgentRunner.xctrunner`.
 
 Also enable **Settings → Developer → Enable UI Automation** on the device. iOS asks for the passcode
 about once a day for this.
@@ -127,7 +132,7 @@ leave the phone's tunnel and certificate to you.
 | `GO_IOS_PATH` | Use this `ios` binary instead of downloading the pinned release. |
 | `GO_IOS_AGENT_HOST`, `GO_IOS_AGENT_PORT` | Where the tunnel agent listens (default `127.0.0.1:60105`). If an agent is already answering there, DarkRide uses it instead of starting its own. |
 | `USBMUXD_SOCKET_ADDRESS` | Reach a usbmuxd on another host. |
-| `ios_wda_bundle_id` setting / `IOS_WDA_BUNDLE_ID` | Bundle id of the installed WebDriverAgent runner. |
+| `ios_wda_bundle_id` setting / `IOS_WDA_BUNDLE_ID` | Bundle id of the installed WebDriverAgent runner, when DarkRide cannot find it by name. |
 
 The go-ios release is pinned in `backend/services/ios/go-ios-binary.ts`, with its sha256.
 

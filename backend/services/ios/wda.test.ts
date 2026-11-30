@@ -143,6 +143,88 @@ function fakeWda(handler: (req: Req) => { status?: number; body?: unknown } | un
   return { fetchFn, requests, sessionCount: () => sessions };
 }
 
+/**
+ * The routes WebDriverAgent v13.2.0 serves for what WdaClient calls, taken from
+ * its FBRoute table (WebDriverAgentLib/Commands). 13.2.0 is the build
+ * `ios ui download wda` fetches in go-ios v1.3.2. `S` is a session route
+ * (/session/:id prefix); `N` also works without a session. Keep in step with
+ * the WebDriverAgent version go-ios installs.
+ */
+const WDA_13_2_ROUTES: Array<[method: string, route: string, scope: 'S' | 'SN' | 'N']> = [
+  ['GET', '/status', 'N'],
+  ['POST', '/session', 'N'],
+  ['GET', '/source', 'SN'],
+  ['GET', '/screenshot', 'SN'],
+  ['GET', '/window/size', 'SN'],
+  ['GET', '/wda/activeAppInfo', 'SN'],
+  ['POST', '/wda/lock', 'SN'],
+  ['POST', '/wda/tap', 'S'],
+  ['POST', '/wda/touchAndHold', 'S'],
+  ['POST', '/wda/dragfromtoforduration', 'S'],
+  ['POST', '/wda/keys', 'S'],
+  ['POST', '/wda/pressButton', 'S'],
+  ['POST', '/wda/apps/launch', 'S'],
+  ['POST', '/wda/apps/terminate', 'S'],
+  ['POST', '/element', 'S'],
+  ['POST', '/elements', 'S'],
+  ['GET', '/element/:uuid/rect', 'S'],
+  ['GET', '/element/:uuid/attribute/:name', 'S'],
+  ['GET', '/element/:uuid/enabled', 'S'],
+  ['POST', '/element/:uuid/click', 'S'],
+];
+
+function servedBy13_2(method: string, path: string): boolean {
+  const toRegex = (route: string) => new RegExp(`^${route.replace(/:[a-zA-Z]+/g, '[^/]+')}$`);
+  return WDA_13_2_ROUTES.some(([m, route, scope]) => {
+    if (m !== method) return false;
+    const re = toRegex(route);
+    const sessionRe = toRegex(`/session/:id${route}`);
+    return (scope !== 'S' && re.test(path)) || (scope !== 'N' && sessionRe.test(path));
+  });
+}
+
+describe('WdaClient against the WebDriverAgent 13.2.0 route table', () => {
+  // A permissive fake accepted `/wda/tap/0`, a route 13.2.0 does not have, so
+  // every tap would have 404ed on a real device. Every request the client can
+  // make must be one WebDriverAgent actually serves.
+  it('only calls routes WebDriverAgent 13.2.0 serves', async () => {
+    const wda = fakeWda((r) => {
+      if (r.path.endsWith('/source')) return { body: { value: SOURCE } };
+      if (r.path.endsWith('/screenshot')) return { body: { value: 'UE5H' } };
+      if (r.path.endsWith('/elements')) return { body: { value: [{ ELEMENT: 'E1' }] } };
+      if (r.path.endsWith('/element')) return { body: { value: { ELEMENT: 'E1' } } };
+    });
+    const c = new WdaClient('http://wda', { fetchFn: wda.fetchFn });
+    await c.isReachable();
+    await c.status();
+    await c.screenshot();
+    await c.sourceXml();
+    await c.windowSize();
+    await c.activeApp();
+    await c.tap(1, 2);
+    await c.swipe(1, 2, 3, 4);
+    await c.longPress(1, 2);
+    await c.typeText('a');
+    await c.pressButton('home');
+    await c.lock();
+    await c.launchApp('com.a');
+    await c.terminateApp('com.a');
+    await c.findElement({ text: 'General' });
+    await c.findElements({ text: 'General' });
+    await c.clickElement('E1');
+
+    const unserved = wda.requests.filter((r) => !servedBy13_2(r.method, r.path)).map((r) => `${r.method} ${r.path}`);
+    expect(unserved).toEqual([]);
+    expect(wda.requests.length).toBeGreaterThan(17);
+  });
+
+  it('the route check rejects the old tap route', () => {
+    expect(servedBy13_2('POST', '/session/S1/wda/tap/0')).toBe(false);
+    expect(servedBy13_2('POST', '/session/S1/wda/tap')).toBe(true);
+    expect(servedBy13_2('POST', '/wda/tap')).toBe(false); // session-only
+  });
+});
+
 describe('WdaClient', () => {
   it('reports reachability from /status', async () => {
     const up = fakeWda(() => ({ body: { value: { ready: true } } }));
@@ -180,9 +262,9 @@ describe('WdaClient', () => {
     await c.tap(10, 20);
     await c.tap(30, 40);
     expect(wda.sessionCount()).toBe(1);
-    const taps = wda.requests.filter((r) => r.path.endsWith('/wda/tap/0'));
+    const taps = wda.requests.filter((r) => r.path.endsWith('/wda/tap'));
     expect(taps.map((t) => t.body)).toEqual([{ x: 10, y: 20 }, { x: 30, y: 40 }]);
-    expect(taps[0].path).toBe('/session/S1/wda/tap/0');
+    expect(taps[0].path).toBe('/session/S1/wda/tap');
   });
 
   it('sends the documented bodies for each gesture and app action', async () => {
@@ -216,7 +298,7 @@ describe('WdaClient', () => {
   it('starts a new session and retries once when WDA says the session is gone', async () => {
     let first = true;
     const wda = fakeWda((r) => {
-      if (r.path.endsWith('/wda/tap/0') && first) {
+      if (r.path.endsWith('/wda/tap') && first) {
         first = false;
         return { status: 404, body: { value: { error: 'invalid session id', message: 'Session does not exist' } } };
       }
@@ -224,13 +306,13 @@ describe('WdaClient', () => {
     const c = new WdaClient('http://wda', { fetchFn: wda.fetchFn });
     await c.tap(1, 1);
     expect(wda.sessionCount()).toBe(2);
-    const taps = wda.requests.filter((r) => r.path.endsWith('/wda/tap/0')).map((r) => r.path);
-    expect(taps).toEqual(['/session/S1/wda/tap/0', '/session/S2/wda/tap/0']);
+    const taps = wda.requests.filter((r) => r.path.endsWith('/wda/tap')).map((r) => r.path);
+    expect(taps).toEqual(['/session/S1/wda/tap', '/session/S2/wda/tap']);
   });
 
   it('does not retry on other WDA errors', async () => {
     const wda = fakeWda((r) => {
-      if (r.path.endsWith('/wda/tap/0')) return { status: 500, body: { value: { error: 'unknown error', message: 'boom' } } };
+      if (r.path.endsWith('/wda/tap')) return { status: 500, body: { value: { error: 'unknown error', message: 'boom' } } };
     });
     const err = await new WdaClient('http://wda', { fetchFn: wda.fetchFn }).tap(1, 1).catch((e) => e);
     expect(err).toBeInstanceOf(WdaError);

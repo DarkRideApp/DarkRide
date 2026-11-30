@@ -24,6 +24,8 @@ scripts/__pycache__/
 *.zip
 screenshots/
 !docs/screenshots/
+# scripts/ios-device-check.ts output: raw/ holds personal data from a phone
+ios-device-check-*/
 .playwright-mcp/
 test-results/
 flutter/*
