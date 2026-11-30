@@ -22,6 +22,58 @@ Mac, no Xcode and no Apple Developer account for everything in the **Works witho
 `device.startApp`, `stopApp`, `getAppInfo`, `screenshot` and `deviceInfo` work in automations without
 WebDriverAgent. Anything that reads or touches the screen (`click`, `setText`, `getDOM`, `exists`, …) needs it.
 
+## Compared with Android
+
+"No Apple account" is everything above that needs no signing. "With WebDriverAgent" assumes it is installed
+and running on the device (see [WebDriverAgent](#webdriveragent-ui-automation)).
+
+| Area | Feature | Android | iOS, no Apple account | iOS, with WebDriverAgent |
+|---|---|---|---|---|
+| **Setup** | Host needs | adb | usbmuxd (Linux), Apple Devices app or iTunes (Windows), nothing (macOS) | same |
+| | Device prep | USB debugging | Trust, Developer Mode, developer image (mounted automatically) | plus WebDriverAgent and "Enable UI Automation" |
+| | Discovery, pairing, model, OS version, battery | ✅ | ✅ | ✅ |
+| | Emulators | ✅ | ❌ | ❌ |
+| | Root | ✅ on rooted devices | ❌ | ❌ |
+| **Live view** | Screen | ✅ H.264 video (scrcpy), up to 30 fps | ⚠️ screenshot polling, slow | ⚠️ screenshot polling, up to ~5 fps |
+| | Touch, swipe, long-press | ✅ multi-touch | ❌ view only | ✅ single touch |
+| | Keyboard and text | ✅ | ❌ | ✅ typing |
+| | Hardware buttons | ✅ back, home, recents, power, volume | ❌ | ⚠️ home and volume |
+| | Clipboard sync, scroll wheel | ✅ | ❌ | ❌ |
+| **Device** | Reboot, shut down | ✅ | ✅ | ✅ |
+| | Sleep / lock | ✅ | ❌ | ✅ locks the screen |
+| | Wake and unlock | ✅ | ❌ | ❌ (the passcode cannot be entered) |
+| | Shell | ✅ | ❌ | ❌ |
+| | ADB proxy | ✅ | ❌ | ❌ |
+| **Apps** | List, app info, launch, stop | ✅ | ✅ | ✅ |
+| | Install | ✅ any APK | ❌ only apps signed for the device | ❌ |
+| | Pull an app off the device | ✅ | ❌ App Store apps are encrypted | ❌ |
+| | Process list, crash reports | ✅ | ✅ | ✅ |
+| | Device log | ✅ logcat | ✅ os_trace | ✅ |
+| **Automation** | `startApp`, `stopApp`, `getAppInfo`, `deviceInfo`, `screenshot` | ✅ | ✅ | ✅ |
+| | `click`, `longClick`, `setText`, `tapAt`, `swipe`, `scroll` | ✅ | ❌ | ✅ |
+| | `getDOM`, `exists`, `waitFor`, `getText`, selectors | ✅ uiautomator2, fast | ❌ | ⚠️ accessibility tree; a read takes 1–10 s, longer right after an app changes |
+| | `pressKey` | ✅ any key | ❌ | ⚠️ home, volumeup, volumedown |
+| | `setText` | ✅ replaces the text | ❌ | ⚠️ appends to the field |
+| | `getWebViewInfo` | ✅ | ❌ | ❌ |
+| | Popup rules | ✅ | ❌ | ✅ |
+| | Scheduled and HTTP triggers | ✅ | ✅ for scripts that only launch apps and take screenshots | ✅ |
+| | Wake, unlock and screen-off around scheduled runs | ✅ | ❌ | ❌ |
+| | `device.httpGet` / `httpPost`, proxy pool, `ctx.tools` | ✅ | ✅ (server-side) | ✅ |
+| **HTTPS capture** | WireGuard + mitmproxy | ✅ | ✅ | ✅ |
+| | Tunnel and CA setup | ✅ automatic on rooted devices | ⚠️ manual: WireGuard QR code, install and trust the CA | ⚠️ manual |
+| | `setProxy` in scripts | ✅ proxy and device tunnel | ⚠️ proxy only | ⚠️ proxy only |
+| | Filters, WebSocket decoders, TLS fingerprint spoofing | ✅ | ✅ (server-side) | ✅ |
+| | Apps that pin certificates | ✅ bypass with Frida | ❌ | ❌ |
+| **Frida** | Attach, spawn, scripts, Gadget injection | ✅ | ❌ | ❌ |
+| **App analysis** | Decompile, resources, React Native/Hermes, protobuf, version diffs | ✅ APKs | ❌ no IPA analysis | ❌ |
+| **AI tools and MCP** | Screenshot | ✅ | ✅ | ✅ |
+| | Shell, Frida and APK tools | ✅ | ❌ | ❌ |
+| **Sessions** | History, logs, screenshots, captured traffic | ✅ | ✅ | ✅ |
+
+Frida, shell, root, pulling apps and decrypting certificate-pinned traffic are not available on a stock iPhone
+whatever the tooling; they stay Android-only. The iOS live view rates above are for the current screenshot
+polling and have not been measured on a device yet.
+
 ## Prerequisites
 
 **On the machine running DarkRide**
