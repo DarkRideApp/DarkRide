@@ -8,7 +8,7 @@ import { onSocketScopesChanged, registerWebsocketEndpoint } from './handlers';
 import { scopeMatches } from '../auth/scope-matcher';
 import { runOutsideCaller } from '../auth/request-caller';
 import { DeviceManager } from '../services/device-manager';
-import type { IosDeviceManager } from '../services/ios-device-manager';
+import type { IosDeviceManager, ScreenStreamHandle } from '../services/ios-device-manager';
 import { ensureMinicap, ensureMinitouch, getScrcpyServerJar, SCRCPY_VERSION } from '../services/vendor-manager';
 import { createLoggers } from '../logs';
 import { StreamBroadcaster } from './h264/stream-broadcaster';
@@ -461,7 +461,16 @@ interface IosStream {
   pollTimer: ReturnType<typeof setInterval> | null;
   screenWidth: number;
   screenHeight: number;
+  /** The opt-in `ios screenshot --stream` feed, when running. */
+  fast: ScreenStreamHandle | null;
+  /** When the fast feed last delivered a frame; polling pauses while it is fresh. */
+  lastFastFrameAt: number;
 }
+
+/** While the fast feed delivered a frame this recently, screenshot polling stays idle. */
+const IOS_FAST_FRAME_FRESH_MS = 3000;
+/** Skip a frame for a viewer whose socket already holds this much unsent data. */
+const IOS_FRAME_BACKPRESSURE_BYTES = 4 * 1024 * 1024;
 
 const activeIosStreams = new Map<string, IosStream>();
 let _iosDeviceManagerRef: IosDeviceManager | null = null;
@@ -475,6 +484,8 @@ function startIosStream(deviceId: string): IosStream {
     pollTimer: null,
     screenWidth: 0,
     screenHeight: 0,
+    fast: null,
+    lastFastFrameAt: 0,
   };
 
   // Poll screenshots and broadcast to viewers. WebDriverAgent when it is up
@@ -518,9 +529,22 @@ function startIosStream(deviceId: string): IosStream {
       .finally(() => { sizeProbe = null; });
   };
 
+  // Started from the first tick that has a viewer, so a failure to start
+  // reaches someone, and nothing runs for a stream nobody watches.
+  let fastFeedTried = false;
+
   stream.pollTimer = setInterval(async () => {
     if (!_iosDeviceManagerRef || stream.viewers.size === 0) return;
+    if (!fastFeedTried) {
+      fastFeedTried = true;
+      if (_iosDeviceManagerRef.fastStreamEnabled()) {
+        void startIosFastFeed(stream, notifyViewers);
+        return;
+      }
+    }
     probeScreenSize();
+    // The fast feed is delivering: no need to poll.
+    if (Date.now() - stream.lastFastFrameAt < IOS_FAST_FRAME_FRESH_MS) return;
     if (inFlight) return;
     inFlight = true;
     try {
@@ -565,11 +589,59 @@ function startIosStream(deviceId: string): IosStream {
   return stream;
 }
 
+/**
+ * The opt-in fast feed: one long-lived `ios screenshot --stream` instead of a
+ * screenshot per poll. Polling stays as the fallback: it pauses while the
+ * feed delivers and resumes if the feed ends or stalls.
+ */
+async function startIosFastFeed(stream: IosStream, notifyViewers: (payload: object) => void): Promise<void> {
+  const mgr = _iosDeviceManagerRef;
+  if (!mgr) return;
+  const { deviceId } = stream;
+  const live = (): boolean => activeIosStreams.get(deviceId) === stream;
+  try {
+    const handle = await mgr.startScreenStream(
+      deviceId,
+      (image, format) => {
+        if (!live()) return;
+        if (format === 'jpeg') stream.lastFastFrameAt = Date.now();
+        const msg = JSON.stringify({ type: 'device-frame', deviceId, frame: image.toString('base64'), timestamp: Date.now() });
+        for (const [viewerId, ws] of stream.viewers) {
+          if (stream.pausedViewers.has(viewerId) || ws.readyState !== 1) continue;
+          // A slow viewer skips frames rather than queueing them.
+          const buffered = (ws as unknown as { bufferedAmount?: number }).bufferedAmount ?? 0;
+          if (buffered > IOS_FRAME_BACKPRESSURE_BYTES) continue;
+          ws.send(msg);
+        }
+      },
+      (reason) => {
+        if (stream.fast) stream.fast = null;
+        stream.lastFastFrameAt = 0;
+        if (live()) notifyViewers({ type: 'error', error: `Fast iOS stream stopped (${reason}); using screenshots` });
+      },
+    );
+    if (!live()) { handle.stop(); return; }
+    stream.fast = handle;
+    log(`iOS fast stream on for ${deviceId}`);
+  } catch (err: any) {
+    const message = err?.message ?? String(err);
+    error(`iOS fast stream could not start for ${deviceId}: ${message}`);
+    if (live()) notifyViewers({ type: 'error', error: `Fast iOS stream unavailable (${message}); using screenshots` });
+  }
+}
+
+/** Test hook: stop an iOS stream directly. */
+export function __stopIosStreamForTest(deviceId: string): void {
+  stopIosStream(deviceId);
+}
+
 function stopIosStream(deviceId: string): void {
   const stream = activeIosStreams.get(deviceId);
   if (!stream) return;
   if (stream.pollTimer) clearInterval(stream.pollTimer);
   activeIosStreams.delete(deviceId);
+  stream.fast?.stop();
+  stream.fast = null;
   log(`iOS stream stopped for ${deviceId}`);
 }
 

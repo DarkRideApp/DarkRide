@@ -10,6 +10,7 @@ import type { AppInfo, DOMNode, Selector } from '../../shared/types/automation';
 import type { BusyReason, DeviceStatus } from './device-manager';
 import { GoIosClient, DEFAULT_AGENT_HOST, DEFAULT_AGENT_PORT, type IosOsTraceEntry, type ManagedProcess } from './ios/go-ios-client';
 import { resolveGoIosBinary } from './ios/go-ios-binary';
+import { MjpegReader } from './ios/mjpeg-reader';
 import { GoIosError, remedyFor } from './ios/go-ios-errors';
 import { IosTunnelSupervisor } from './ios/ios-tunnel-supervisor';
 import { WdaClient, WdaError } from './ios/wda-client';
@@ -92,6 +93,18 @@ export interface IosDeviceManagerDeps {
   /** Where downloaded developer disk images are cached. */
   imageDir?: string;
   wdaClientFactory?: (baseUrl: string) => WdaClient;
+  /** Reads the screen stream's HTTP body (tests). */
+  fetchFn?: typeof fetch;
+}
+
+/** A running `ios screenshot --stream` for one device. */
+export interface ScreenStreamHandle {
+  port: number;
+  stop(): void;
+}
+
+interface ScreenStream extends ScreenStreamHandle {
+  udid: string;
 }
 
 interface WdaRuntime {
@@ -140,13 +153,26 @@ function needsTunnel(version: string | null | undefined): boolean {
   return !!v && (v.major > 17 || (v.major === 17 && v.minor >= 4));
 }
 
-function isFreePort(port: number): Promise<boolean> {
+function isFreePort(port: number, host = '127.0.0.1'): Promise<boolean> {
   return new Promise((resolve) => {
     const server = createServer();
     server.once('error', () => resolve(false));
     server.once('listening', () => server.close(() => resolve(true)));
-    server.listen(port, '127.0.0.1');
+    server.listen(port, host);
   });
+}
+
+/** Ports for `ios screenshot --stream`, clear of the bridge (9100s), stream (9200–9399) and WDA (9400s) ranges. */
+const SCREEN_STREAM_PORT_START = 9500;
+const SCREEN_STREAM_PORT_END = 9599;
+/** How long the stream server gets to start answering. */
+const SCREEN_STREAM_CONNECT_MS = 10_000;
+/** No frame for this long and the stream counts as dead (go-ios stops capturing on an error but keeps serving). */
+const SCREEN_STREAM_STALL_MS = 10_000;
+
+/** The `ios_fast_stream` setting / IOS_FAST_STREAM env var, read as a boolean. */
+function truthy(v: string | null | undefined): boolean {
+  return /^(1|true|yes|on)$/i.test((v ?? '').trim());
 }
 
 export class IosDeviceManager {
@@ -180,6 +206,9 @@ export class IosDeviceManager {
   private wdaEpoch = new Map<string, number>();
   /** Aborted by stop(), cancelling long go-ios commands (developer-image mounts). */
   private lifetime = new AbortController();
+  private screenStreams = new Map<string, ScreenStream>();
+  private screenStreamPorts = new Set<number>();
+  private readonly fetchFn: typeof fetch;
   private syslogStreams = new Map<string, SyslogStream>();
   private tunnelUnsupportedLogged = new Set<string>();
 
@@ -196,6 +225,7 @@ export class IosDeviceManager {
     this.tunnel = deps.tunnel ?? new IosTunnelSupervisor(this.client, { dir: path.join(iosDir, 'tunnel') });
     this.imageDir = deps.imageDir ?? path.join(iosDir, 'devimages');
     this.wdaClientFactory = deps.wdaClientFactory ?? ((url) => new WdaClient(url));
+    this.fetchFn = deps.fetchFn ?? fetch;
   }
 
   start(): void {
@@ -214,6 +244,7 @@ export class IosDeviceManager {
     // Starts still in flight see `stopped` and kill their runner themselves.
     for (const udid of [...this.wda.keys()]) this.killWda(udid);
     for (const udid of [...this.syslogStreams.keys()]) void this.stopSyslog(udid);
+    for (const stream of [...this.screenStreams.values()]) stream.stop();
     this.lifetime.abort();
     void this.tunnel.stop();
     log('iOS device manager stopped');
@@ -276,6 +307,7 @@ export class IosDeviceManager {
         this.infoCache.delete(id);
         this.killWda(id);
         void this.stopSyslog(id);
+        this.screenStreams.get(id)?.stop();
         log(`iOS device offline: ${id}`);
         broadcastToAll({ type: 'device-status', deviceId: id, status: 'offline' });
       }
@@ -898,6 +930,121 @@ export class IosDeviceManager {
       await runtime.client.terminateApp(bundleId);
     }
     this.invalidateDomCache(udid);
+  }
+
+  // ---- Fast screen stream (opt-in) ----------------------------------------
+
+  /**
+   * Whether the live view may use `ios screenshot --stream`. Off by default:
+   * go-ios v1.3.2 serves that stream on 0.0.0.0 with no authentication, so
+   * while it runs anyone who can reach the host on its port can watch the
+   * device's screen.
+   */
+  fastStreamEnabled(): boolean {
+    const row = this.db.select().from(settings).where(eq(settings.key, 'ios_fast_stream')).all()[0];
+    if (row?.value !== undefined && row.value !== null && row.value.trim() !== '') return truthy(row.value);
+    return truthy(process.env.IOS_FAST_STREAM);
+  }
+
+  private async allocateScreenStreamPort(): Promise<number> {
+    for (let port = SCREEN_STREAM_PORT_START; port <= SCREEN_STREAM_PORT_END; port++) {
+      if (this.screenStreamPorts.has(port)) continue;
+      this.screenStreamPorts.add(port);
+      // go-ios binds every interface, so probe the same.
+      if (await isFreePort(port, '0.0.0.0')) return port;
+      this.screenStreamPorts.delete(port);
+    }
+    throw new Error(`No free local port for the iOS screen stream in ${SCREEN_STREAM_PORT_START}-${SCREEN_STREAM_PORT_END}`);
+  }
+
+  /**
+   * Stream the screen as JPEG frames through one long-lived
+   * `ios screenshot --stream`, instead of starting a go-ios process per
+   * screenshot. Needs no signing identity. `onFrame` gets each JPEG;
+   * `onEnd` is called once, with the reason, when the stream ends for any
+   * reason other than `stop()` (process exit, stalled capture, read error).
+   *
+   * The developer image is checked (and mounted) first with one ordinary
+   * screenshot, which is also returned as the first frame (a PNG).
+   */
+  async startScreenStream(
+    udid: string,
+    onFrame: (image: Buffer, format: 'jpeg' | 'png') => void,
+    onEnd: (reason: string) => void,
+  ): Promise<ScreenStreamHandle> {
+    this.screenStreams.get(udid)?.stop();
+
+    const first = await this.withDeveloperServices(udid, () => this.client.screenshot(udid));
+    onFrame(first, 'png');
+
+    const port = await this.allocateScreenStreamPort();
+    let proc: ManagedProcess;
+    try {
+      proc = await this.client.start(['screenshot', '--stream', `--port=${port}`], { udid });
+    } catch (err) {
+      this.screenStreamPorts.delete(port);
+      throw err;
+    }
+    log(`iOS screen stream for ${udid} serving on 0.0.0.0:${port} — visible to anyone who can reach this host on that port while it runs`);
+
+    const abort = new AbortController();
+    let ended = false;
+    let lastFrameAt = Date.now();
+    const finish = (reason: string | null): void => {
+      if (ended) return;
+      ended = true;
+      clearInterval(watchdog);
+      abort.abort();
+      proc.kill();
+      this.screenStreamPorts.delete(port);
+      if (this.screenStreams.get(udid) === handle) this.screenStreams.delete(udid);
+      if (reason !== null) {
+        log(`iOS screen stream for ${udid} ended: ${reason}`);
+        onEnd(reason);
+      }
+    };
+    const handle: ScreenStream = { udid, port, stop: () => finish(null) };
+    this.screenStreams.set(udid, handle);
+
+    const watchdog = setInterval(() => {
+      if (Date.now() - lastFrameAt > SCREEN_STREAM_STALL_MS) finish(`no frame for ${SCREEN_STREAM_STALL_MS / 1000}s`);
+    }, 1000);
+    watchdog.unref?.();
+
+    void proc.exited.then((r) => finish(r.error ? `go-ios exited: ${r.error.message}` : `go-ios exited (code ${r.code})`));
+
+    void (async () => {
+      const url = `http://127.0.0.1:${port}/`;
+      const deadline = Date.now() + SCREEN_STREAM_CONNECT_MS;
+      let res: Response | null = null;
+      while (!ended && !res) {
+        try {
+          const r = await this.fetchFn(url, { signal: abort.signal });
+          if (r.ok && r.body) res = r;
+          else throw new Error(`HTTP ${r.status}`);
+        } catch (err: any) {
+          if (ended) return;
+          if (Date.now() >= deadline) { finish(`stream server did not answer: ${err?.message ?? err}`); return; }
+          await new Promise((r) => setTimeout(r, 250));
+        }
+      }
+      if (!res?.body) return;
+      const reader = new MjpegReader();
+      try {
+        for await (const chunk of res.body as unknown as AsyncIterable<Uint8Array>) {
+          if (ended) return;
+          for (const jpeg of reader.push(Buffer.from(chunk))) {
+            lastFrameAt = Date.now();
+            onFrame(jpeg, 'jpeg');
+          }
+        }
+        finish('stream closed by go-ios');
+      } catch (err: any) {
+        finish(`stream read failed: ${err?.message ?? err}`);
+      }
+    })();
+
+    return handle;
   }
 
   async screenshotNative(deviceId: string): Promise<{ image: string; format: string }> {

@@ -895,6 +895,151 @@ describe('IosDeviceManager', () => {
     });
   });
 
+  describe('fast screen stream (ios screenshot --stream)', () => {
+    const part = (jpeg: Buffer) => Buffer.concat([
+      Buffer.from(`--BoundaryString\r\nContent-type: image/jpg\r\nContent-Length: ${jpeg.length}\r\n\r\n`), jpeg, Buffer.from('\r\n\r\n'),
+    ]);
+
+    /** A controllable MJPEG HTTP body, served to the manager through fetchFn. */
+    function fakeServer() {
+      let ctrl!: ReadableStreamDefaultController<Uint8Array>;
+      const body = new ReadableStream<Uint8Array>({ start(c) { ctrl = c; } });
+      const fetchFn = vi.fn(async (_url: string, init?: RequestInit) => {
+        init?.signal?.addEventListener('abort', () => { try { ctrl.error(new Error('aborted')); } catch { /* closed */ } });
+        return new Response(body, { status: 200 });
+      });
+      return { fetchFn, send: (b: Buffer) => ctrl.enqueue(new Uint8Array(b)), close: () => ctrl.close() };
+    }
+
+    function setup() {
+      const server = fakeServer();
+      const p = deferredProcess();
+      client.start.mockResolvedValue(p.proc);
+      client.screenshot.mockResolvedValue(Buffer.from('FIRSTPNG'));
+      mgr.stop();
+      mgr = new IosDeviceManager(db, { client, tunnel, imageDir: '/tmp/imgs', wdaClientFactory: () => wda, fetchFn: server.fetchFn as any });
+      const frames: Array<[string, string]> = [];
+      const ends: string[] = [];
+      const start = () => mgr.startScreenStream(UDID, (img, fmt) => frames.push([img.toString(), fmt]), (r) => ends.push(r));
+      return { server, p, frames, ends, start };
+    }
+
+    beforeEach(async () => {
+      client.listUdids.mockResolvedValue([UDID]);
+    });
+
+    it('is off unless the setting or IOS_FAST_STREAM turns it on (it serves the screen on 0.0.0.0)', () => {
+      const saved = process.env.IOS_FAST_STREAM;
+      delete process.env.IOS_FAST_STREAM;
+      try {
+        expect(mgr.fastStreamEnabled()).toBe(false);
+        process.env.IOS_FAST_STREAM = '1';
+        expect(mgr.fastStreamEnabled()).toBe(true);
+        db.insert(schema.settings).values({ key: 'ios_fast_stream', value: 'false' }).run();
+        expect(mgr.fastStreamEnabled()).toBe(false); // the setting wins
+        db.update(schema.settings).set({ value: 'true' }).where(eq(schema.settings.key, 'ios_fast_stream')).run();
+        delete process.env.IOS_FAST_STREAM;
+        expect(mgr.fastStreamEnabled()).toBe(true);
+      } finally {
+        if (saved === undefined) delete process.env.IOS_FAST_STREAM; else process.env.IOS_FAST_STREAM = saved;
+      }
+    });
+
+    it('sends a native screenshot first, then every JPEG from one long-lived go-ios process', async () => {
+      const t = setup();
+      const handle = await t.start();
+      const args: string[] = client.start.mock.calls[0][0];
+      expect(args).toEqual(['screenshot', '--stream', `--port=${handle.port}`]);
+      expect(handle.port).toBeGreaterThanOrEqual(9500);
+      expect(handle.port).toBeLessThanOrEqual(9599);
+
+      t.server.send(Buffer.concat([part(Buffer.from('J1')), part(Buffer.from('J2'))]));
+      await vi.waitFor(() => expect(t.frames).toHaveLength(3));
+      expect(t.frames).toEqual([['FIRSTPNG', 'png'], ['J1', 'jpeg'], ['J2', 'jpeg']]);
+      expect(client.start).toHaveBeenCalledTimes(1);
+      handle.stop();
+    });
+
+    it('mounts the developer image first when the device needs it', async () => {
+      const t = setup();
+      client.screenshot
+        .mockRejectedValueOnce(new GoIosError('InvalidService. Have you mounted the Developer Image?', 'DEV_IMAGE_REQUIRED', 1))
+        .mockResolvedValue(Buffer.from('FIRSTPNG'));
+      const handle = await t.start();
+      expect(client.mountDeveloperImage).toHaveBeenCalledTimes(1);
+      handle.stop();
+    });
+
+    it('stop() kills go-ios, ends quietly and frees the port', async () => {
+      const t = setup();
+      const handle = await t.start();
+      handle.stop();
+      expect(t.p.kill).toHaveBeenCalled();
+      await new Promise((r) => setTimeout(r, 20));
+      expect(t.ends).toEqual([]);
+      const again = setup();
+      const h2 = await again.start();
+      expect(h2.port).toBe(handle.port);
+      h2.stop();
+    });
+
+    it('reports the end when go-ios exits, and kills nothing twice', async () => {
+      const t = setup();
+      await t.start();
+      t.p.finish({ code: 1, error: new GoIosError('screenshot failed', 'UNKNOWN', 1) });
+      await vi.waitFor(() => expect(t.ends).toHaveLength(1));
+      expect(t.ends[0]).toMatch(/go-ios exited: screenshot failed/);
+    });
+
+    // go-ios v1.3.2 stops its capture loop on a screenshot error but keeps the
+    // HTTP server up, so the only sign is that frames stop.
+    it('ends a stream that stops delivering frames', async () => {
+      const t = setup();
+      vi.useFakeTimers({ toFake: ['setInterval', 'Date'] });
+      try {
+        await t.start();
+        await vi.advanceTimersByTimeAsync(11_500);
+        expect(t.ends).toEqual(['no frame for 10s']);
+        expect(t.p.kill).toHaveBeenCalled();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('ends on a malformed stream', async () => {
+      const t = setup();
+      await t.start();
+      t.server.send(Buffer.from('--x\r\nContent-type: image/jpg\r\n\r\n'));
+      await vi.waitFor(() => expect(t.ends).toHaveLength(1));
+      expect(t.ends[0]).toMatch(/Content-Length/);
+    });
+
+    it('is stopped by stop() and when the device goes offline', async () => {
+      const t = setup();
+      await poll();
+      await t.start();
+      client.listUdids.mockResolvedValue([]);
+      await poll();
+      expect(t.p.kill).toHaveBeenCalled();
+
+      const t2 = setup();
+      await t2.start();
+      mgr.stop();
+      expect(t2.p.kill).toHaveBeenCalled();
+    });
+
+    it('a second start for the same device replaces the first', async () => {
+      const t = setup();
+      await t.start();
+      const p2 = deferredProcess();
+      client.start.mockResolvedValue(p2.proc);
+      await t.start();
+      expect(t.p.kill).toHaveBeenCalled();
+      expect(p2.kill).not.toHaveBeenCalled();
+      mgr.stop();
+    });
+  });
+
   describe('busy tracking', () => {
     it('acquires, refuses a second claim, and releases', () => {
       expect(mgr.tryAcquireBusy(UDID, 'automation')).toBe(true);

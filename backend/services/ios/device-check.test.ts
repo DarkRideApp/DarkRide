@@ -8,6 +8,18 @@ const PNG = Buffer.concat([
   Buffer.from([0, 0, 0x04, 0x9b, 0, 0, 0x0a, 0x50]), // 1179 x 2640
 ]);
 
+function mjpegBody(frames: number): ReadableStream<Uint8Array> {
+  const part = (n: number) => Buffer.concat([
+    Buffer.from(`--BoundaryString\r\nContent-type: image/jpg\r\nContent-Length: ${n}\r\n\r\n`), Buffer.alloc(n, 1), Buffer.from('\r\n\r\n'),
+  ]);
+  return new ReadableStream({
+    start(c) {
+      for (let i = 0; i < frames; i++) c.enqueue(new Uint8Array(part(2048)));
+      c.close();
+    },
+  });
+}
+
 function fakeIo(tunnels: unknown = [{ Udid: UDID, Address: 'fd00::1', RsdPort: 58783, UserspaceTUN: true, UserspaceTUNPort: 60106 }]) {
   const files = new Map<string, string | Buffer>();
   let t = 0;
@@ -16,6 +28,7 @@ function fakeIo(tunnels: unknown = [{ Udid: UDID, Address: 'fd00::1', RsdPort: 5
     now: () => (t += 10),
     sleep: async () => {},
     fetchJson: vi.fn(async () => tunnels),
+    fetch: (async () => new Response(mjpegBody(4), { status: 200 })) as unknown as typeof fetch,
   };
   return { io, files };
 }
@@ -47,6 +60,7 @@ function fakeClient(over: Record<string, any> = {}) {
     kill: vi.fn(async () => true),
     screenshot: vi.fn(async () => PNG),
     listCrashReports: vi.fn(async () => ['JetsamEvent.ips']),
+    start: vi.fn(async () => ({ pid: 1, kill: vi.fn(), exited: new Promise(() => {}) })),
     streamOsTrace: vi.fn(async (_u: string, o: { onEntry: (e: any) => void }) => {
       o.onEntry({ pid: 9, timestamp: 't', levelName: 'Info', message: 'hi', filename: '/usr/libexec/x' });
       return { pid: 1, kill: vi.fn(), exited: Promise.resolve({ code: null, signal: 'SIGTERM' }) };
@@ -144,6 +158,40 @@ describe('device check', () => {
     const steps2 = await runDeviceCheck(b, fakeIo().io, { mount: true, imageDir: '/tmp/img' });
     expect(steps2.find((s) => s.name === 'developer image')).toMatchObject({ ok: true, detail: 'mounted now' });
     expect(b.mountDeveloperImage).toHaveBeenCalledWith(UDID, '/tmp/img');
+  });
+
+  it('measures the fast screen stream and stops go-ios afterwards', async () => {
+    const { io, files } = fakeIo();
+    const client = fakeClient();
+    const steps = await runDeviceCheck(client, io, { streamPort: 9555 });
+    const s = steps.find((x) => x.name.startsWith('fast screen stream'))!;
+    expect(s.ok).toBe(true);
+    expect(s.detail).toMatch(/fps over 4 frames, ~2 KiB per frame/);
+    expect(client.start).toHaveBeenCalledWith(['screenshot', '--stream', '--port=9555'], { udid: UDID });
+    const proc = await client.start.mock.results[0].value;
+    expect(proc.kill).toHaveBeenCalled();
+    expect(JSON.parse(String(files.get('fixtures/stream.json')))).toMatchObject({ frames: 0 });
+  });
+
+  it('does not hang on a stream that sends nothing', async () => {
+    const { io } = fakeIo();
+    io.fetch = (async (_u: string, init?: RequestInit) => {
+      const body = new ReadableStream<Uint8Array>({
+        start(c) { init?.signal?.addEventListener('abort', () => c.error(new Error('aborted'))); },
+      });
+      return new Response(body, { status: 200 });
+    }) as unknown as typeof fetch;
+    const steps = await runDeviceCheck(fakeClient(), io, { streamMs: 10 });
+    expect(steps.find((x) => x.name.startsWith('fast screen stream'))).toMatchObject({ ok: false, detail: 'only 0 frame(s) in 0.01s' });
+  }, 10_000);
+
+  it('fails the stream step when the server never answers, and still stops go-ios', async () => {
+    const { io } = fakeIo();
+    io.fetch = (async () => { throw new Error('ECONNREFUSED'); }) as unknown as typeof fetch;
+    const client = fakeClient();
+    const steps = await runDeviceCheck(client, io);
+    expect(steps.find((x) => x.name.startsWith('fast screen stream'))).toMatchObject({ ok: false });
+    expect((await client.start.mock.results[0].value).kill).toHaveBeenCalled();
   });
 
   it('fails the launch step when go-ios reports no pid', async () => {

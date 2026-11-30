@@ -17,6 +17,7 @@
 import type { GoIosClient } from './go-ios-client';
 import { GoIosError, remedyFor } from './go-ios-errors';
 import { normalizeTunnel } from './ios-tunnel-supervisor';
+import { MjpegReader } from './mjpeg-reader';
 
 export interface CheckStep {
   name: string;
@@ -34,6 +35,8 @@ export interface CheckIo {
   now(): number;
   sleep(ms: number): Promise<void>;
   fetchJson(url: string): Promise<unknown>;
+  /** Raw HTTP, for reading the screen stream's MJPEG body. */
+  fetch: typeof fetch;
 }
 
 export interface CheckOptions {
@@ -46,6 +49,10 @@ export interface CheckOptions {
   launchBundleId?: string;
   /** How long to collect os_trace entries. */
   ostraceMs?: number;
+  /** How long to sample the fast screen stream. */
+  streamMs?: number;
+  /** Port for the fast screen stream. */
+  streamPort?: number;
 }
 
 /** Lockdown and other keys whose values identify a device or its owner. */
@@ -260,6 +267,55 @@ export async function runDeviceCheck(client: GoIosClient, io: CheckIo, opts: Che
     files.push('raw/screenshot.png');
     if (png.length < 8 || png.readUInt32BE(0) !== 0x89504e47) throw new Error('output is not a PNG');
     return `${png.length} bytes, ${png.readUInt32BE(16)}x${png.readUInt32BE(20)} px`;
+  });
+
+  // The opt-in fast live view. Measures what it is worth: frames per second
+  // and frame size. go-ios serves it on 0.0.0.0 for the few seconds this runs.
+  await step('fast screen stream (fps)', async (files) => {
+    const port = opts.streamPort ?? 9599;
+    const sampleMs = opts.streamMs ?? 5000;
+    const proc = await client.start(['screenshot', '--stream', `--port=${port}`], { udid });
+    const abort = new AbortController();
+    try {
+      let res: Response | null = null;
+      for (let i = 0; i < 40 && !res; i++) {
+        try {
+          const r = await io.fetch(`http://127.0.0.1:${port}/`, { signal: abort.signal });
+          if (r.ok && r.body) res = r;
+        } catch { /* not up yet */ }
+        if (!res) await io.sleep(250);
+      }
+      if (!res?.body) throw new Error(`stream server did not answer on port ${port}`);
+      const reader = new MjpegReader();
+      const sizes: number[] = [];
+      let firstAt = 0;
+      let lastAt = 0;
+      const deadline = io.now() + sampleMs;
+      // A stream that goes quiet would block the read forever: cut it off.
+      const cutoff = setTimeout(() => abort.abort(), sampleMs + 5000);
+      try {
+        for await (const chunk of res.body as unknown as AsyncIterable<Uint8Array>) {
+          for (const jpeg of reader.push(Buffer.from(chunk))) {
+            lastAt = io.now();
+            if (!firstAt) firstAt = lastAt;
+            sizes.push(jpeg.length);
+          }
+          if (io.now() >= deadline) break;
+        }
+      } catch (err) {
+        if (!abort.signal.aborted) throw err;
+      } finally {
+        clearTimeout(cutoff);
+      }
+      save(files, 'stream.json', { frames: sizes.length, firstFrameMs: firstAt, spanMs: lastAt - firstAt, bytes: sizes });
+      if (sizes.length < 2) throw new Error(`only ${sizes.length} frame(s) in ${sampleMs / 1000}s`);
+      const fps = ((sizes.length - 1) * 1000) / Math.max(1, lastAt - firstAt);
+      const avgKb = Math.round(sizes.reduce((a, b) => a + b, 0) / sizes.length / 1024);
+      return `${fps.toFixed(1)} fps over ${sizes.length} frames, ~${avgKb} KiB per frame`;
+    } finally {
+      abort.abort();
+      proc.kill();
+    }
   });
 
   await step('crash reports', async (files) => {

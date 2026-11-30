@@ -34,7 +34,7 @@ and running on the device (see [WebDriverAgent](#webdriveragent-ui-automation)).
 | | Discovery, pairing, model, OS version, battery | ✅ | ✅ | ✅ |
 | | Emulators | ✅ | ❌ | ❌ |
 | | Root | ✅ on rooted devices | ❌ | ❌ |
-| **Live view** | Screen | ✅ H.264 video (scrcpy), up to 30 fps | ⚠️ screenshot polling, slow | ⚠️ screenshot polling, up to ~5 fps |
+| **Live view** | Screen | ✅ H.264 video (scrcpy), up to 30 fps | ⚠️ screenshot polling, slow; faster with the [opt-in stream](#faster-live-view-opt-in) | ⚠️ screenshot polling, up to ~5 fps, or the opt-in stream |
 | | Touch, swipe, long-press | ✅ multi-touch | ❌ view only | ✅ single touch |
 | | Keyboard and text | ✅ | ❌ | ✅ typing |
 | | Hardware buttons | ✅ back, home, recents, power, volume | ❌ | ⚠️ home and volume |
@@ -71,8 +71,8 @@ and running on the device (see [WebDriverAgent](#webdriveragent-ui-automation)).
 | **Sessions** | History, logs, screenshots, captured traffic | ✅ | ✅ | ✅ |
 
 Frida, shell, root, pulling apps and decrypting certificate-pinned traffic are not available on a stock iPhone
-whatever the tooling; they stay Android-only. The iOS live view rates above are for the current screenshot
-polling and have not been measured on a device yet.
+whatever the tooling; they stay Android-only. None of the iOS live view rates have been measured on a device
+yet.
 
 ## Prerequisites
 
@@ -170,6 +170,18 @@ background: the live view is read-only until then, and UI calls in a script fail
 use `POST /v1/device/wda/launch/:udid`, `…/wda/stop/:udid` and `GET …/wda/status/:udid`. WebDriverAgent listens
 on a local port in `9400–9499`.
 
+## Faster live view (opt-in)
+
+By default the live view takes one screenshot at a time. Setting `ios_fast_stream` to `true` (or
+`IOS_FAST_STREAM=1`) makes it use go-ios's screen stream instead: one long-running `ios screenshot --stream`
+per device that pushes JPEG frames continuously, with no signing identity needed. If the stream fails to
+start, stops delivering frames for 10 seconds, or exits, the view says so and goes back to screenshots.
+
+> **Warning.** go-ios serves this stream on **every network interface** (`0.0.0.0`), with no password, on a
+> port in `9500–9599`. While a live view is open, anyone who can reach the DarkRide host on that port can watch
+> the device's screen. Only turn it on when the host is on a network you trust, or firewall that port range.
+> In Docker the stream stays inside the container unless you publish those ports.
+
 ## Capturing HTTPS traffic
 
 Capture works as before: start a capture, scan the WireGuard QR code with the WireGuard app on the phone and
@@ -184,6 +196,7 @@ leave the phone's tunnel and certificate to you.
 | `GO_IOS_PATH` | Use this `ios` binary instead of downloading the pinned release. |
 | `GO_IOS_AGENT_HOST`, `GO_IOS_AGENT_PORT` | Where the tunnel agent listens (default `127.0.0.1:60105`). If an agent is already answering there, DarkRide uses it instead of starting its own. |
 | `USBMUXD_SOCKET_ADDRESS` | Reach a usbmuxd on another host. |
+| `ios_fast_stream` setting / `IOS_FAST_STREAM` | `true` for the faster live view. Off by default: see the warning under [Faster live view](#faster-live-view-opt-in). |
 | `ios_wda_bundle_id` setting / `IOS_WDA_BUNDLE_ID` | Bundle id of the installed WebDriverAgent runner, when DarkRide cannot find it by name. |
 
 The go-ios release is pinned in `backend/services/ios/go-ios-binary.ts`, with its sha256.

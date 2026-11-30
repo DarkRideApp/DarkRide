@@ -2,7 +2,8 @@
  * Checks DarkRide's go-ios integration against a real iPhone, for everything
  * that needs no Apple signing identity: discovery, pairing, device details,
  * battery, Developer Mode, the tunnel agent, the developer image, apps, the
- * process list, app launch/kill, screenshots, crash reports and the device log.
+ * process list, app launch/kill, screenshots, the opt-in fast screen stream's
+ * frame rate, crash reports and the device log.
  *
  *   npx tsx scripts/ios-device-check.ts [--udid <udid>] [--mount] [--out <dir>] [--bundle <id>]
  *
@@ -74,6 +75,7 @@ async function main(): Promise<number> {
       now: () => Date.now(),
       sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
       fetchJson: async (url) => (await fetch(url, { signal: AbortSignal.timeout(2000) })).json(),
+      fetch,
     }, { udid: args.udid, mount: args.mount, imageDir: path.join(iosDir, 'devimages'), launchBundleId: args.bundle });
 
     const report = formatReport(steps, {

@@ -581,7 +581,23 @@ Found by checking the code against the go-ios v1.3.2 source and the WebDriverAge
   now dropped until the size is known, the size is re-checked every ~2 s, and viewers are re-announced with it.
   Script UI calls wait for a start in progress rather than failing "not running".
 
+### Faster live view without signing
+
+`ios screenshot --stream` (go-ios v1.3.2, `ios/instruments/screenshot.go`) keeps one instruments connection open,
+takes screenshots back to back, converts each PNG to JPEG and serves them as multipart MJPEG. It removes the
+per-frame process start and connection setup of `ios screenshot`. Two problems in v1.3.2: it listens on
+`0.0.0.0` with no flag to change it and no authentication, and when a screenshot fails its capture loop stops
+while the HTTP server keeps running. DarkRide therefore uses it only behind the `ios_fast_stream` setting (off by
+default, documented with a warning), treats 10 s without a frame as a dead stream, and falls back to polling.
+A bind-address flag for go-ios would remove the warning; the setting can then default on.
+
+The faster routes not taken yet: WebDriverAgent's own MJPEG server (needs signing), DeviceKit's H.264 stream
+(needs signing; licence unchecked), and USB screen mirroring (the QuickTime protocol; no signing, 30–60 fps, to be
+investigated on a device).
+
 ### Still unverified — needs a real device (Appendix A)
+
+- The fast stream's real frame rate, and whether go-ios's stream server comes up on iOS 17.4+ through the tunnel.
 
 - Error strings that come from the device, not go-ios, so they could not be checked against its source: the
   untrusted-developer message (`DEVELOPER_NOT_TRUSTED`), `InvalidHostID` and `UserDeniedPairing` (`NOT_PAIRED`).
