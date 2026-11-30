@@ -82,9 +82,9 @@ function createMockDb(): any {
   };
 }
 
-function createTestApp(deviceManager: DeviceManager, db?: any) {
+function createTestApp(deviceManager: DeviceManager, db?: any, iosDeviceManager?: any) {
   clearEndpoints();
-  registerDeviceEndpoints(deviceManager, db);
+  registerDeviceEndpoints(deviceManager, db, iosDeviceManager);
   const app = express();
   app.use(express.json());
   app.use(getApiRouter());
@@ -123,6 +123,22 @@ describe('Device API', () => {
       const busy = await request(app).get('/v1/device/list');
       expect(busy.body.data[0].isBusy).toBe(true);
       expect(busy.body.data[0].busyReason).toBe('frida');
+    });
+
+    it('lists an iOS device once, with the iOS manager status, when both managers return it', async () => {
+      // The Android manager reads every row of the shared devices table, iOS rows included (never online there).
+      mockManager = createMockDeviceManager({
+        getAllDeviceStatuses: vi.fn().mockResolvedValue([
+          { id: 'IOS001', platform: 'ios', isOnline: false },
+          { id: 'DEV001', platform: 'android', isOnline: true },
+        ]),
+      });
+      const ios = { getAllDeviceStatuses: vi.fn().mockResolvedValue([{ id: 'IOS001', platform: 'ios', isOnline: true }]) };
+      app = createTestApp(mockManager, undefined, ios);
+
+      const res = await request(app).get('/v1/device/list');
+      expect(res.body.data.map((d: any) => d.id)).toEqual(['DEV001', 'IOS001']);
+      expect(res.body.data[1].isOnline).toBe(true);
     });
 
     it('should return 500 on error', async () => {
