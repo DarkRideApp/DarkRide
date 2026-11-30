@@ -12,6 +12,7 @@ import type { IosDeviceManager } from '../services/ios-device-manager';
 import { ensureMinicap, ensureMinitouch, getScrcpyServerJar, SCRCPY_VERSION } from '../services/vendor-manager';
 import { createLoggers } from '../logs';
 import { StreamBroadcaster } from './h264/stream-broadcaster';
+import { ScrcpyVideoFramer } from './h264/scrcpy-framer';
 import { newAdapterState, onReset, onTick, bitrateForTier, AdapterState } from './h264/bitrate-adapter';
 import { KeyframeCoordinator } from './h264/keyframe-coordinator';
 import { ControlChannel, type HeldPointers, type InputStateReason } from './h264/control-channel';
@@ -968,6 +969,7 @@ export function attachScrcpyH264Pipeline(stream: DeviceStream, scrcpySocket: Soc
     }
   }
   let h264BytesReceived = 0;
+  const framer = new ScrcpyVideoFramer();
   scrcpySocket.on('data', (chunk: Buffer) => {
     if (h264BytesReceived === 0 && generation === stream.scrcpyGeneration) {
       log(`scrcpy: first H.264 data received for ${stream.deviceId} (${chunk.length} bytes)`);
@@ -986,7 +988,17 @@ export function attachScrcpyH264Pipeline(stream: DeviceStream, scrcpySocket: Soc
       }
     }
     h264BytesReceived += chunk.length;
-    stream.broadcaster?.ingest(chunk);
+    let packets;
+    try {
+      packets = framer.push(chunk);
+    } catch (err: any) {
+      // Out of step with scrcpy's framing: nothing after this can be trusted.
+      // Closing the socket takes the normal scrcpy-died restart path.
+      error(`scrcpy video framing failed for ${stream.deviceId}: ${err.message}`);
+      scrcpySocket.destroy();
+      return;
+    }
+    for (const p of packets) stream.broadcaster?.ingest(p.data);
   });
   scrcpySocket.on('end', () => {
     log(`scrcpy socket closed for ${stream.deviceId} (${h264BytesReceived} bytes total)`);
@@ -1068,7 +1080,14 @@ export function buildScrcpyServerArgs(o: { version: string; maxSize: number; max
     // device clipboard change back to us as a device message.
     'clipboard_autosync=false',
     'cleanup=false',
-    'raw_stream=true',
+    // Framed video (scrcpy's 12-byte header per packet), no other metadata.
+    // raw_stream=true would turn all four off; without the frame header the
+    // host cannot tell where a frame ends, and a frame split across socket
+    // reads went out cut short (see ScrcpyVideoFramer).
+    'send_frame_meta=true',
+    'send_device_meta=false',
+    'send_codec_meta=false',
+    'send_dummy_byte=false',
     'stay_awake=true',
     'power_off_on_close=false',
     `max_size=${o.maxSize}`,

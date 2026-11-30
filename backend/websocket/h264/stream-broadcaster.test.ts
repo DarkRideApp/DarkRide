@@ -157,6 +157,36 @@ describe('StreamBroadcaster', () => {
     });
   });
 
+  describe('pictures with several slices', () => {
+    // Slice header byte after the NAL header: first bit 1 = first_mb_in_slice 0 (a new picture);
+    // bits 010 = first_mb_in_slice 1 (a continuation slice of the same picture).
+    it('sends all slices of one picture as one frame', () => {
+      const bc = new StreamBroadcaster(() => 1000);
+      const ws = makeWS();
+      bc.addViewer('v1', ws as any);
+      bc.ingest(Buffer.concat([
+        sc4, nalHeader(7), Buffer.from([0xaa]),
+        sc4, nalHeader(8), Buffer.from([0xbb]),
+        sc4, nalHeader(5), Buffer.from([0x88, 0x01]), // IDR, first slice
+        sc4, nalHeader(5), Buffer.from([0x40, 0x02]), // IDR, second slice
+      ]));
+      bc.ingest(Buffer.concat([
+        sc4, nalHeader(1), Buffer.from([0x9a, 0x03]), // delta, first slice
+        sc4, nalHeader(1), Buffer.from([0x40, 0x04]), // delta, second slice
+        sc4, nalHeader(1), Buffer.from([0x9a, 0x05]), // next picture
+      ]));
+
+      const msgs = ws.send.mock.calls.map((c: any[]) => c[0] as Buffer);
+      expect(msgs.map(msgTypeOf)).toEqual([FrameMsgType.CONFIG, FrameMsgType.KEYFRAME, FrameMsgType.DELTA, FrameMsgType.DELTA]);
+      expect(msgs[1].subarray(14)).toEqual(Buffer.concat([
+        sc4, nalHeader(5), Buffer.from([0x88, 0x01]), sc4, nalHeader(5), Buffer.from([0x40, 0x02]),
+      ]));
+      expect(msgs[2].subarray(14)).toEqual(Buffer.concat([
+        sc4, nalHeader(1), Buffer.from([0x9a, 0x03]), sc4, nalHeader(1), Buffer.from([0x40, 0x04]),
+      ]));
+    });
+  });
+
   describe('join keyframe', () => {
     it('invokes onKeyframeWanted with the viewer id when a viewer joins', () => {
       const onKeyframeWanted = vi.fn();
