@@ -595,6 +595,17 @@ The faster routes not taken yet: WebDriverAgent's own MJPEG server (needs signin
 (needs signing; licence unchecked), and USB screen mirroring (the QuickTime protocol; no signing, 30–60 fps, to be
 investigated on a device).
 
+### Verified with a real iPhone (Windows 11, Apple Devices app, go-ios v1.3.2, 2026-12-01)
+
+- The pinned `go-ios-win.zip` downloads and installs, `ios list` finds the phone over USB, and the userspace
+  tunnel agent starts and reports ready.
+- A phone whose trust had been reset fails `lockdown get` with
+  `failed to start new lockdown session: InvalidHostID`, classified `NOT_PAIRED` as intended.
+- `ios pair` does not wait for the Trust tap: the first call fails with
+  `Please accept the PairingDialog on the device and run pairing again!` even with the dialog already on
+  screen, and the next call after the tap succeeds. `GoIosClient.pair` now retries that case every 2 s for up to
+  60 s; the device check takes `--pair`.
+
 ### Still unverified — needs a real device (Appendix A)
 
 - The fast stream's real frame rate, and whether go-ios's stream server comes up on iOS 17.4+ through the tunnel.

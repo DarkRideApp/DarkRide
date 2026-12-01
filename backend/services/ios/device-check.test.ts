@@ -147,6 +147,32 @@ describe('device check', () => {
     expect(steps[2].detail).toMatch(/NOT_PAIRED.*Trust This Computer/);
   });
 
+  it('with --pair, pairs an unpaired device and carries on', async () => {
+    const { io } = fakeIo();
+    const values = { ProductType: 'iPhone15,2', ProductVersion: '17.5.1', DeviceName: 'x', BuildVersion: 'y' };
+    const client = fakeClient({
+      lockdownValues: vi.fn()
+        .mockRejectedValueOnce(new GoIosError('failed to start new lockdown session: InvalidHostID', 'NOT_PAIRED'))
+        .mockResolvedValue(values),
+      pair: vi.fn(async () => {}),
+    });
+    const steps = await runDeviceCheck(client, io, { pair: true });
+    expect(client.pair).toHaveBeenCalledWith(UDID);
+    expect(steps.find((s) => s.name.startsWith('lockdown'))).toMatchObject({ ok: true });
+    expect(steps.length).toBeGreaterThan(3);
+  });
+
+  it('without --pair, says how to pair and does not pair', async () => {
+    const { io } = fakeIo();
+    const client = fakeClient({
+      lockdownValues: vi.fn(async () => { throw new GoIosError('InvalidHostID', 'NOT_PAIRED'); }),
+      pair: vi.fn(),
+    });
+    const steps = await runDeviceCheck(client, io);
+    expect(client.pair).not.toHaveBeenCalled();
+    expect(steps.at(-1)!.detail).toMatch(/Rerun with --pair/);
+  });
+
   it('only mounts the developer image when asked to', async () => {
     const unmounted = (c: any) => { const run = c.run; c.run = vi.fn(async (a: string[]) => a.join(' ') === 'image list' ? { stdout: '', stderr: '', logs: [], exitCode: 0 } : run(a)); return c; };
     const a = unmounted(fakeClient());

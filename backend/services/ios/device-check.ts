@@ -41,6 +41,8 @@ export interface CheckIo {
 
 export interface CheckOptions {
   udid?: string;
+  /** Pair when the device is not paired, waiting for the Trust tap. */
+  pair?: boolean;
   /** Mount the developer image when it is missing (downloads it the first time). */
   mount?: boolean;
   /** Where the developer image is cached when mounting. */
@@ -183,7 +185,17 @@ export async function runDeviceCheck(client: GoIosClient, io: CheckIo, opts: Che
 
   let version: string | null = null;
   const paired = await step('lockdown get (pairing, device details)', async (files) => {
-    const v = await client.lockdownValues(udid);
+    let v: Record<string, any>;
+    try {
+      v = await client.lockdownValues(udid);
+    } catch (err) {
+      if (!(err instanceof GoIosError) || err.code !== 'NOT_PAIRED') throw err;
+      if (!opts.pair) {
+        throw new GoIosError(`${err.message}. Rerun with --pair to pair now (tap Trust on the device when asked)`, 'NOT_PAIRED');
+      }
+      await client.pair(udid);
+      v = await client.lockdownValues(udid);
+    }
     save(files, 'lockdown.json', v);
     version = typeof v.ProductVersion === 'string' ? v.ProductVersion : null;
     return `iOS ${version ?? '?'}, ${String(v.ProductType ?? '?')}; ${shapeCheck(v, ['ProductType', 'ProductVersion', 'DeviceName', 'BuildVersion'])}`;

@@ -71,6 +71,9 @@ describe('log parsing', () => {
     expect(classifyError('ConnectToServiceTunnelIface: Cannot connect to x, missing tunnel address and RSD port. To start the tunnel, run `ios tunnel start`')).toBe('TUNNEL_REQUIRED');
     expect(classifyError('could not retrieve PairRecord with error: x')).toBe('NOT_PAIRED');
     expect(classifyError('lockdown: InvalidHostID')).toBe('NOT_PAIRED');
+    // Verbatim from a real iPhone whose trust had been reset (Windows, go-ios v1.3.2, 2026-12-01).
+    expect(classifyError('failed connecting to lockdown: StartSession failed: {EnableSessionSSL:false Request: SessionID: Error:} error: failed to start new lockdown session: InvalidHostID')).toBe('NOT_PAIRED');
+    expect(classifyError('Pairing failed: Please accept the PairingDialog on the device and run pairing again!')).toBe('NOT_PAIRED');
     expect(classifyError('Waiting for the user to tap Trust This Computer')).toBe('NOT_PAIRED');
     // A free-account WebDriverAgent whose developer is not trusted yet: the
     // fix is in Settings, not pairing, so it must not read as NOT_PAIRED.
@@ -192,6 +195,37 @@ describe('GoIosClient.run', () => {
     ac.abort();
     expect((await pending).code).toBe('CANCELLED');
     expect(killed()).toBe(true);
+  });
+
+  describe('pair', () => {
+    // Verbatim from go-ios v1.3.2 on Windows against a real iPhone, 2026-12-01:
+    // the first `ios pair` fails while the Trust dialog is up, the next one after
+    // the tap succeeds.
+    const PENDING = '{"time":"2026-12-01T11:48:00.6728501Z","level":"ERROR","msg":"Pairing failed","err":"Please accept the PairingDialog on the device and run pairing again!"}\n';
+    const PAIRED = '{"time":"2026-12-01T11:48:04.6088655Z","level":"INFO","msg":"Successfully paired <udid>"}\n';
+    const noSleep = async () => {};
+
+    it('waits for the user to tap Trust, retrying while the dialog is up', async () => {
+      let n = 0;
+      const { spawn, calls } = fakeSpawn(() => (++n < 3 ? { stderr: PENDING, code: 1 } : { stderr: PAIRED }));
+      await client(spawn).pair('U1', { sleep: noSleep });
+      expect(calls.map((c) => c.args)).toEqual([['pair', '--udid=U1'], ['pair', '--udid=U1'], ['pair', '--udid=U1']]);
+    });
+
+    it('gives up with a clear message when nobody taps Trust', async () => {
+      const { spawn } = fakeSpawn({ stderr: PENDING, code: 1 });
+      const err = await client(spawn).pair('U1', { waitMs: 0, sleep: noSleep }).catch((e) => e);
+      expect(err).toBeInstanceOf(GoIosError);
+      expect(err.code).toBe('NOT_PAIRED');
+      expect(err.message).toMatch(/tap "Trust"/);
+    });
+
+    it('does not retry other failures', async () => {
+      const { spawn, calls } = fakeSpawn({ stderr: NO_DEVICE_ERR, code: 1 });
+      const err = await client(spawn).pair('U1', { sleep: noSleep }).catch((e) => e);
+      expect(err.code).toBe('DEVICE_NOT_FOUND');
+      expect(calls).toHaveLength(1);
+    });
   });
 
   it('reports a missing binary distinctly', async () => {

@@ -5,7 +5,10 @@
  * process list, app launch/kill, screenshots, the opt-in fast screen stream's
  * frame rate, crash reports and the device log.
  *
- *   npx tsx scripts/ios-device-check.ts [--udid <udid>] [--mount] [--out <dir>] [--bundle <id>]
+ *   npx tsx scripts/ios-device-check.ts [--udid <udid>] [--pair] [--mount] [--out <dir>] [--bundle <id>]
+ *
+ * --pair pairs an unpaired device (tap Trust when asked); --mount mounts the
+ * developer image if it is missing.
  *
  * Before running: connect the phone by USB, unlock it, tap Trust, and turn on
  * Developer Mode. On Linux, usbmuxd must be running. Stop the DarkRide server
@@ -28,12 +31,12 @@ import { IosTunnelSupervisor } from '../backend/services/ios/ios-tunnel-supervis
 import { runDeviceCheck, formatReport } from '../backend/services/ios/device-check';
 import { getDataRoot } from '../backend/config/paths';
 
-const USAGE = 'Usage: npx tsx scripts/ios-device-check.ts [--udid <udid>] [--mount] [--out <dir>] [--bundle <id>]';
+const USAGE = 'Usage: npx tsx scripts/ios-device-check.ts [--udid <udid>] [--pair] [--mount] [--out <dir>] [--bundle <id>]';
 
-export interface Args { udid?: string; mount: boolean; out: string; bundle?: string }
+export interface Args { udid?: string; mount: boolean; pair: boolean; out: string; bundle?: string }
 
 export function parseArgs(argv: string[], now: Date, dataRoot: string): Args {
-  const args: Args = { mount: false, out: path.join(dataRoot, `ios-device-check-${now.toISOString().replace(/[:.]/g, '-')}`) };
+  const args: Args = { mount: false, pair: false, out: path.join(dataRoot, `ios-device-check-${now.toISOString().replace(/[:.]/g, '-')}`) };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     const value = (): string => {
@@ -45,6 +48,7 @@ export function parseArgs(argv: string[], now: Date, dataRoot: string): Args {
     else if (a === '--out') args.out = value();
     else if (a === '--bundle') args.bundle = value();
     else if (a === '--mount') args.mount = true;
+    else if (a === '--pair') args.pair = true;
     else if (a === '--help' || a === '-h') { console.log(USAGE); process.exit(0); }
     else throw new Error(`Unknown argument ${a}\n${USAGE}`);
   }
@@ -76,7 +80,7 @@ async function main(): Promise<number> {
       sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
       fetchJson: async (url) => (await fetch(url, { signal: AbortSignal.timeout(2000) })).json(),
       fetch,
-    }, { udid: args.udid, mount: args.mount, imageDir: path.join(iosDir, 'devimages'), launchBundleId: args.bundle });
+    }, { udid: args.udid, pair: args.pair, mount: args.mount, imageDir: path.join(iosDir, 'devimages'), launchBundleId: args.bundle });
 
     const report = formatReport(steps, {
       date: new Date().toISOString(),
@@ -84,8 +88,8 @@ async function main(): Promise<number> {
       host: `${platform()} ${release()}`,
     });
     writeFileSync(path.join(out, 'report.md'), report);
-    console.log(report);
-    console.log(`Output: ${out} (fixtures/ is shape-only; raw/ is personal, never commit it)`);
+    // stdout directly: importing the backend logger makes console.log echo every line a second time.
+    process.stdout.write(`${report}\nOutput: ${out} (fixtures/ is shape-only; raw/ is personal, never commit it)\n`);
     return steps.some((s) => !s.ok) ? 1 : 0;
   } finally {
     await tunnel.stop();

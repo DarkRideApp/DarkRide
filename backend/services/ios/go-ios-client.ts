@@ -310,8 +310,35 @@ export class GoIosClient {
     return this.json<Record<string, any>>(['lockdown', 'get', '--domain=com.apple.mobile.battery'], { udid });
   }
 
-  async pair(udid: string): Promise<void> {
-    await this.run(['pair'], { udid, timeoutMs: 60_000 });
+  /**
+   * Pair with the device, waiting for the user to tap Trust. go-ios v1.3.2
+   * does not wait: while the Trust dialog is up (even one already on screen
+   * before the call) `ios pair` fails with "Please accept the PairingDialog on
+   * the device and run pairing again!", and a second call after the tap
+   * succeeds. Seen on a real iPhone, 2026-12-01. So retry that case every
+   * `pollMs` until `waitMs` runs out; any other failure (the user tapped Don't
+   * Trust, no device) is thrown at once.
+   */
+  async pair(udid: string, opts: { waitMs?: number; pollMs?: number; sleep?: (ms: number) => Promise<void> } = {}): Promise<void> {
+    const waitMs = opts.waitMs ?? 60_000;
+    const pollMs = opts.pollMs ?? 2000;
+    const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+    const deadline = Date.now() + waitMs;
+    for (;;) {
+      try {
+        await this.run(['pair'], { udid, timeoutMs: 30_000 });
+        return;
+      } catch (err) {
+        if (!(err instanceof GoIosError) || !isPairingDialogPending(err.message)) throw err;
+        if (Date.now() + pollMs > deadline) {
+          throw new GoIosError(
+            `Pairing timed out after ${Math.round(waitMs / 1000)}s: tap "Trust" on the device (it may ask for the passcode) and try again`,
+            'NOT_PAIRED', err.exitCode, err.command, err.logs,
+          );
+        }
+        await sleep(pollMs);
+      }
+    }
   }
 
   async developerModeEnabled(udid: string): Promise<boolean> {
@@ -448,6 +475,11 @@ export class GoIosClient {
       },
     });
   }
+}
+
+/** go-ios's "the Trust dialog is still up" pairing failure (v1.3.2 wording, and the lockdown error name). */
+export function isPairingDialogPending(message: string): boolean {
+  return /accept the PairingDialog|PairingDialogResponsePending/i.test(message);
 }
 
 /** Parse a command's stdout as JSON, tolerating leading noise by falling back to the last line. */
