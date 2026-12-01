@@ -1,9 +1,6 @@
 import { describe, it, expect, beforeEach } from 'vitest';
 import Database from 'better-sqlite3';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
-import express from 'express';
-import request from 'supertest';
-import cookieParser from 'cookie-parser';
 import fs from 'fs';
 import path from 'path';
 import * as schema from './schema';
@@ -12,7 +9,7 @@ import { ApiKeyManager } from '../auth/api-key-manager';
 import { OAuthTokenManager } from '../auth/oauth-token-manager';
 import { authenticateBearer } from '../auth/bearer';
 import { createAuthMiddleware } from '../auth/middleware';
-import { clearEndpoints, getApiRouter } from '../api/api-service';
+import { clearEndpoints, handleWebSocketRestApi } from '../api/api-service';
 import { registerCredentialsEndpoints } from '../api/credentials';
 import { registerProxyEndpoints } from '../api/proxies';
 import { resolveToolAccess } from '../services/automation-authors';
@@ -142,7 +139,6 @@ describe('migration 0105 on the full migration chain', () => {
 
   let sqlite: Database.Database;
   let db: ReturnType<typeof drizzle<typeof schema>>;
-  let app: express.Express;
 
   beforeEach(() => {
     sqlite = new Database(':memory:');
@@ -156,11 +152,6 @@ describe('migration 0105 on the full migration chain', () => {
     clearEndpoints();
     registerCredentialsEndpoints(db as any);
     registerProxyEndpoints(db as any);
-    app = express();
-    app.use(express.json());
-    app.use(cookieParser());
-    app.use(createAuthMiddleware(db as any, []));
-    app.use(getApiRouter());
   });
 
   function addUser(username: string, scopes: string[]): number {
@@ -178,11 +169,22 @@ describe('migration 0105 on the full migration chain', () => {
     return id;
   }
 
-  const get = (path: string, auth: { bearer?: string; sid?: string }) => {
-    const r = request(app).get(path);
-    if (auth.bearer) r.set('Authorization', `Bearer ${auth.bearer}`);
-    if (auth.sid) r.set('Cookie', `darkride_sid=${auth.sid}`);
-    return r;
+  /** Authenticate with the real auth middleware, then dispatch to the registered route. */
+  const get = async (path: string, auth: { bearer?: string; sid?: string }) => {
+    const req: any = {
+      path,
+      ip: '203.0.113.9',
+      headers: auth.bearer ? { authorization: `Bearer ${auth.bearer}` } : {},
+      cookies: auth.sid ? { darkride_sid: auth.sid } : {},
+    };
+    let denied: number | undefined;
+    const res: any = { status: (code: number) => { denied = code; return res; }, json: () => res };
+    createAuthMiddleware(db as any, [])(req, res, () => {});
+    if (denied) return { status: denied, body: null };
+
+    const sent: string[] = [];
+    await handleWebSocketRestApi('GET', path, undefined, 'r', { send: (m: string) => sent.push(m) } as any, req.authUser);
+    return JSON.parse(sent[0]) as { status: number; body: any };
   };
 
   it('keeps raw credential values for an API key, OAuth token and browser session that held the read scope', async () => {
