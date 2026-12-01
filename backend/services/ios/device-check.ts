@@ -55,6 +55,8 @@ export interface CheckOptions {
   streamMs?: number;
   /** Port for the fast screen stream. */
   streamPort?: number;
+  /** Total time allowed to get the stream server's response headers. */
+  streamConnectMs?: number;
 }
 
 /** Lockdown and other keys whose values identify a device or its owner. */
@@ -284,7 +286,8 @@ export async function runDeviceCheck(client: GoIosClient, io: CheckIo, opts: Che
   // The opt-in fast live view. Measures what it is worth: frames per second
   // and frame size. go-ios serves it on 0.0.0.0 for the few seconds this runs.
   await step('fast screen stream (fps)', async (files) => {
-    const port = opts.streamPort ?? 9599;
+    // go-ios 1.3.2 ignores --port here and always serves on 3333 (see ios-device-manager.ts).
+    const port = opts.streamPort ?? 3333;
     const sampleMs = opts.streamMs ?? 5000;
     // Keep go-ios's own log lines: when the server never answers, they say why.
     const logs: string[] = [];
@@ -297,15 +300,32 @@ export async function runDeviceCheck(client: GoIosClient, io: CheckIo, opts: Che
     const abort = new AbortController();
     try {
       let res: Response | null = null;
-      for (let i = 0; i < 40 && !res && !exited; i++) {
+      let lastFetchError = '';
+      const connectMs = opts.streamConnectMs ?? 10_000;
+      const connectDeadline = Date.now() + connectMs;
+      while (!res && !exited && Date.now() < connectDeadline) {
+        // A server that accepts but never sends headers must not hang the step:
+        // give each attempt 5 s to get headers. The timer is cleared once they
+        // arrive, so it never cuts the body off.
+        const attempt = new AbortController();
+        const onOuterAbort = () => attempt.abort();
+        abort.signal.addEventListener('abort', onOuterAbort, { once: true });
+        const waitMs = Math.max(1, Math.min(5000, connectDeadline - Date.now()));
+        const headerTimer = setTimeout(() => attempt.abort(new Error(`no response headers within ${waitMs} ms`)), waitMs);
         try {
-          const r = await io.fetch(`http://127.0.0.1:${port}/`, { signal: abort.signal });
+          const r = await io.fetch(`http://127.0.0.1:${port}/`, { signal: attempt.signal });
           if (r.ok && r.body) res = r;
-        } catch { /* not up yet */ }
-        if (!res) await io.sleep(250);
+          else lastFetchError = `HTTP ${r.status}`;
+        } catch (err: any) {
+          // undici hides the socket error in `cause` (ECONNREFUSED, ECONNRESET, a timeout…).
+          lastFetchError = [err?.message, err?.cause?.code ?? err?.cause?.message].filter(Boolean).join(': ');
+        } finally {
+          clearTimeout(headerTimer);
+        }
+        if (!res && Date.now() < connectDeadline) await new Promise((r) => setTimeout(r, 250));
       }
       if (!res?.body) {
-        const why = exited ? `go-ios ${exited}` : 'go-ios still running';
+        const why = (exited ? `go-ios ${exited}` : 'go-ios still running') + (lastFetchError ? `; last attempt: ${lastFetchError}` : '');
         const said = logs.length ? `; go-ios said: ${logs.slice(-3).join(' | ')}` : '; go-ios logged nothing';
         throw new Error(`stream server did not answer on port ${port} (${why}${said})`);
       }

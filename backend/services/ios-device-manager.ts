@@ -163,7 +163,17 @@ function isFreePort(port: number, host = '127.0.0.1'): Promise<boolean> {
   });
 }
 
-/** Ports for `ios screenshot --stream`, clear of the bridge (9100s), stream (9200–9399) and WDA (9400s) ranges. */
+/**
+ * The port `ios screenshot --stream` listens on. go-ios v1.3.2 ignores
+ * `--port` for this command (docopt parses --port as a list because `ios
+ * forward` repeats it, and the lookup's error is dropped), so it always uses
+ * its default, 3333. Seen on a real iPhone, 2026-12-01. One fast stream can
+ * therefore run at a time. Once the pinned go-ios honours --port, set
+ * GO_IOS_STREAM_HONOURS_PORT and the range below is used instead.
+ */
+const GO_IOS_STREAM_DEFAULT_PORT = 3333;
+const GO_IOS_STREAM_HONOURS_PORT = false;
+/** Used when go-ios honours --port: clear of the bridge (9100s), stream (9200–9399) and WDA (9400s) ranges. */
 const SCREEN_STREAM_PORT_START = 9500;
 const SCREEN_STREAM_PORT_END = 9599;
 /** How long the stream server gets to start answering. */
@@ -949,6 +959,16 @@ export class IosDeviceManager {
   }
 
   private async allocateScreenStreamPort(): Promise<number> {
+    if (!GO_IOS_STREAM_HONOURS_PORT) {
+      const port = GO_IOS_STREAM_DEFAULT_PORT;
+      if (this.screenStreamPorts.has(port)) {
+        throw new Error(`Another iOS device is using the fast stream (go-ios 1.3.2 always serves it on port ${port}); this one uses screenshots`);
+      }
+      this.screenStreamPorts.add(port);
+      if (await isFreePort(port, '0.0.0.0')) return port;
+      this.screenStreamPorts.delete(port);
+      throw new Error(`Port ${port}, which go-ios's screen stream always uses, is taken by another program`);
+    }
     for (let port = SCREEN_STREAM_PORT_START; port <= SCREEN_STREAM_PORT_END; port++) {
       if (this.screenStreamPorts.has(port)) continue;
       this.screenStreamPorts.add(port);

@@ -229,11 +229,29 @@ describe('device check', () => {
     expect(s.detail).not.toMatch(/agent is not running/);
   });
 
+  it('gives up on a server that accepts but never sends headers, and says so', async () => {
+    const { io } = fakeIo();
+    io.fetch = ((_u: string, init?: RequestInit) => new Promise((_resolve, reject) => {
+      init?.signal?.addEventListener('abort', () => reject(Object.assign(new Error('This operation was aborted'), { cause: init.signal!.reason })));
+    })) as unknown as typeof fetch;
+    const started = Date.now();
+    const steps = await runDeviceCheck(fakeClient(), io, { streamConnectMs: 300 });
+    expect(Date.now() - started).toBeLessThan(3000);
+    expect(steps.find((x) => x.name.startsWith('fast screen stream'))!.detail).toMatch(/no response headers within/);
+  });
+
+  it('reports the socket error behind a failed connection', async () => {
+    const { io } = fakeIo();
+    io.fetch = (async () => { throw Object.assign(new TypeError('fetch failed'), { cause: Object.assign(new Error('connect ECONNREFUSED 127.0.0.1:9599'), { code: 'ECONNREFUSED' }) }); }) as unknown as typeof fetch;
+    const steps = await runDeviceCheck(fakeClient(), io, { streamConnectMs: 300 });
+    expect(steps.find((x) => x.name.startsWith('fast screen stream'))!.detail).toMatch(/last attempt: fetch failed: ECONNREFUSED/);
+  });
+
   it('fails the stream step when the server never answers, and still stops go-ios', async () => {
     const { io } = fakeIo();
     io.fetch = (async () => { throw new Error('ECONNREFUSED'); }) as unknown as typeof fetch;
     const client = fakeClient();
-    const steps = await runDeviceCheck(client, io);
+    const steps = await runDeviceCheck(client, io, { streamConnectMs: 300 });
     expect(steps.find((x) => x.name.startsWith('fast screen stream'))).toMatchObject({ ok: false });
     expect((await client.start.mock.results[0].value).kill).toHaveBeenCalled();
   });

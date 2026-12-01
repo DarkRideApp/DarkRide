@@ -616,6 +616,12 @@ investigated on a device).
   without), and classifies the failure with the Windows fix (a one-time `certutil -user -addstore Root`).
 - The tunnel's JSON tags are `userspaceTun` / `userspaceTunPort`; DarkRide read `userspaceTUN`, so a userspace
   tunnel showed as not userspace. Fixed.
+- With Apple Root CA trusted on the Windows host, the developer image mounts (~3 s) and 13 of 14 checks pass.
+- **`ios screenshot --stream` ignores `--port`** and always serves on 3333: `ios forward` declares
+  `[--port=<mapping>]...`, docopt then parses `--port` as a list for every command, and the command's
+  `Args.String("--port")` fails silently (`webinspector cdp --port` has the same bug). Opening
+  `http://localhost:3333/` on the laptop showed the phone's screen, at a low frame rate. DarkRide now connects
+  on 3333 and allows one fast stream at a time until the pinned go-ios honours `--port`.
 
 ### Still unverified — needs a real device (Appendix A)
 

@@ -191,7 +191,8 @@ per device that pushes JPEG frames continuously, with no signing identity needed
 start, stops delivering frames for 10 seconds, or exits, the view says so and goes back to screenshots.
 
 > **Warning.** go-ios serves this stream on **every network interface** (`0.0.0.0`), with no password, on a
-> port in `9500–9599`. While a live view is open, anyone who can reach the DarkRide host on that port can watch
+> port **3333** (go-ios 1.3.2 ignores the port it is asked for, so this is fixed, and only one device at a time
+> can use the fast stream; others stay on screenshots). While a live view is open, anyone who can reach the DarkRide host on that port can watch
 > the device's screen. Only turn it on when the host is on a network you trust, or firewall that port range.
 > In Docker the stream stays inside the container unless you publish those ports.
 

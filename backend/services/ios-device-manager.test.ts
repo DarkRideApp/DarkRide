@@ -950,8 +950,8 @@ describe('IosDeviceManager', () => {
       const handle = await t.start();
       const args: string[] = client.start.mock.calls[0][0];
       expect(args).toEqual(['screenshot', '--stream', `--port=${handle.port}`]);
-      expect(handle.port).toBeGreaterThanOrEqual(9500);
-      expect(handle.port).toBeLessThanOrEqual(9599);
+      // go-ios 1.3.2 ignores --port for the stream and always serves on 3333.
+      expect(handle.port).toBe(3333);
 
       t.server.send(Buffer.concat([part(Buffer.from('J1')), part(Buffer.from('J2'))]));
       await vi.waitFor(() => expect(t.frames).toHaveLength(3));
@@ -1039,6 +1039,14 @@ describe('IosDeviceManager', () => {
       await t2.start();
       mgr.stop();
       expect(t2.p.kill).toHaveBeenCalled();
+    });
+
+    it('a second device gets a clear error while one stream holds port 3333', async () => {
+      const t = setup();
+      await poll();
+      await t.start();
+      await expect(mgr.startScreenStream('OTHER-UDID', () => {}, () => {})).rejects.toThrow(/Another iOS device is using the fast stream.*3333/);
+      mgr.stop();
     });
 
     it('a second start for the same device replaces the first', async () => {
