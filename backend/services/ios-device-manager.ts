@@ -15,6 +15,8 @@ import { writeAppleRootCaDir } from './ios/apple-root-ca';
 import { GoIosError, describeLog, remedyFor } from './ios/go-ios-errors';
 import { IosTunnelSupervisor } from './ios/ios-tunnel-supervisor';
 import { WdaClient, WdaError } from './ios/wda-client';
+import { HidClient, HidUnavailableError } from './ios/hid-client';
+import { parseTouchMode, type ProbedTouchBackend, type TouchBackend, type TouchMode } from './ios/touch-backend';
 import { modelNameForProductType } from './ios/product-names';
 
 const { log, error } = createLoggers('ios-device-manager');
@@ -94,6 +96,8 @@ export interface IosDeviceManagerDeps {
   /** Where downloaded developer disk images are cached. */
   imageDir?: string;
   wdaClientFactory?: (baseUrl: string) => WdaClient;
+  /** Touch over HID, used when `ios_touch_backend` is `hid` or `auto`. */
+  hidClient?: ProbedTouchBackend;
   /** Reads the screen stream's HTTP body (tests). */
   fetchFn?: typeof fetch;
 }
@@ -199,6 +203,7 @@ export class IosDeviceManager {
   private readonly tunnel: IosTunnelSupervisor;
   private readonly imageDir: string;
   private readonly wdaClientFactory: (baseUrl: string) => WdaClient;
+  private readonly hid: ProbedTouchBackend;
 
   private infoCache = new Map<string, { info: IosDeviceInfo; at: number }>();
   private pairedState = new Map<string, boolean>();
@@ -237,6 +242,7 @@ export class IosDeviceManager {
     this.tunnel = deps.tunnel ?? new IosTunnelSupervisor(this.client, { dir: path.join(iosDir, 'tunnel') });
     this.imageDir = deps.imageDir ?? path.join(iosDir, 'devimages');
     this.wdaClientFactory = deps.wdaClientFactory ?? ((url) => new WdaClient(url));
+    this.hid = deps.hidClient ?? new HidClient();
     this.fetchFn = deps.fetchFn ?? fetch;
   }
 
@@ -797,18 +803,33 @@ export class IosDeviceManager {
     return { source: await (await this.wdaReady(udid)).sourceXml(), format: 'xml' };
   }
 
+  /** The `ios_touch_backend` setting, then IOS_TOUCH_BACKEND, then `wda`. */
+  private touchMode(): TouchMode {
+    const row = this.db.select().from(settings).where(eq(settings.key, 'ios_touch_backend')).all()[0];
+    return parseTouchMode(row?.value || process.env.IOS_TOUCH_BACKEND);
+  }
+
+  /** Who sends taps, swipes and button presses for this device. `hid` and `auto` use HID only when it is available. */
+  private async touchFor(udid: string): Promise<TouchBackend> {
+    const mode = this.touchMode();
+    if (mode === 'wda') return this.wdaReady(udid);
+    if (await this.hid.isAvailable(udid)) return this.hid;
+    if (mode === 'hid') throw new HidUnavailableError();
+    return this.wdaReady(udid);
+  }
+
   async wdaTap(udid: string, x: number, y: number): Promise<{ success: boolean }> {
-    await (await this.wdaReady(udid)).tap(x, y);
+    await (await this.touchFor(udid)).tap(x, y);
     return { success: true };
   }
 
   async wdaLongPress(udid: string, x: number, y: number, durationSec = 1): Promise<{ success: boolean }> {
-    await (await this.wdaReady(udid)).longPress(x, y, durationSec);
+    await (await this.touchFor(udid)).longPress(x, y, durationSec);
     return { success: true };
   }
 
   async wdaSwipe(udid: string, startX: number, startY: number, endX: number, endY: number, duration = 0.3): Promise<{ success: boolean }> {
-    await (await this.wdaReady(udid)).swipe(startX, startY, endX, endY, duration);
+    await (await this.touchFor(udid)).swipe(startX, startY, endX, endY, duration);
     return { success: true };
   }
 
@@ -823,7 +844,7 @@ export class IosDeviceManager {
   }
 
   async wdaPressButton(udid: string, button: string): Promise<{ success: boolean }> {
-    await (await this.wdaReady(udid)).pressButton(button);
+    await (await this.touchFor(udid)).pressButton(button);
     return { success: true };
   }
 

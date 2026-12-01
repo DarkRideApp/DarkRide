@@ -732,6 +732,87 @@ describe('IosDeviceManager', () => {
       expect(wda.domTree).toHaveBeenCalledTimes(2);
     });
 
+    describe('touch backend selection', () => {
+      const makeHid = (available: boolean) => ({
+        isAvailable: vi.fn().mockResolvedValue(available),
+        tap: vi.fn().mockResolvedValue(undefined),
+        swipe: vi.fn().mockResolvedValue(undefined),
+        longPress: vi.fn().mockResolvedValue(undefined),
+        pressButton: vi.fn().mockResolvedValue(undefined),
+      });
+      const setMode = (value: string) => db.insert(schema.settings).values({ key: 'ios_touch_backend', value }).run();
+      const managerWith = (hid: ReturnType<typeof makeHid>) =>
+        new IosDeviceManager(db, { client, tunnel, imageDir: '/tmp/imgs', wdaClientFactory: () => wda, hidClient: hid });
+
+      beforeEach(() => {
+        client.start.mockResolvedValue(deferredProcess().proc);
+      });
+
+      it('uses WebDriverAgent by default and never asks HID', async () => {
+        const hid = makeHid(true);
+        const m = managerWith(hid);
+        await m.launchWda(UDID);
+        await m.wdaTap(UDID, 5, 6);
+        expect(wda.tap).toHaveBeenCalledWith(5, 6);
+        expect(hid.isAvailable).not.toHaveBeenCalled();
+        expect(hid.tap).not.toHaveBeenCalled();
+        m.stop();
+      });
+
+      it('auto sends input over HID when it is available, without needing WebDriverAgent', async () => {
+        await setMode('auto');
+        const hid = makeHid(true);
+        const m = managerWith(hid);
+        await m.wdaTap(UDID, 5, 6);
+        await m.wdaLongPress(UDID, 1, 2, 2);
+        await m.wdaSwipe(UDID, 1, 2, 3, 4);
+        await m.wdaPressButton(UDID, 'home');
+        expect(hid.tap).toHaveBeenCalledWith(5, 6);
+        expect(hid.longPress).toHaveBeenCalledWith(1, 2, 2);
+        expect(hid.swipe).toHaveBeenCalledWith(1, 2, 3, 4, 0.3);
+        expect(hid.pressButton).toHaveBeenCalledWith('home');
+        expect(wda.tap).not.toHaveBeenCalled();
+        m.stop();
+      });
+
+      it('auto falls back to WebDriverAgent when HID is not available', async () => {
+        await setMode('auto');
+        const hid = makeHid(false);
+        const m = managerWith(hid);
+        await m.launchWda(UDID);
+        await m.wdaTap(UDID, 5, 6);
+        expect(wda.tap).toHaveBeenCalledWith(5, 6);
+        expect(hid.tap).not.toHaveBeenCalled();
+        m.stop();
+      });
+
+      it('hid fails with a clear error instead of falling back', async () => {
+        await setMode('hid');
+        const m = managerWith(makeHid(false));
+        await m.launchWda(UDID);
+        await expect(m.wdaTap(UDID, 5, 6)).rejects.toThrow(/HID is not available/);
+        expect(wda.tap).not.toHaveBeenCalled();
+        m.stop();
+      });
+
+      it('keeps typing on WebDriverAgent whatever the mode', async () => {
+        await setMode('auto');
+        wda.typeText = vi.fn().mockResolvedValue(undefined);
+        const m = managerWith(makeHid(true));
+        await m.launchWda(UDID);
+        await m.wdaTypeText(UDID, 'hi');
+        expect(wda.typeText).toHaveBeenCalledWith('hi');
+        m.stop();
+      });
+
+      it('the shipped placeholder keeps auto on WebDriverAgent', async () => {
+        await setMode('auto');
+        await mgr.launchWda(UDID);
+        await mgr.wdaTap(UDID, 5, 6);
+        expect(wda.tap).toHaveBeenCalledWith(5, 6);
+      });
+    });
+
     it('cannot install WebDriverAgent yet and says why', async () => {
       await expect(mgr.installWda(UDID)).rejects.toThrow(/signing identity/);
     });
