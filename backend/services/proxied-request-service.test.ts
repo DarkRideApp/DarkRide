@@ -111,6 +111,21 @@ describe('ProxiedRequestService', () => {
       expect(result.proxyUrl).toContain('proxy.example.com');
     });
 
+    it('labels a proxy whose URL carries a user name and password with its host only', () => {
+      db.insert(proxies).values({
+        url: 'http://bob:url-pass-9c1@proxy.example.com:8080',
+        createdAt: new Date(),
+      }).run();
+
+      const result = service.resolveProxy({ type: 'proxyId', proxyId: 1 });
+      expect(result.proxyUrl).toBe('http://proxy.example.com:8080');
+    });
+
+    it('labels a proxy without credentials with its stored URL', () => {
+      db.insert(proxies).values({ url: 'http://proxy.example.com:8080', createdAt: new Date() }).run();
+      expect(service.resolveProxy({ type: 'proxyId', proxyId: 1 }).proxyUrl).toBe('http://proxy.example.com:8080');
+    });
+
     it('should throw for non-existent proxy id', () => {
       expect(() => service.resolveProxy({ type: 'proxyId', proxyId: 999 }))
         .toThrow('Proxy with id 999 not found');

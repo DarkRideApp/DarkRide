@@ -36,10 +36,16 @@ function parseHostnamesForResponse(hostnamesJson: string): string[] {
   }
 }
 
-function formatRow(row: any) {
+/**
+ * A cert as every route returns it. The private key is never sent back:
+ * `hasKey` says whether one is stored, and an update without `keyPem` keeps it.
+ */
+function formatRow(row: typeof clientCerts.$inferSelect) {
+  const { keyPem, ...rest } = row;
   return {
-    ...row,
+    ...rest,
     hostnames: parseHostnamesForResponse(row.hostnames),
+    hasKey: Boolean(keyPem),
   };
 }
 
