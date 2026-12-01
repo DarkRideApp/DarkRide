@@ -1,6 +1,7 @@
 import fs from 'fs';
 import { createLoggers } from '../../logs';
 import type { GoIosClient, ManagedProcess } from './go-ios-client';
+import { describeLog, type GoIosLogLine } from './go-ios-errors';
 
 const { log, error } = createLoggers('ios-tunnel');
 
@@ -91,7 +92,9 @@ export class IosTunnelSupervisor {
         {
           cwd: this.opts.dir,
           onLog: (l) => {
-            if (l.level === 'ERROR') error(`tunnel agent: ${l.msg}${l.attrs.err ? `: ${String(l.attrs.err)}` : ''}`);
+            const verdict = judgeTunnelAgentLog(l);
+            if (verdict.level === 'error') error(`tunnel agent: ${verdict.text}`);
+            else if (verdict.level === 'info') log(`tunnel agent: ${verdict.text}`);
           },
         },
       );
@@ -185,6 +188,29 @@ export class IosTunnelSupervisor {
     }
     this._state = 'stopped';
   }
+}
+
+/**
+ * How loud a tunnel-agent log line should be in DarkRide's log.
+ *
+ * The agent proxies each go-ios command's connection to the device
+ * (ios/tunnel/userspace_tunnel.go proxyConns). When one side finishes, it
+ * closes both, and the copy still running returns "use of closed network
+ * connection" or a reset, which the agent logs as ERROR "userspace tunnel
+ * connection failed". That is a normal end of a connection, especially for the
+ * long-running commands DarkRide stops on purpose (os_trace, the screen
+ * stream), so it is logged as info. A connection that could not be made at
+ * all ("Connect to remote failed") and every other ERROR stay errors.
+ */
+export function judgeTunnelAgentLog(l: GoIosLogLine): { level: 'error' | 'info' | 'ignore'; text: string } {
+  const text = describeLog(l);
+  if (l.level !== 'ERROR') return { level: 'ignore', text };
+  if (l.msg === 'userspace tunnel connection failed'
+    && !/Connect to remote failed|NewEndpoint failed|Bind failed/i.test(text)
+    && /use of closed network connection|connection reset|broken pipe|\bEOF\b|forcibly closed|connection was aborted|wsarecv|wsasend/i.test(text)) {
+    return { level: 'info', text: `connection closed (${text})` };
+  }
+  return { level: 'error', text };
 }
 
 /**

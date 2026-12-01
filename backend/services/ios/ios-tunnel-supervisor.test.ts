@@ -2,7 +2,7 @@ import { describe, it, expect, afterEach } from 'vitest';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
-import { IosTunnelSupervisor, normalizeTunnel } from './ios-tunnel-supervisor';
+import { IosTunnelSupervisor, normalizeTunnel, judgeTunnelAgentLog } from './ios-tunnel-supervisor';
 import type { GoIosClient, ManagedProcess, StartOptions } from './go-ios-client';
 import { GoIosError } from './go-ios-errors';
 
@@ -188,5 +188,37 @@ describe('normalizeTunnel against go-ios v1.3.2 JSON', () => {
   it('reads userspaceTun and userspaceTunPort', () => {
     expect(normalizeTunnel({ address: 'fd00::1', rsdPort: 58783, udid: 'U1', userspaceTun: true, userspaceTunPort: 60106 }))
       .toEqual({ udid: 'U1', address: 'fd00::1', rsdPort: 58783, userspace: true, userspacePort: 60106 });
+  });
+});
+
+describe('judgeTunnelAgentLog', () => {
+  // go-ios logs the reason under `error` (golog.Error(..., "error", err)), not `err`.
+  const line = (msg: string, error?: string, level = 'ERROR') => ({ level, msg, attrs: error ? { error } : {}, raw: '' });
+
+  it('treats a connection ending normally as info, and keeps the reason', () => {
+    for (const reason of [
+      'TunnelRWCThroughInterface: proxyConns failed: readfrom tcp 127.0.0.1:60106->127.0.0.1:52344: use of closed network connection',
+      'TunnelRWCThroughInterface: proxyConns failed: read tcp 127.0.0.1:60106->127.0.0.1:52344: wsarecv: An existing connection was forcibly closed by the remote host.',
+      'TunnelRWCThroughInterface: proxyConns failed: write tcp 127.0.0.1:60106->127.0.0.1:52344: write: broken pipe',
+      'TunnelRWCThroughInterface: proxyConns failed: connection reset by peer',
+    ]) {
+      const v = judgeTunnelAgentLog(line('userspace tunnel connection failed', reason));
+      expect(v.level).toBe('info');
+      expect(v.text).toContain(reason);
+    }
+  });
+
+  it('keeps a connection that could not be made as an error', () => {
+    const v = judgeTunnelAgentLog(line('userspace tunnel connection failed', 'TunnelRWCThroughInterface: Connect to remote failed: connection refused'));
+    expect(v).toEqual({ level: 'error', text: 'userspace tunnel connection failed: TunnelRWCThroughInterface: Connect to remote failed: connection refused' });
+  });
+
+  it('keeps other errors, and an unexplained connection failure, as errors', () => {
+    expect(judgeTunnelAgentLog(line('failed to read userspace tunnel connection preamble', 'EOF')).level).toBe('error');
+    expect(judgeTunnelAgentLog(line('userspace tunnel connection failed')).level).toBe('error');
+  });
+
+  it('ignores lines below ERROR', () => {
+    expect(judgeTunnelAgentLog(line('Received connection request', undefined, 'INFO')).level).toBe('ignore');
   });
 });
