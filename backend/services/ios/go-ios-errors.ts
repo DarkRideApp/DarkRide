@@ -62,6 +62,7 @@ export type GoIosErrorCode =
   | 'USBMUXD_UNAVAILABLE'
   | 'NOT_PAIRED'
   | 'DEVELOPER_NOT_TRUSTED'
+  | 'APPLE_ROOT_UNTRUSTED'
   | 'DEVICE_LOCKED'
   | 'DEVELOPER_MODE_OFF'
   | 'DEV_IMAGE_REQUIRED'
@@ -86,6 +87,9 @@ const CLASSIFIERS: Array<[RegExp, GoIosErrorCode]> = [
   [/no iOS devices are attached|Device not found/i, 'DEVICE_NOT_FOUND'],
   // The Linux form is verbatim from go-ios v1.3.2 with no usbmuxd running.
   [/could not connect to usbmuxd|usbmuxd is not running|USBMuxConnection failed|dial unix \S*usbmuxd|usbmuxd: connect/i, 'USBMUXD_UNAVAILABLE'],
+  // Verbatim shape from go-ios v1.3.2 on Windows, 2026-12-01: "MountImage: failed to get signature from Apple:
+  // ... gs.apple.com ...: tls: failed to verify certificate: x509: certificate signed by unknown authority".
+  [/gs\.apple\.com[\s\S]*certificate signed by unknown authority/i, 'APPLE_ROOT_UNTRUSTED'],
   [/PasswordProtected|device is locked|unlock (the )?device|DeviceLocked/i, 'DEVICE_LOCKED'],
   // Before NOT_PAIRED: an app signed by an untrusted developer (a WebDriverAgent
   // built with a free Apple ID) also says "trust", but the fix is on the device.
@@ -115,6 +119,10 @@ export function remedyFor(code: GoIosErrorCode): string | null {
       return 'Unlock the device and tap "Trust This Computer", then pair it from the device page.';
     case 'DEVELOPER_NOT_TRUSTED':
       return 'Trust the app\'s developer on the device: Settings → General → VPN & Device Management.';
+    case 'APPLE_ROOT_UNTRUSTED':
+      return 'This host does not trust Apple Root CA, which Apple\'s signing server uses. On Windows, import it once: '
+        + 'download https://www.apple.com/appleca/AppleIncRootCertificate.cer and run `certutil -user -addstore Root AppleIncRootCertificate.cer`. '
+        + 'DarkRide adds it for you on Linux. See docs/ios.md.';
     case 'DEVICE_LOCKED':
       return 'Unlock the device and try again.';
     case 'DEVELOPER_MODE_OFF':

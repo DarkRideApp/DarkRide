@@ -1006,6 +1006,19 @@ describe('IosDeviceManager', () => {
       }
     });
 
+    it('says what go-ios logged when it exits without an error code', async () => {
+      const t = setup();
+      client.start.mockImplementation(async (_a: string[], o: { onLog?: (l: any) => void }) => {
+        o.onLog?.({ level: 'WARN', msg: 'go-ios agent is not running', attrs: {}, raw: '' });
+        o.onLog?.({ level: 'ERROR', msg: 'screenshot failed, stopping screenshot loop', attrs: { error: 'InvalidService' }, raw: '' });
+        return t.p.proc;
+      });
+      await t.start();
+      t.p.finish({ code: 0 });
+      await vi.waitFor(() => expect(t.ends).toHaveLength(1));
+      expect(t.ends[0]).toBe('go-ios exited (code 0) (go-ios: screenshot failed, stopping screenshot loop: InvalidService)');
+    });
+
     it('ends on a malformed stream', async () => {
       const t = setup();
       await t.start();

@@ -181,3 +181,12 @@ describe('normalizeTunnel', () => {
     expect(normalizeTunnel(null)).toBeNull();
   });
 });
+
+describe('normalizeTunnel against go-ios v1.3.2 JSON', () => {
+  // Field tags from go-ios v1.3.2 ios/tunnel/tunnel.go; the device check on a
+  // real iPhone (2026-12-01) showed a userspace tunnel reading as not userspace.
+  it('reads userspaceTun and userspaceTunPort', () => {
+    expect(normalizeTunnel({ address: 'fd00::1', rsdPort: 58783, udid: 'U1', userspaceTun: true, userspaceTunPort: 60106 }))
+      .toEqual({ udid: 'U1', address: 'fd00::1', rsdPort: 58783, userspace: true, userspacePort: 60106 });
+  });
+});

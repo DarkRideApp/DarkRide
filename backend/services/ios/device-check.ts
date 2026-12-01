@@ -15,7 +15,7 @@
  * Entry point: scripts/ios-device-check.ts.
  */
 import type { GoIosClient } from './go-ios-client';
-import { GoIosError, remedyFor } from './go-ios-errors';
+import { GoIosError, describeLog, remedyFor } from './go-ios-errors';
 import { normalizeTunnel } from './ios-tunnel-supervisor';
 import { MjpegReader } from './mjpeg-reader';
 
@@ -286,18 +286,29 @@ export async function runDeviceCheck(client: GoIosClient, io: CheckIo, opts: Che
   await step('fast screen stream (fps)', async (files) => {
     const port = opts.streamPort ?? 9599;
     const sampleMs = opts.streamMs ?? 5000;
-    const proc = await client.start(['screenshot', '--stream', `--port=${port}`], { udid });
+    // Keep go-ios's own log lines: when the server never answers, they say why.
+    const logs: string[] = [];
+    const proc = await client.start(['screenshot', '--stream', `--port=${port}`], {
+      udid,
+      onLog: (l) => { if (l.level !== 'WARN' || !/agent is not running/.test(l.msg)) logs.push(`${l.level} ${describeLog(l)}`); },
+    });
+    let exited: string | null = null;
+    void proc.exited.then((r) => { exited = r.error ? r.error.message : `exited with code ${r.code}`; });
     const abort = new AbortController();
     try {
       let res: Response | null = null;
-      for (let i = 0; i < 40 && !res; i++) {
+      for (let i = 0; i < 40 && !res && !exited; i++) {
         try {
           const r = await io.fetch(`http://127.0.0.1:${port}/`, { signal: abort.signal });
           if (r.ok && r.body) res = r;
         } catch { /* not up yet */ }
         if (!res) await io.sleep(250);
       }
-      if (!res?.body) throw new Error(`stream server did not answer on port ${port}`);
+      if (!res?.body) {
+        const why = exited ? `go-ios ${exited}` : 'go-ios still running';
+        const said = logs.length ? `; go-ios said: ${logs.slice(-3).join(' | ')}` : '; go-ios logged nothing';
+        throw new Error(`stream server did not answer on port ${port} (${why}${said})`);
+      }
       const reader = new MjpegReader();
       const sizes: number[] = [];
       let firstAt = 0;

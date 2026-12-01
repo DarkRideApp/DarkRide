@@ -11,7 +11,8 @@ import type { BusyReason, DeviceStatus } from './device-manager';
 import { GoIosClient, DEFAULT_AGENT_HOST, DEFAULT_AGENT_PORT, type IosOsTraceEntry, type ManagedProcess } from './ios/go-ios-client';
 import { resolveGoIosBinary } from './ios/go-ios-binary';
 import { MjpegReader } from './ios/mjpeg-reader';
-import { GoIosError, remedyFor } from './ios/go-ios-errors';
+import { writeAppleRootCaDir } from './ios/apple-root-ca';
+import { GoIosError, describeLog, remedyFor } from './ios/go-ios-errors';
 import { IosTunnelSupervisor } from './ios/ios-tunnel-supervisor';
 import { WdaClient, WdaError } from './ios/wda-client';
 import { modelNameForProductType } from './ios/product-names';
@@ -218,6 +219,7 @@ export class IosDeviceManager {
   constructor(private db: AppDatabase, deps: IosDeviceManagerDeps = {}) {
     this.client = deps.client ?? new GoIosClient({
       binary: () => resolveGoIosBinary(),
+      appleCertDir: writeAppleRootCaDir(path.join(getDataRoot(), 'go-ios', 'trust')),
       agentHost: process.env.GO_IOS_AGENT_HOST || DEFAULT_AGENT_HOST,
       agentPort: Number(process.env.GO_IOS_AGENT_PORT) || DEFAULT_AGENT_PORT,
     });
@@ -979,8 +981,19 @@ export class IosDeviceManager {
 
     const port = await this.allocateScreenStreamPort();
     let proc: ManagedProcess;
+    // go-ios's own log lines, for saying why a stream never came up.
+    const said: string[] = [];
+    const goIosSaid = (): string => (said.length ? ` (go-ios: ${said.slice(-2).join(' | ')})` : '');
     try {
-      proc = await this.client.start(['screenshot', '--stream', `--port=${port}`], { udid });
+      proc = await this.client.start(['screenshot', '--stream', `--port=${port}`], {
+        udid,
+        onLog: (l) => {
+          if (l.level === 'ERROR' || (l.level === 'WARN' && !/agent is not running/.test(l.msg))) {
+            said.push(describeLog(l));
+            if (said.length > 5) said.shift();
+          }
+        },
+      });
     } catch (err) {
       this.screenStreamPorts.delete(port);
       throw err;
@@ -1011,7 +1024,7 @@ export class IosDeviceManager {
     }, 1000);
     watchdog.unref?.();
 
-    void proc.exited.then((r) => finish(r.error ? `go-ios exited: ${r.error.message}` : `go-ios exited (code ${r.code})`));
+    void proc.exited.then((r) => finish(r.error ? `go-ios exited: ${r.error.message}` : `go-ios exited (code ${r.code})${goIosSaid()}`));
 
     void (async () => {
       const url = `http://127.0.0.1:${port}/`;
@@ -1024,7 +1037,7 @@ export class IosDeviceManager {
           else throw new Error(`HTTP ${r.status}`);
         } catch (err: any) {
           if (ended) return;
-          if (Date.now() >= deadline) { finish(`stream server did not answer: ${err?.message ?? err}`); return; }
+          if (Date.now() >= deadline) { finish(`stream server did not answer: ${err?.message ?? err}${goIosSaid()}`); return; }
           await new Promise((r) => setTimeout(r, 250));
         }
       }

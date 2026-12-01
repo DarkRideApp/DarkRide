@@ -193,7 +193,7 @@ describe('device check', () => {
     const s = steps.find((x) => x.name.startsWith('fast screen stream'))!;
     expect(s.ok).toBe(true);
     expect(s.detail).toMatch(/fps over 4 frames, ~2 KiB per frame/);
-    expect(client.start).toHaveBeenCalledWith(['screenshot', '--stream', '--port=9555'], { udid: UDID });
+    expect(client.start).toHaveBeenCalledWith(['screenshot', '--stream', '--port=9555'], expect.objectContaining({ udid: UDID }));
     const proc = await client.start.mock.results[0].value;
     expect(proc.kill).toHaveBeenCalled();
     expect(JSON.parse(String(files.get('fixtures/stream.json')))).toMatchObject({ frames: 0 });
@@ -210,6 +210,24 @@ describe('device check', () => {
     const steps = await runDeviceCheck(fakeClient(), io, { streamMs: 10 });
     expect(steps.find((x) => x.name.startsWith('fast screen stream'))).toMatchObject({ ok: false, detail: 'only 0 frame(s) in 0.01s' });
   }, 10_000);
+
+  it('says what go-ios logged when the stream server never answers', async () => {
+    const { io } = fakeIo();
+    io.fetch = (async () => { throw new Error('ECONNREFUSED'); }) as unknown as typeof fetch;
+    const client = fakeClient({
+      start: vi.fn(async (_args: string[], o: { onLog?: (l: any) => void }) => {
+        o.onLog?.({ level: 'WARN', msg: "go-ios agent is not running. You might need to start it", attrs: {}, raw: '' });
+        o.onLog?.({ level: 'ERROR', msg: 'failed starting mjpeg', attrs: { err: 'listen tcp 0.0.0.0:9599: bind: An attempt was made to access a socket in a way forbidden' }, raw: '' });
+        return { pid: 1, kill: vi.fn(), exited: Promise.resolve({ code: 1, signal: null, error: new GoIosError('failed starting mjpeg', 'UNKNOWN', 1) }) };
+      }),
+    });
+    const steps = await runDeviceCheck(client, io);
+    const s = steps.find((x) => x.name.startsWith('fast screen stream'))!;
+    expect(s.ok).toBe(false);
+    expect(s.detail).toMatch(/go-ios failed starting mjpeg/);
+    expect(s.detail).toMatch(/ERROR failed starting mjpeg: listen tcp 0\.0\.0\.0:9599/);
+    expect(s.detail).not.toMatch(/agent is not running/);
+  });
 
   it('fails the stream step when the server never answers, and still stops go-ios', async () => {
     const { io } = fakeIo();

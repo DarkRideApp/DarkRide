@@ -11,6 +11,7 @@ import {
   type GoIosErrorCode,
   type GoIosLogLine,
 } from './go-ios-errors';
+import { goCertDirEnv } from './apple-root-ca';
 
 /** The slice of ChildProcess this client needs, so tests can supply a fake. */
 export interface SpawnedProcess {
@@ -37,6 +38,14 @@ export interface GoIosClientOptions {
   spawn?: SpawnFn;
   /** Where to put scratch files (screenshots, crash logs). Defaults to the OS temp dir. */
   scratchDir?: string;
+  /**
+   * A directory holding the Apple Root CA (see apple-root-ca.ts). On Linux it
+   * is added to go-ios's SSL_CERT_DIR so mounting the developer image can
+   * reach Apple's signing server.
+   */
+  appleCertDir?: string;
+  /** For tests; defaults to process.platform. */
+  platform?: NodeJS.Platform;
 }
 
 export interface RunOptions {
@@ -136,11 +145,16 @@ export class GoIosClient {
   }
 
   private env(): NodeJS.ProcessEnv {
-    return {
+    const env: NodeJS.ProcessEnv = {
       ...process.env,
       GO_IOS_AGENT_HOST: this.agentHost,
       GO_IOS_AGENT_PORT: String(this.agentPort),
     };
+    if (this.opts.appleCertDir) {
+      const dirs = goCertDirEnv(this.opts.platform ?? process.platform, process.env.SSL_CERT_DIR, this.opts.appleCertDir);
+      if (dirs) env.SSL_CERT_DIR = dirs;
+    }
+    return env;
   }
 
   private argv(args: string[], udid?: string): string[] {

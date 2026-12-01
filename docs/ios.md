@@ -80,7 +80,7 @@ yet.
 
 | OS | Needs |
 |---|---|
-| Windows | The **Apple Devices** app (Microsoft Store) or iTunes. It provides the usbmuxd service on `127.0.0.1:27015`. |
+| Windows | The **Apple Devices** app (Microsoft Store) or iTunes. It provides the usbmuxd service on `127.0.0.1:27015`. For iOS 17 and later, also trust **Apple Root CA** once (below). |
 | Linux | `sudo apt install usbmuxd` (or your distro's equivalent) |
 | macOS | nothing |
 | Docker | mount the host's usbmuxd socket (`-v /var/run/usbmuxd:/var/run/usbmuxd`), or set `USBMUXD_SOCKET_ADDRESS=host:port` |
@@ -95,6 +95,19 @@ Nothing needs administrator rights: the tunnel agent DarkRide starts runs in go-
    `ios devmode reveal`.)
 3. Keep the device unlocked while DarkRide mounts the **developer disk image**. The first mount downloads
    it, so the server needs internet once.
+
+**Apple Root CA on Windows.** On iOS 17 and later, mounting the developer image asks Apple's signing server
+(`gs.apple.com`) to personalise it. That server's certificate chains to Apple Root CA, which macOS trusts and
+Linux and Windows do not. DarkRide adds it for go-ios on Linux. On Windows, import it once into your user's
+trusted roots (no administrator rights; Windows asks you to confirm):
+
+```
+curl -o AppleIncRootCertificate.cer https://www.apple.com/appleca/AppleIncRootCertificate.cer
+certutil -user -addstore Root AppleIncRootCertificate.cer
+```
+
+Its SHA-256 fingerprint is `B0:B1:73:0E:CB:C7:FF:45:05:14:2C:49:F1:29:5E:6E:DA:6B:CA:ED:7E:2C:68:C5:BE:91:B5:A1:10:01:F0:24`.
+You only need it when the image is not mounted yet; once it is, it stays mounted until the device restarts.
 
 For iOS 17.4 and later DarkRide also runs go-ios's tunnel agent (it starts it for you). The userspace tunnel
 does not support iOS 17.0–17.3 or devices attached over Wi-Fi, so on those, screenshots, app launch and the
@@ -209,6 +222,8 @@ The go-ios release is pinned in `backend/services/ios/go-ios-binary.ts`, with it
 | Listed, but no name or model | Not paired. Unlock it and tap Trust, then Pair. |
 | "Developer Mode is off" | Turn it on (see above). |
 | "developer disk image is not mounted" | Use `ios-prepare`, with the device unlocked and the server online. |
+| Mounting fails with "certificate signed by unknown authority" for `gs.apple.com` | The host does not trust Apple Root CA. On Windows, import it (see Prerequisites). |
+| "Please accept the PairingDialog on the device" | Tap Trust on the device. DarkRide's pairing waits up to 60 s for it. |
 | Screenshots, launch or process list fail on iOS 17.x | The userspace tunnel needs iOS 17.4 or later. |
 | "Could not start WebDriverAgent" | It is not installed, its signature expired (free accounts: 7 days), the developer is not trusted, or the bundle id setting is wrong. |
 | "Trust the app's developer on the device" | WebDriverAgent was signed with an account the phone does not trust yet: Settings → General → VPN & Device Management. |

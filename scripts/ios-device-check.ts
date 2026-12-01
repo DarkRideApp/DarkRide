@@ -30,6 +30,7 @@ import { resolveGoIosBinary, GO_IOS_VERSION } from '../backend/services/ios/go-i
 import { IosTunnelSupervisor } from '../backend/services/ios/ios-tunnel-supervisor';
 import { runDeviceCheck, formatReport } from '../backend/services/ios/device-check';
 import { getDataRoot } from '../backend/config/paths';
+import { writeAppleRootCaDir } from '../backend/services/ios/apple-root-ca';
 
 const USAGE = 'Usage: npx tsx scripts/ios-device-check.ts [--udid <udid>] [--pair] [--mount] [--out <dir>] [--bundle <id>]';
 
@@ -64,6 +65,7 @@ async function main(): Promise<number> {
 
   const client = new GoIosClient({
     binary: () => resolveGoIosBinary(),
+    appleCertDir: writeAppleRootCaDir(path.join(getDataRoot(), 'go-ios', 'trust')),
     agentHost: process.env.GO_IOS_AGENT_HOST || DEFAULT_AGENT_HOST,
     agentPort: Number(process.env.GO_IOS_AGENT_PORT) || DEFAULT_AGENT_PORT,
     scratchDir: path.join(out, 'raw'),

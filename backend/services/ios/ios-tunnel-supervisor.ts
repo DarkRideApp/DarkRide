@@ -187,7 +187,12 @@ export class IosTunnelSupervisor {
   }
 }
 
-/** Accepts both Go-default (`Udid`) and lower-camel (`udid`) field names, since the tags are not documented. */
+/**
+ * go-ios v1.3.2 tags the fields `udid`, `address`, `rsdPort`, `userspaceTun`
+ * and `userspaceTunPort` (ios/tunnel/tunnel.go). Go-default names are accepted
+ * too. `userspaceTUN` was a guess that never matched, so a userspace tunnel
+ * read as not userspace.
+ */
 export function normalizeTunnel(raw: unknown): IosTunnel | null {
   if (!raw || typeof raw !== 'object') return null;
   const o = raw as Record<string, unknown>;
@@ -198,7 +203,7 @@ export function normalizeTunnel(raw: unknown): IosTunnel | null {
     udid,
     address: String(pick('Address', 'address') ?? ''),
     rsdPort: Number(pick('RsdPort', 'rsdPort', 'RSDPort') ?? 0),
-    userspace: pick('UserspaceTUN', 'userspaceTUN', 'userspace') === true,
-    userspacePort: Number(pick('UserspaceTUNPort', 'userspaceTUNPort', 'userspacePort') ?? 0),
+    userspace: pick('userspaceTun', 'UserspaceTUN', 'userspaceTUN', 'userspace') === true,
+    userspacePort: Number(pick('userspaceTunPort', 'UserspaceTUNPort', 'userspaceTUNPort', 'userspacePort') ?? 0),
   };
 }

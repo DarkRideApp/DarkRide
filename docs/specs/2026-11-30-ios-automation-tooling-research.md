@@ -605,6 +605,17 @@ investigated on a device).
   `Please accept the PairingDialog on the device and run pairing again!` even with the dialog already on
   screen, and the next call after the tap succeeds. `GoIosClient.pair` now retries that case every 2 s for up to
   60 s; the device check takes `--pair`.
+- On iOS 26.4.1 (iPhone14,4): lockdown values, battery, Developer Mode, the userspace tunnel, the app list, the
+  process list, launching and killing Settings, screenshots (~1 s each, 1125×2436 PNG of ~4.8 MB), crash reports
+  and os_trace all work, with the output shapes the code expects.
+- **Mounting the developer image fails on Windows and Linux**: go-ios asks `https://gs.apple.com/TSS/controller`
+  for the personalisation signature with normal TLS verification, and gs.apple.com's chain ends at Apple Root CA,
+  which only macOS trusts (`x509: certificate signed by unknown authority`, reproduced on Linux without a device).
+  go-ios's comment that gs.apple.com "serves a valid public certificate" is wrong. DarkRide now adds Apple Root
+  CA to go-ios's `SSL_CERT_DIR` on Linux (verified against gs.apple.com: HTTP 200 with it, the same error
+  without), and classifies the failure with the Windows fix (a one-time `certutil -user -addstore Root`).
+- The tunnel's JSON tags are `userspaceTun` / `userspaceTunPort`; DarkRide read `userspaceTUN`, so a userspace
+  tunnel showed as not userspace. Fixed.
 
 ### Still unverified — needs a real device (Appendix A)
 
