@@ -264,6 +264,39 @@ describe('device check', () => {
 });
 
 describe('helpers', () => {
+  // Seen in a real run: an app's plist is keyed by its network-exception
+  // domains and entitlement names, which say which apps are installed.
+  it('shapeOf collapses keys that are data (domains, entitlements) and keeps field names', () => {
+    expect(shapeOf({
+      NSAppTransportSecurity: { NSExceptionDomains: { 'img.example-cdn.com': { NSIncludesSubdomains: true } } },
+      Entitlements: { 'com.apple.developer.team-identifier': 'X', 'application-identifier': 'Y' },
+      CFBundleVersion: '7',
+    })).toEqual({
+      NSAppTransportSecurity: { NSExceptionDomains: { '<key>': { NSIncludesSubdomains: false } } },
+      Entitlements: { '<key>': '<string>' },
+      CFBundleVersion: '<string>',
+    });
+  });
+
+  it('shapeOf with a field list keeps only those fields', () => {
+    expect(shapeOf([{ CFBundleIdentifier: 'a', Firebase: true, UniversalLinksUrl: 'u' }], ['CFBundleIdentifier']))
+      .toEqual([{ CFBundleIdentifier: '<string>' }]);
+  });
+
+  it('the apps fixture holds only the fields DarkRide reads', async () => {
+    const { io, files } = fakeIo();
+    const client = fakeClient({
+      listApps: vi.fn(async () => [{
+        CFBundleIdentifier: 'com.bank.app', CFBundleShortVersionString: '1', CFBundleVersion: '2',
+        NSAppTransportSecurity: { NSExceptionDomains: { 'gw.bank.example': {} } }, FirebaseAppDelegateProxyEnabled: false,
+      }]),
+    });
+    await runDeviceCheck(client, io);
+    const text = String(files.get('fixtures/apps.json'));
+    expect(JSON.parse(text)).toEqual([{ CFBundleIdentifier: '<string>', CFBundleShortVersionString: '<string>', CFBundleVersion: '<string>' }]);
+    expect(text).not.toMatch(/bank|Firebase|NSAppTransport/);
+  });
+
   it('shapeOf keeps keys and types, trims arrays to three, and drops values', () => {
     expect(shapeOf({ a: 'x', b: 2, c: true, d: null, e: [{ f: 'y' }, 1, 2, 3, 4] }))
       .toEqual({ a: '<string>', b: 0, c: false, d: null, e: [{ f: '<string>' }, 0, 0] });

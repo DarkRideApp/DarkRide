@@ -1,0 +1,9 @@
+[
+  {
+    "address": "<string>",
+    "rsdPort": 0,
+    "udid": "<string>",
+    "userspaceTun": false,
+    "userspaceTunPort": 0
+  }
+]
