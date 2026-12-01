@@ -34,7 +34,7 @@ and running on the device (see [WebDriverAgent](#webdriveragent-ui-automation)).
 | | Discovery, pairing, model, OS version, battery | ✅ | ✅ | ✅ |
 | | Emulators | ✅ | ❌ | ❌ |
 | | Root | ✅ on rooted devices | ❌ | ❌ |
-| **Live view** | Screen | ✅ H.264 video (scrcpy), up to 30 fps | ⚠️ screenshot polling, slow; faster with the [opt-in stream](#faster-live-view-opt-in) | ⚠️ screenshot polling, up to ~5 fps, or the opt-in stream |
+| **Live view** | Screen | ✅ H.264 video (scrcpy), up to 30 fps | ⚠️ ~1 fps from screenshots; ~2 fps with the [opt-in stream](#faster-live-view-opt-in) | ⚠️ screenshot polling, up to ~5 fps, or the opt-in stream |
 | | Touch, swipe, long-press | ✅ multi-touch | ❌ view only | ✅ single touch |
 | | Keyboard and text | ✅ | ❌ | ✅ typing |
 | | Hardware buttons | ✅ back, home, recents, power, volume | ❌ | ⚠️ home and volume |
@@ -71,8 +71,9 @@ and running on the device (see [WebDriverAgent](#webdriveragent-ui-automation)).
 | **Sessions** | History, logs, screenshots, captured traffic | ✅ | ✅ | ✅ |
 
 Frida, shell, root, pulling apps and decrypting certificate-pinned traffic are not available on a stock iPhone
-whatever the tooling; they stay Android-only. None of the iOS live view rates have been measured on a device
-yet.
+whatever the tooling; they stay Android-only. The no-account rates were measured on an iPhone 13 mini (iOS 26.4.1) from Windows: a native
+screenshot takes about 0.9 s (a 4.8 MB PNG), and the opt-in stream delivers about 2 frames a second (~250 KiB
+JPEGs). The WebDriverAgent rate is not measured yet.
 
 ## Prerequisites
 

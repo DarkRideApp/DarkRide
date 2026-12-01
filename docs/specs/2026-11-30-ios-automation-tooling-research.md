@@ -622,6 +622,12 @@ investigated on a device).
   `Args.String("--port")` fails silently (`webinspector cdp --port` has the same bug). Opening
   `http://localhost:3333/` on the laptop showed the phone's screen, at a low frame rate. DarkRide now connects
   on 3333 and allows one fast stream at a time until the pinned go-ios honours `--port`.
+- Measured: the fast stream runs at **2.0 fps** (~254 KiB JPEG frames) against ~0.9 s per native screenshot
+  (4.8 MB PNG), so about twice the polling rate. Not a video feed; USB screen mirroring is the remaining
+  no-signing route to one.
+- **`ios image list` prints nothing on stdout**: its result is only in log lines (`"none"`, or one
+  `"image signature"` per mounted image). DarkRide read stdout, so a mounted image always read as not mounted
+  (and the check tried to mount again). It now reads the log lines.
 
 ### Still unverified — needs a real device (Appendix A)
 

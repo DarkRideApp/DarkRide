@@ -37,7 +37,6 @@ function fakeClient(over: Record<string, any> = {}) {
   const runs: Record<string, { stdout: string }> = {
     version: { stdout: '{"version":"1.3.2"}' },
     'devmode get': { stdout: '{"DeveloperModeEnabled":true}' },
-    'image list': { stdout: '[{"signature":"abc"}]' },
   };
   return {
     agentHost: '127.0.0.1',
@@ -54,6 +53,7 @@ function fakeClient(over: Record<string, any> = {}) {
     })),
     batteryValues: vi.fn(async () => ({ BatteryCurrentCapacity: 81, BatteryIsCharging: true })),
     mountDeveloperImage: vi.fn(async () => {}),
+    listMountedImages: vi.fn(async () => ['ab12']),
     listApps: vi.fn(async () => [{ CFBundleIdentifier: 'com.example', CFBundleShortVersionString: '1.0', CFBundleVersion: '7' }]),
     processes: vi.fn(async () => [{ Pid: 1, Name: 'launchd', RealAppName: '/sbin/launchd', IsApplication: false }]),
     launch: vi.fn(async () => 4321),
@@ -174,7 +174,7 @@ describe('device check', () => {
   });
 
   it('only mounts the developer image when asked to', async () => {
-    const unmounted = (c: any) => { const run = c.run; c.run = vi.fn(async (a: string[]) => a.join(' ') === 'image list' ? { stdout: '', stderr: '', logs: [], exitCode: 0 } : run(a)); return c; };
+    const unmounted = (c: any) => { c.listMountedImages = vi.fn(async () => []); return c; };
     const a = unmounted(fakeClient());
     const steps = await runDeviceCheck(a, fakeIo().io);
     expect(steps.find((s) => s.name === 'developer image')).toMatchObject({ ok: false });

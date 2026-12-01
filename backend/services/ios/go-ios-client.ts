@@ -365,12 +365,19 @@ export class GoIosClient {
     await this.run(['image', 'auto', `--basedir=${baseDir}`], { udid, timeoutMs: 10 * 60_000, signal });
   }
 
-  /** Raw `image list` output; the shape is not documented, so callers only test for non-empty. */
-  async listMountedImages(udid: string): Promise<unknown> {
+  /**
+   * Signatures (hex) of the mounted developer images; empty when none is.
+   * go-ios v1.3.2 prints nothing on stdout for `image list`: the result is
+   * only in its log lines, `"msg":"none"` or one `"msg":"image signature"`
+   * with a `signature` attribute per image (main.go listMountedImages).
+   * Reading stdout made every device look unmounted (seen on an iPhone with
+   * the image mounted, 2026-12-01).
+   */
+  async listMountedImages(udid: string): Promise<string[]> {
     const result = await this.run(['image', 'list'], { udid });
-    const text = result.stdout.trim();
-    if (!text) return [];
-    try { return JSON.parse(text); } catch { return text; }
+    return result.logs
+      .filter((l) => l.msg === 'image signature')
+      .map((l) => String(l.attrs.signature ?? ''));
   }
 
   async listApps(udid: string, kind: 'user' | 'system' | 'all' = 'user'): Promise<IosAppInfo[]> {

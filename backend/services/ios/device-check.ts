@@ -239,10 +239,10 @@ export async function runDeviceCheck(client: GoIosClient, io: CheckIo, opts: Che
 
   let imageMounted = false;
   await step('developer image', async (files) => {
-    const r = await client.run(['image', 'list'], { udid });
-    save(files, 'image-list.txt', r.stdout);
-    const text = r.stdout.trim();
-    imageMounted = text !== '' && text !== '[]' && text !== 'null';
+    // The signatures are per-device personalisation data: keep only the count.
+    const signatures = await client.listMountedImages(udid);
+    save(files, 'image-list.json', { mounted: signatures.length });
+    imageMounted = signatures.length > 0;
     if (imageMounted) return 'mounted';
     if (!opts.mount) throw new Error('not mounted; rerun with --mount to mount it (downloads it the first time)');
     if (!opts.imageDir) throw new Error('not mounted, and no image directory was given to mount into');

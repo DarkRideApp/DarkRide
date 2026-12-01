@@ -228,6 +228,21 @@ describe('GoIosClient.run', () => {
     });
   });
 
+  describe('listMountedImages', () => {
+    // go-ios v1.3.2 reports the result only as log lines on stderr (main.go listMountedImages).
+    const line = (o: object) => JSON.stringify({ time: '2026-12-01T13:09:42Z', level: 'INFO', ...o }) + '\n';
+
+    it('reads image signatures from the log lines, not stdout', async () => {
+      const { spawn } = fakeSpawn({ stderr: AGENT_WARN + line({ msg: 'image signature', signature: 'ab12' }) + line({ msg: 'image signature', signature: 'cd34' }) });
+      expect(await client(spawn).listMountedImages('U1')).toEqual(['ab12', 'cd34']);
+    });
+
+    it('is empty when go-ios logs "none"', async () => {
+      const { spawn } = fakeSpawn({ stderr: AGENT_WARN + line({ msg: 'none' }) });
+      expect(await client(spawn).listMountedImages('U1')).toEqual([]);
+    });
+  });
+
   it('reports a missing binary distinctly', async () => {
     const enoent = Object.assign(new Error('spawn ios ENOENT'), { code: 'ENOENT' }) as NodeJS.ErrnoException;
     const { spawn } = fakeSpawn({ spawnError: enoent });

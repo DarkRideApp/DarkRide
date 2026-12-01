@@ -35,7 +35,7 @@ function makeClient(overrides: Record<string, any> = {}) {
     batteryValues: vi.fn().mockResolvedValue({ BatteryCurrentCapacity: 81, BatteryIsCharging: true }),
     developerModeEnabled: vi.fn().mockResolvedValue(true),
     mountDeveloperImage: vi.fn().mockResolvedValue(undefined),
-    listMountedImages: vi.fn().mockResolvedValue([{ x: 1 }]),
+    listMountedImages: vi.fn().mockResolvedValue(['ab12']),
     listApps: vi.fn().mockResolvedValue([]),
     launch: vi.fn().mockResolvedValue(123),
     kill: vi.fn().mockResolvedValue(true),

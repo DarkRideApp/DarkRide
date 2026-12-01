@@ -543,7 +543,7 @@ export class IosDeviceManager {
       developerMode = await this.client.developerModeEnabled(udid).catch(() => null);
       try {
         const images = await this.client.listMountedImages(udid);
-        developerImage = Array.isArray(images) ? images.length > 0 : !!images && (typeof images !== 'object' || Object.keys(images as object).length > 0);
+        developerImage = images.length > 0;
       } catch { /* unknown */ }
     }
 
