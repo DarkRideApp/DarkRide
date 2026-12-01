@@ -81,17 +81,32 @@ export function redact(value: unknown, udid: string): unknown {
   return value;
 }
 
+/** A key that looks like a field name, not like data (no dots, hyphens, slashes, colons or spaces). */
+const FIELD_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+/**
+ * The app fields DarkRide reads. An app's Info.plist carries much more
+ * (network-exception domains, entitlements, SDK settings) that identifies
+ * which apps are installed, so the apps fixture keeps only these.
+ */
+export const APP_FIXTURE_FIELDS = ['CFBundleIdentifier', 'CFBundleDisplayName', 'CFBundleName', 'CFBundleShortVersionString', 'CFBundleVersion', 'Path'] as const;
+
 /**
  * Keys and types only: strings become "<string>", numbers 0, booleans false,
  * nulls stay null. Arrays keep their first three elements (shaped), enough to
  * show the element shape without carrying a whole app or process list.
  */
-export function shapeOf(value: unknown): unknown {
-  if (Array.isArray(value)) return value.slice(0, 3).map(shapeOf);
+export function shapeOf(value: unknown, keep?: readonly string[]): unknown {
+  if (Array.isArray(value)) return value.slice(0, 3).map((v) => shapeOf(v, keep));
   if (value === null || value === undefined) return null;
   if (typeof value === 'object') {
     const out: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(value as Record<string, unknown>)) out[k] = shapeOf(v);
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (keep && !keep.includes(k)) continue;
+      // Keys are data too: an app's plist is keyed by domains, entitlements,
+      // app groups. Only field-name-shaped keys survive; the rest collapse.
+      out[FIELD_NAME.test(k) ? k : '<key>'] = shapeOf(v);
+    }
     return out;
   }
   if (typeof value === 'string') return '<string>';
@@ -150,7 +165,7 @@ export async function runDeviceCheck(client: GoIosClient, io: CheckIo, opts: Che
   };
 
   /** Raw (redacted) under raw/, and for JSON-shaped output a shape-only copy under fixtures/. */
-  const save = (files: string[], rel: string, data: unknown): void => {
+  const save = (files: string[], rel: string, data: unknown, keep?: readonly string[]): void => {
     const body = typeof data === 'string' ? redactText(data, udid) : JSON.stringify(redact(data, udid), null, 2) + '\n';
     io.writeFile(`raw/${rel}`, body);
     files.push(`raw/${rel}`);
@@ -159,7 +174,7 @@ export async function runDeviceCheck(client: GoIosClient, io: CheckIo, opts: Che
       try { parsed = JSON.parse(data); } catch { return; }
     }
     const fixture = `fixtures/${rel.replace(/\.[a-z]+$/, '')}.json`;
-    io.writeFile(fixture, JSON.stringify(shapeOf(parsed), null, 2) + '\n');
+    io.writeFile(fixture, JSON.stringify(shapeOf(parsed, keep), null, 2) + '\n');
     files.push(fixture);
   };
 
@@ -253,7 +268,7 @@ export async function runDeviceCheck(client: GoIosClient, io: CheckIo, opts: Che
 
   await step('apps', async (files) => {
     const apps = await client.listApps(udid, 'user');
-    save(files, 'apps.json', apps.slice(0, 5));
+    save(files, 'apps.json', apps.slice(0, 5), APP_FIXTURE_FIELDS);
     if (apps.length === 0) return 'no user apps installed (nothing to check)';
     return `${apps.length} user app(s); ${shapeCheck(apps[0], ['CFBundleIdentifier', 'CFBundleShortVersionString', 'CFBundleVersion'])}`;
   });

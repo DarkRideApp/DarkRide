@@ -1,0 +1,23 @@
+[
+  {
+    "IsApplication": false,
+    "Name": "<string>",
+    "Pid": 0,
+    "RealAppName": "<string>",
+    "StartDate": "<string>"
+  },
+  {
+    "IsApplication": false,
+    "Name": "<string>",
+    "Pid": 0,
+    "RealAppName": "<string>",
+    "StartDate": "<string>"
+  },
+  {
+    "IsApplication": false,
+    "Name": "<string>",
+    "Pid": 0,
+    "RealAppName": "<string>",
+    "StartDate": "<string>"
+  }
+]
