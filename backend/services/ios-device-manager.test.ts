@@ -37,6 +37,7 @@ function makeClient(overrides: Record<string, any> = {}) {
     developerModeEnabled: vi.fn().mockResolvedValue(true),
     mountDeveloperImage: vi.fn().mockResolvedValue(undefined),
     listMountedImages: vi.fn().mockResolvedValue(['ab12']),
+    waitForRsdServices: vi.fn().mockResolvedValue(true),
     listApps: vi.fn().mockResolvedValue([]),
     launch: vi.fn().mockResolvedValue(123),
     kill: vi.fn().mockResolvedValue(true),
@@ -863,6 +864,8 @@ describe('IosDeviceManager', () => {
         expect(client.unmountDeveloperImage).toHaveBeenCalledWith(UDID);
         expect(client.mountDeveloperImageAt).toHaveBeenCalledWith(UDID, '/tmp/pinned/ddi-27B52/Restore', expect.anything());
         expect(tunnel.refresh).toHaveBeenCalledWith(UDID);
+        // The next command must not race the image's services registering.
+        expect(client.waitForRsdServices).toHaveBeenCalledWith(UDID, ['com.apple.instruments.dtservicehub']);
         expect(s.tap).toHaveBeenCalledWith(0.5, 0.5);
         m.stop();
       });

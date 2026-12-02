@@ -18,7 +18,7 @@ import { WdaClient, WdaError } from './ios/wda-client';
 import { HidClient, HidUnavailableError, type HidSessions } from './ios/hid-client';
 import { HidTouch, type ScreenSpace } from './ios/hid-touch';
 import { resolveHidHelper } from './ios/hid-helper-binary';
-import { ensurePinnedImage, usesPinnedImage, PINNED_IMAGE_MIN_IOS } from './ios/developer-image';
+import { ensurePinnedImage, usesPinnedImage, PINNED_IMAGE_MIN_IOS, INSTRUMENTS_SERVICE } from './ios/developer-image';
 import { parseTouchMode, type TouchBackend, type TouchMode } from './ios/touch-backend';
 import { modelNameForProductType } from './ios/product-names';
 
@@ -536,6 +536,7 @@ export class IosDeviceManager {
       }
       // A fresh image adds services the tunnel agent only learns about on reconnect.
       await this.tunnel.refresh(udid);
+      if (needsTunnel(version)) await this.waitForImageServices(udid);
     })().finally(() => this.imageMounting.delete(udid));
     this.imageMounting.set(udid, job);
     return job;
@@ -930,11 +931,19 @@ export class IosDeviceManager {
       // Something mounted an image in between. It may be the right one: the retried session says.
       if (result === 'already-mounted') log(`An image was already mounted again on ${udid}; trying it`);
       await this.tunnel.refresh(udid);
+      await this.waitForImageServices(udid);
     })().finally(() => {
       if (this.imageMounting.get(udid) === job) this.imageMounting.delete(udid);
     });
     this.imageMounting.set(udid, job);
     return job;
+  }
+
+  /** After a mount, wait for the image's services to register, so the next command does not fail with InvalidService. */
+  private async waitForImageServices(udid: string): Promise<void> {
+    if (!(await this.client.waitForRsdServices(udid, [INSTRUMENTS_SERVICE]))) {
+      log(`The developer image's services did not appear on ${udid} within 20 s of mounting; carrying on`);
+    }
   }
 
   /** The size the caller's coordinates are in: the last one handed out, else the current one. */

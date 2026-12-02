@@ -34,6 +34,12 @@ export const XCODE27_IMAGE = {
   ],
 } as const;
 
+/**
+ * The developer image's instruments service (process list, launch, screenshots):
+ * what to wait for after a mount before using the image.
+ */
+export const INSTRUMENTS_SERVICE = 'com.apple.instruments.dtservicehub';
+
 /** The first iOS major version that needs the pinned image (for touch over HID). */
 export const PINNED_IMAGE_MIN_IOS = 27;
 

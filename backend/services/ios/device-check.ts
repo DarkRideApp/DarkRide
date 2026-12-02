@@ -18,7 +18,7 @@ import type { GoIosClient } from './go-ios-client';
 import { GoIosError, describeLog, remedyFor } from './go-ios-errors';
 import { normalizeTunnel } from './ios-tunnel-supervisor';
 import { MjpegReader } from './mjpeg-reader';
-import { XCODE27_IMAGE, usesPinnedImage } from './developer-image';
+import { INSTRUMENTS_SERVICE, XCODE27_IMAGE, usesPinnedImage } from './developer-image';
 import type { HidSessions } from './hid-client';
 
 export interface CheckStep {
@@ -283,7 +283,12 @@ export async function runDeviceCheck(client: GoIosClient, io: CheckIo, opts: Che
       if (result === 'already-mounted') throw new Error('go-ios kept the image that was mounted; restart the phone and run again');
       await opts.refreshTunnel?.(udid);
       imageMounted = true;
-      return `${replacing ? 'replaced with' : 'mounted'} the Xcode ${XCODE27_IMAGE.build} image`;
+      // As the server does: the image's services take a few seconds to register.
+      const t = io.now();
+      const ready = await client.waitForRsdServices(udid, [INSTRUMENTS_SERVICE]);
+      const verb = replacing ? 'replaced with' : 'mounted';
+      if (!ready) throw new Error(`${verb} the Xcode ${XCODE27_IMAGE.build} image, but ${INSTRUMENTS_SERVICE} did not appear within 20 s`);
+      return `${verb} the Xcode ${XCODE27_IMAGE.build} image; its services ready after ${io.now() - t} ms`;
     }
     if (!opts.imageDir) throw new Error('not mounted, and no image directory was given to mount into');
     await client.mountDeveloperImage(udid, opts.imageDir);

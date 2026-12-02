@@ -217,6 +217,26 @@ describe('GoIosClient.run', () => {
     });
   });
 
+  describe('RSD services', () => {
+    it('lists service names from `ios rsd ls`', async () => {
+      const { spawn, calls } = fakeSpawn({ stdout: '{"com.apple.instruments.dtservicehub":{"Port":"5"},"com.apple.coredevice.hid.indigo":{"Port":"6"}}\n', code: 0 });
+      expect(await client(spawn).listRsdServices('U1')).toEqual(['com.apple.instruments.dtservicehub', 'com.apple.coredevice.hid.indigo']);
+      expect(calls[0].args).toEqual(['rsd', 'ls', '--udid=U1']);
+    });
+
+    it('waits until every named service is offered', async () => {
+      let n = 0;
+      const { spawn, calls } = fakeSpawn(() => ({ stdout: ++n < 3 ? '{}\n' : '{"com.apple.instruments.dtservicehub":{}}\n', code: 0 }));
+      expect(await client(spawn).waitForRsdServices('U1', ['com.apple.instruments.dtservicehub'], 5_000, 1)).toBe(true);
+      expect(calls).toHaveLength(3);
+    });
+
+    it('gives up after the timeout, also when the listing keeps failing', async () => {
+      const { spawn } = fakeSpawn({ stderr: '{"level":"ERROR","msg":"no tunnel"}\n', code: 1 });
+      expect(await client(spawn).waitForRsdServices('U1', ['x'], 20, 1)).toBe(false);
+    });
+  });
+
   describe('pair', () => {
     // Verbatim from go-ios v1.3.2 on Windows against a real iPhone, 2026-12-01:
     // the first `ios pair` fails while the Trust dialog is up, the next one after

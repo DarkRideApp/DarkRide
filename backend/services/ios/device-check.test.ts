@@ -54,6 +54,7 @@ function fakeClient(over: Record<string, any> = {}) {
     batteryValues: vi.fn(async () => ({ BatteryCurrentCapacity: 81, BatteryIsCharging: true })),
     mountDeveloperImage: vi.fn(async () => {}),
     listMountedImages: vi.fn(async () => ['ab12']),
+    waitForRsdServices: vi.fn(async () => true),
     listApps: vi.fn(async () => [{ CFBundleIdentifier: 'com.example', CFBundleShortVersionString: '1.0', CFBundleVersion: '7' }]),
     processes: vi.fn(async () => [{ Pid: 1, Name: 'launchd', RealAppName: '/sbin/launchd', IsApplication: false }]),
     launch: vi.fn(async () => 4321),
@@ -346,7 +347,9 @@ describe('device check on iOS 27: pinned image and touch over HID', () => {
     });
     const refreshTunnel = vi.fn(async () => {});
     const steps = await runDeviceCheck(client, fakeIo().io, { udid: UDID, mount: true, imageDir: '/imgs', pinnedImage, refreshTunnel });
-    expect(stepNamed(steps, 'developer image')).toMatchObject({ ok: true, detail: 'mounted the Xcode 27B52 image' });
+    expect(stepNamed(steps, 'developer image').ok).toBe(true);
+    expect(stepNamed(steps, 'developer image').detail).toMatch(/^mounted the Xcode 27B52 image; its services ready after \d+ ms$/);
+    expect(client.waitForRsdServices).toHaveBeenCalledWith(UDID, ['com.apple.instruments.dtservicehub']);
     expect(client.mountDeveloperImageAt).toHaveBeenCalledWith(UDID, '/pinned/ddi-27B52/Restore');
     expect(client.mountDeveloperImage).not.toHaveBeenCalled();
     expect(refreshTunnel).toHaveBeenCalledWith(UDID);
@@ -359,12 +362,24 @@ describe('device check on iOS 27: pinned image and touch over HID', () => {
       mountDeveloperImageAt: vi.fn(async () => 'mounted'),
     });
     let steps = await runDeviceCheck(client, fakeIo().io, { udid: UDID, remount: true, pinnedImage });
-    expect(stepNamed(steps, 'developer image').detail).toBe('replaced with the Xcode 27B52 image');
+    expect(stepNamed(steps, 'developer image').detail).toMatch(/^replaced with the Xcode 27B52 image/);
     expect(client.unmountDeveloperImage).toHaveBeenCalled();
     client.mountDeveloperImageAt.mockResolvedValue('already-mounted');
     steps = await runDeviceCheck(client, fakeIo().io, { udid: UDID, remount: true, pinnedImage });
     expect(stepNamed(steps, 'developer image')).toMatchObject({ ok: false });
     expect(stepNamed(steps, 'developer image').detail).toMatch(/restart the phone/);
+  });
+
+  it('fails the image step when the services never appear after the swap', async () => {
+    const client = fakeClient({
+      lockdownValues: vi.fn(async () => ios27()),
+      unmountDeveloperImage: vi.fn(async () => {}),
+      mountDeveloperImageAt: vi.fn(async () => 'mounted'),
+      waitForRsdServices: vi.fn(async () => false),
+    });
+    const steps = await runDeviceCheck(client, fakeIo().io, { udid: UDID, remount: true, pinnedImage });
+    expect(stepNamed(steps, 'developer image')).toMatchObject({ ok: false });
+    expect(stepNamed(steps, 'developer image').detail).toMatch(/dtservicehub did not appear/);
   });
 
   it('leaves older iOS on go-ios\'s own image', async () => {

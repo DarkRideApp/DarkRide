@@ -380,6 +380,29 @@ export class GoIosClient {
     await this.run(['image', 'unmount'], { udid, timeoutMs: 60_000 });
   }
 
+  /** Names of the services the device offers over RSD (iOS 17+, through the tunnel): `ios rsd ls`. */
+  async listRsdServices(udid: string): Promise<string[]> {
+    const out = await this.json<Record<string, unknown> | null>(['rsd', 'ls'], { udid });
+    return out && typeof out === 'object' ? Object.keys(out) : [];
+  }
+
+  /**
+   * Wait until the device offers every service in `names`. A freshly mounted
+   * developer image registers its services over a few seconds: on an iPhone
+   * on iOS 27.2.1, `ios ps` right after a mount failed with InvalidService
+   * for the instruments service and worked on the next run (2026-12-02).
+   * Returns false when they did not all appear in time.
+   */
+  async waitForRsdServices(udid: string, names: string[], timeoutMs = 20_000, pollMs = 500): Promise<boolean> {
+    const deadline = Date.now() + timeoutMs;
+    for (;;) {
+      const offered = new Set(await this.listRsdServices(udid).catch(() => [] as string[]));
+      if (names.every((n) => offered.has(n))) return true;
+      if (Date.now() >= deadline) return false;
+      await new Promise((r) => setTimeout(r, pollMs));
+    }
+  }
+
   /**
    * Signatures (hex) of the mounted developer images; empty when none is.
    * go-ios v1.3.2 prints nothing on stdout for `image list`: the result is
