@@ -305,7 +305,9 @@ export class DeviceAPIImpl implements DeviceAPI {
 
   async wakeAndUnlock(): Promise<void> {
     if (this.platform === 'ios') {
-      // iOS doesn't need wake/unlock via bridge — WDA handles this
+      // Needs touch over HID (iOS 27+); without it the phone is left as it is.
+      const result = await this.iosOrThrow().wakeAndUnlock(this.deviceId);
+      log(`iOS wake/unlock for ${this.deviceId}: ${result.status} (${result.detail})`);
       return;
     }
     await this.callBridge('wakeAndUnlock', {});

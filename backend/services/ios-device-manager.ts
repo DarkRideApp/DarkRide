@@ -21,6 +21,8 @@ import { resolveHidHelper } from './ios/hid-helper-binary';
 import { ensurePinnedImage, usesPinnedImage, PINNED_IMAGE_MIN_IOS, INSTRUMENTS_SERVICE } from './ios/developer-image';
 import { parseTouchMode, type TouchBackend, type TouchMode } from './ios/touch-backend';
 import { modelNameForProductType } from './ios/product-names';
+import { isDisplayAsleep } from './ios/screen-state';
+import type { HidSession } from './ios/hid-client';
 
 const { log, error } = createLoggers('ios-device-manager');
 
@@ -40,6 +42,9 @@ const WDA_START_TIMEOUT_MS = 60_000;
  * and no runner is found among the installed apps.
  */
 const DEFAULT_WDA_BUNDLE_ID = 'com.deviceboxhq.goios.WebDriverAgentRunner.xctrunner';
+/** How long the display takes to come on (or the lock screen to go) after a button press or swipe. */
+const WAKE_SETTLE_MS = 1000;
+const sleepMs = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
 /** How long a failed HID start is remembered, so every tap does not respawn the helper. */
 const HID_RETRY_MS = 30_000;
 
@@ -107,6 +112,8 @@ export interface IosDeviceManagerDeps {
   pinnedImageDir?: string;
   /** Downloads the pinned developer image (tests). */
   ensurePinnedImage?: (dir: string) => Promise<string>;
+  /** Waits between a wake and the next step (tests). */
+  sleep?: (ms: number) => Promise<void>;
   /** Reads the screen stream's HTTP body (tests). */
   fetchFn?: typeof fetch;
 }
@@ -215,6 +222,7 @@ export class IosDeviceManager {
   private readonly hid: HidSessions;
   private readonly pinnedImageDir: string;
   private readonly ensurePinned: (dir: string) => Promise<string>;
+  private readonly sleep: (ms: number) => Promise<void>;
   /** The screen size last handed to a caller, per device: what its touch coordinates are measured in. */
   private touchSpace = new Map<string, ScreenSpace>();
   /** Screenshot pixel size per device, the touch space when WebDriverAgent is not up. */
@@ -270,6 +278,7 @@ export class IosDeviceManager {
     });
     this.pinnedImageDir = deps.pinnedImageDir ?? path.join(iosDir, 'devimages-pinned');
     this.ensurePinned = deps.ensurePinnedImage ?? ((dir) => ensurePinnedImage(dir, this.fetchFn));
+    this.sleep = deps.sleep ?? sleepMs;
   }
 
   start(): void {
@@ -874,6 +883,12 @@ export class IosDeviceManager {
    * without it): swap it for the pinned Xcode 27 image once, then retry.
    */
   private async hidTouch(udid: string, space?: ScreenSpace): Promise<TouchBackend> {
+    const session = await this.hidSession(udid);
+    return new HidTouch(session, async () => (space && space.width > 0 && space.height > 0 ? space : this.touchSpaceFor(udid)));
+  }
+
+  /** The device's HID session (see hidTouch), or HidUnavailableError saying why there is none. */
+  private async hidSession(udid: string): Promise<HidSession> {
     const failed = this.hidFailed.get(udid);
     if (failed && Date.now() - failed.at < HID_RETRY_MS) throw failed.err;
     try {
@@ -901,7 +916,7 @@ export class IosDeviceManager {
         }
       }
       this.hidFailed.delete(udid);
-      return new HidTouch(session, async () => (space && space.width > 0 && space.height > 0 ? space : this.touchSpaceFor(udid)));
+      return session;
     } catch (err) {
       const unavailable = err instanceof HidUnavailableError
         ? err
@@ -1319,10 +1334,69 @@ export class IosDeviceManager {
     return { status: 'shutting_down' };
   }
 
-  /** go-ios has no sleep command, so this locks the screen through WebDriverAgent. */
+  /**
+   * Turn the display off. go-ios has no sleep command: with touch over HID
+   * this presses the side button, which toggles sleep, so only when the
+   * display is on. Otherwise WebDriverAgent locks the screen.
+   */
   async sleepDevice(deviceId: string): Promise<{ status: string }> {
+    const session = await this.hidForPower(deviceId);
+    if (session) {
+      if (await this.displayAsleep(deviceId)) return { status: 'sleeping' };
+      await session.button('lock');
+      return { status: 'sleeping' };
+    }
     await (await this.wdaReady(deviceId)).lock();
     return { status: 'sleeping' };
+  }
+
+  /**
+   * Wake the display and, on a phone with no passcode, unlock it, as Android
+   * does before an automation run. Needs touch over HID (iOS 27+,
+   * `ios_touch_backend` auto or hid): the side button toggles sleep, then a
+   * swipe up from the bottom edge dismisses the lock screen.
+   *
+   * The display state is read from a screenshot (all black while asleep). The
+   * swipe is only sent right after waking it: on a display that was already
+   * on, the phone may be in an app, and the same swipe would go home.
+   */
+  async wakeAndUnlock(deviceId: string): Promise<{ status: 'unlocked' | 'awake' | 'locked-passcode' | 'unsupported'; detail: string }> {
+    const session = await this.hidForPower(deviceId);
+    if (!session) {
+      return { status: 'unsupported', detail: 'Waking and unlocking an iPhone needs touch over HID (iOS 27+ with ios_touch_backend set to auto or hid).' };
+    }
+    if (!(await this.displayAsleep(deviceId))) {
+      return { status: 'awake', detail: 'The display was already on; left as it was.' };
+    }
+    await session.button('lock');
+    await this.sleep(WAKE_SETTLE_MS);
+    if (await this.displayAsleep(deviceId)) {
+      throw new Error('Pressed the side button, but the display stayed off.');
+    }
+    const values = await this.client.lockdownValues(deviceId).catch(() => ({} as Record<string, unknown>));
+    if (values.PasswordProtected === true) {
+      return { status: 'locked-passcode', detail: 'Woke the display; the phone has a passcode, so it stays on the lock screen.' };
+    }
+    await session.swipe(0.5, 0.995, 0.5, 0.45, 300, 'bottom');
+    await this.sleep(WAKE_SETTLE_MS);
+    return { status: 'unlocked', detail: 'Woke the display and swiped up past the lock screen.' };
+  }
+
+  /** The HID session for power and wake actions, or null when touch over HID is off or unavailable. */
+  private async hidForPower(udid: string): Promise<HidSession | null> {
+    if (this.touchMode() === 'wda') return null;
+    try {
+      return await this.hidSession(udid);
+    } catch (err) {
+      if (err instanceof HidUnavailableError) return null;
+      throw err;
+    }
+  }
+
+  /** Whether the display is off, from a screenshot. */
+  private async displayAsleep(udid: string): Promise<boolean> {
+    const png = await this.withDeveloperServices(udid, () => this.client.screenshot(udid));
+    return isDisplayAsleep(png);
   }
 
   async listCrashLogs(deviceId: string): Promise<Array<{ filename: string; path: string }>> {

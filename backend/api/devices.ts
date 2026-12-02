@@ -280,20 +280,27 @@ export function registerDeviceEndpoints(deviceManager: DeviceManager, db?: AppDa
           res.status(400).json({ success: false, error: 'iOS support not available' });
           return;
         }
-        if (!['reboot', 'shutdown', 'sleep'].includes(command || '')) {
-          res.status(400).json({ success: false, error: 'Invalid iOS command. Must be reboot, shutdown, or sleep.' });
+        if (!['reboot', 'shutdown', 'sleep', 'wake', 'unlock'].includes(command || '')) {
+          res.status(400).json({ success: false, error: 'Invalid iOS command. Must be reboot, shutdown, sleep, wake or unlock.' });
           return;
         }
+        let result: { status: string; detail?: string } | undefined;
         try {
           if (command === 'reboot') await iosDeviceManager.restartDevice(deviceId);
           else if (command === 'shutdown') await iosDeviceManager.shutdownDevice(deviceId);
           else if (command === 'sleep') await iosDeviceManager.sleepDevice(deviceId);
+          // On iOS waking and unlocking are one step: the swipe follows the wake.
+          else result = await iosDeviceManager.wakeAndUnlock(deviceId);
         } catch (err: any) {
           error(`iOS ${command} failed for ${deviceId}: ${err.message}`);
           res.status(500).json({ success: false, error: err.message });
           return;
         }
-        res.json({ success: true, data: { deviceId, command } });
+        if (result?.status === 'unsupported') {
+          res.status(409).json({ success: false, error: result.detail });
+          return;
+        }
+        res.json({ success: true, data: { deviceId, command, ...(result ? { status: result.status, detail: result.detail } : {}) } });
         return;
       }
 

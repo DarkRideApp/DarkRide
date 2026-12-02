@@ -43,8 +43,8 @@ and running on the device (see [WebDriverAgent](#webdriveragent-ui-automation)).
 | | Hardware buttons | ✅ back, home, recents, power, volume | ⚠️ iOS 27+ over HID: home, volume, lock (sleep/wake) | ⚠️ home and volume |
 | | Clipboard sync, scroll wheel | ✅ | ❌ | ❌ |
 | **Device** | Reboot, shut down | ✅ | ✅ | ✅ |
-| | Sleep / lock | ✅ | ❌ | ✅ locks the screen |
-| | Wake and unlock | ✅ | ❌ | ❌ (the passcode cannot be entered) |
+| | Sleep / lock | ✅ | ⚠️ iOS 27+ over HID: turns the display off | ✅ locks the screen |
+| | Wake and unlock | ✅ | ⚠️ iOS 27+ over HID: wakes; unlocks only a phone with no passcode | ❌ (the passcode cannot be entered) |
 | | Shell | ✅ | ❌ | ❌ |
 | | ADB proxy | ✅ | ❌ | ❌ |
 | **Apps** | List, app info, launch, stop | ✅ | ✅ | ✅ |
@@ -61,7 +61,7 @@ and running on the device (see [WebDriverAgent](#webdriveragent-ui-automation)).
 | | `getWebViewInfo` | ✅ | ❌ | ❌ |
 | | Popup rules | ✅ | ❌ | ✅ |
 | | Scheduled and HTTP triggers | ✅ | ✅ for scripts that only launch apps and take screenshots | ✅ |
-| | Wake, unlock and screen-off around scheduled runs | ✅ | ❌ | ❌ |
+| | Wake, unlock and screen-off around scheduled runs | ✅ | ⚠️ iOS 27+ over HID, no passcode | ❌ |
 | | `device.httpGet` / `httpPost`, proxy pool, `ctx.tools` | ✅ | ✅ (server-side) | ✅ |
 | **HTTPS capture** | WireGuard + mitmproxy | ✅ | ✅ | ✅ |
 | | Tunnel and CA setup | ✅ automatic on rooted devices | ⚠️ manual: WireGuard QR code, install and trust the CA | ⚠️ manual |
@@ -220,6 +220,13 @@ the screenshot's pixel size instead of points. Two limits:
 - **Portrait only.** The digitizer takes the screen's native portrait axes.
 - **The display must be awake.** While it is asleep, touches are accepted and dropped. Press `lock` (it
   toggles sleep and wake), then swipe up from the bottom edge. A phone with no passcode unlocks that way.
+
+Before an automation runs, DarkRide wakes the phone and unlocks it. After a scheduled run, it turns the display
+off again, as on Android. `POST /v1/device/command/:udid` with `wake` or `sleep` does the same by hand. DarkRide
+reads whether the display is on from a screenshot, which is all black while it is asleep. It only swipes past
+the lock screen right after waking the phone, because on a display that was already on the same swipe would
+send an open app home. A phone with a passcode is woken but stays on the lock screen. For unattended runs,
+leave the passcode off, or set Auto-Lock to Never on a phone that stays plugged in.
 
 A swipe that starts at a screen edge counts as coming in over it. A swipe up from the bottom row goes home,
 and one down from the top opens Notification Center.

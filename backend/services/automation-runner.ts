@@ -662,10 +662,15 @@ export class AutomationRunner implements IAutomationRunner {
       if (deviceId) {
         busyOwner?.markIdle(deviceId);
       }
-      // Turn screen off after scheduled automations to save battery (Android: adb keyevent)
+      // Turn screen off after scheduled automations to save battery (Android: adb keyevent;
+      // iOS: the side button over HID, or WebDriverAgent's lock)
       if (deviceId && triggerType === 'schedule' && this.deviceManager && !isIos) {
         try { await this.deviceManager.executeShellCommand(deviceId, 'input keyevent KEYCODE_SLEEP'); }
         catch (err: any) { error(`Failed to turn screen off after scheduled automation: ${err.message}`); }
+      }
+      if (deviceId && triggerType === 'schedule' && isIos && this.iosDeviceManager) {
+        try { await this.iosDeviceManager.sleepDevice(deviceId); }
+        catch (err: any) { log(`Could not turn the iPhone's screen off after the scheduled automation: ${err.message}`); }
       }
     }
 

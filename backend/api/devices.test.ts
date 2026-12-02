@@ -475,6 +475,31 @@ describe('iOS-only endpoints', () => {
     return { app, ios };
   }
 
+  describe('iOS device commands', () => {
+    it('wakes and unlocks an iPhone, reporting what happened', async () => {
+      const { app, ios } = setup();
+      ios.wakeAndUnlock = vi.fn().mockResolvedValue({ status: 'unlocked', detail: 'Woke the display and swiped up past the lock screen.' });
+      const res = await request(app).post('/v1/device/command/IPHONE1').send({ command: 'wake' });
+      expect(res.status).toBe(200);
+      expect(res.body.data).toMatchObject({ command: 'wake', status: 'unlocked' });
+      expect(ios.wakeAndUnlock).toHaveBeenCalledWith('IPHONE1');
+    });
+
+    it('answers 409 with the reason when the phone cannot be woken (no HID)', async () => {
+      const { app, ios } = setup();
+      ios.wakeAndUnlock = vi.fn().mockResolvedValue({ status: 'unsupported', detail: 'needs touch over HID' });
+      const res = await request(app).post('/v1/device/command/IPHONE1').send({ command: 'unlock' });
+      expect(res.status).toBe(409);
+      expect(res.body.error).toMatch(/touch over HID/);
+    });
+
+    it('still refuses commands iOS has no equivalent for', async () => {
+      const { app } = setup();
+      const res = await request(app).post('/v1/device/command/IPHONE1').send({ command: 'stopall' });
+      expect(res.status).toBe(400);
+    });
+  });
+
   // Without the guard an Android serial would start the go-ios tunnel agent,
   // run `image auto` or launch a WDA runner against a phone that is not an iPhone.
   it.each(ENDPOINTS)('$call refuses an Android device without touching the iOS manager', async (e) => {

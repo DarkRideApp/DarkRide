@@ -951,6 +951,85 @@ describe('IosDeviceManager', () => {
         m.stop();
       });
 
+      describe('wake, unlock and sleep over HID', () => {
+        // An asleep iPhone's screenshot is all black; a lit one is not.
+        const shot = async (lit: boolean) => {
+          const sharp = (await import('sharp')).default;
+          return sharp({ create: { width: 4, height: 8, channels: 3, background: lit ? { r: 200, g: 200, b: 200 } : { r: 0, g: 0, b: 0 } } }).png().toBuffer();
+        };
+        const managerFor = (hid: ReturnType<typeof makeHid>) =>
+          new IosDeviceManager(db, {
+            client, tunnel, imageDir: '/tmp/imgs', wdaClientFactory: () => wda, hidClient: hid,
+            pinnedImageDir: '/tmp/pinned', ensurePinnedImage: ensurePinned, sleep: async () => {},
+          });
+
+        it('wakes an asleep phone with no passcode and swipes past the lock screen', async () => {
+          await setMode('auto');
+          client.screenshot.mockResolvedValueOnce(await shot(false)).mockResolvedValue(await shot(true));
+          client.lockdownValues.mockResolvedValue({ ...LOCKDOWN_27, PasswordProtected: false });
+          const s = makeSession();
+          const m = managerFor(makeHid(s));
+          expect((await m.wakeAndUnlock(UDID)).status).toBe('unlocked');
+          expect(s.button).toHaveBeenCalledWith('lock');
+          expect(s.swipe).toHaveBeenCalledWith(0.5, 0.995, 0.5, 0.45, 300, 'bottom');
+          m.stop();
+        });
+
+        it('wakes a phone with a passcode but does not try to unlock it', async () => {
+          await setMode('auto');
+          client.screenshot.mockResolvedValueOnce(await shot(false)).mockResolvedValue(await shot(true));
+          client.lockdownValues.mockResolvedValue({ ...LOCKDOWN_27, PasswordProtected: true });
+          const s = makeSession();
+          const m = managerFor(makeHid(s));
+          expect((await m.wakeAndUnlock(UDID)).status).toBe('locked-passcode');
+          expect(s.swipe).not.toHaveBeenCalled();
+          m.stop();
+        });
+
+        // The swipe would send an app home if the phone was already in use.
+        it('leaves a phone whose display is already on alone', async () => {
+          await setMode('auto');
+          client.screenshot.mockResolvedValue(await shot(true));
+          const s = makeSession();
+          const m = managerFor(makeHid(s));
+          expect((await m.wakeAndUnlock(UDID)).status).toBe('awake');
+          expect(s.button).not.toHaveBeenCalled();
+          expect(s.swipe).not.toHaveBeenCalled();
+          m.stop();
+        });
+
+        it('says so when the display stays off after the button', async () => {
+          await setMode('auto');
+          client.screenshot.mockResolvedValue(await shot(false));
+          const m = managerFor(makeHid(makeSession()));
+          await expect(m.wakeAndUnlock(UDID)).rejects.toThrow(/stayed off/);
+          m.stop();
+        });
+
+        it('reports unsupported without HID (default mode, or below iOS 27)', async () => {
+          const hid = makeHid(makeSession());
+          const m = managerFor(hid);
+          expect((await m.wakeAndUnlock(UDID)).status).toBe('unsupported');
+          await setMode('auto');
+          client.lockdownValues.mockResolvedValue(LOCKDOWN_17);
+          expect((await m.wakeAndUnlock(UDID)).status).toBe('unsupported');
+          expect(hid.session).not.toHaveBeenCalled();
+          m.stop();
+        });
+
+        it('sleeps by pressing the side button only while the display is on', async () => {
+          await setMode('auto');
+          client.screenshot.mockResolvedValueOnce(await shot(true)).mockResolvedValueOnce(await shot(false));
+          const s = makeSession();
+          const m = managerFor(makeHid(s));
+          await m.sleepDevice(UDID);
+          await m.sleepDevice(UDID); // already off: pressing again would wake it
+          expect(s.button).toHaveBeenCalledTimes(1);
+          expect(wda.lock).not.toHaveBeenCalled();
+          m.stop();
+        });
+      });
+
       it('closes the HID helpers on stop', () => {
         const hid = makeHid(makeSession());
         managerWith(hid).stop();

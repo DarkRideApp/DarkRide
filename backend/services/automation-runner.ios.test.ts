@@ -52,6 +52,8 @@ describe('AutomationRunner with an iOS device', () => {
       invalidateDomCache: vi.fn(),
       getAppInfo: vi.fn().mockResolvedValue({ versionName: '1.0', versionCode: 1 }),
       screenshotWithFallback: vi.fn().mockResolvedValue({ image: 'UE5H', format: 'png' }),
+      wakeAndUnlock: vi.fn().mockResolvedValue({ status: 'unlocked', detail: '' }),
+      sleepDevice: vi.fn().mockResolvedValue({ status: 'sleeping' }),
     };
   });
 
@@ -194,6 +196,30 @@ describe('AutomationRunner with an iOS device', () => {
 
       expect(result.success).toBe(true);
       expect(iosDm.wdaTap).toHaveBeenCalledWith(IOS, 20, 20);
+    });
+  });
+
+  describe('wake and screen-off around runs', () => {
+    it('wakes and unlocks the iPhone before the script', async () => {
+      const auto = create(`export default async function(d: any) { }`);
+      await makeRunner().runAutomation(auto.id, IOS, 'manual');
+      expect(iosDm.wakeAndUnlock).toHaveBeenCalledWith(IOS);
+    });
+
+    it('carries on when the phone cannot be woken', async () => {
+      iosDm.wakeAndUnlock.mockRejectedValue(new Error('the display stayed off'));
+      const auto = create(`export default async function(d: any) { }`);
+      const result = await makeRunner().runAutomation(auto.id, IOS, 'manual');
+      expect(result.success).toBe(true);
+    });
+
+    it('turns the iPhone screen off after a scheduled run, not after a manual one', async () => {
+      const auto = create(`export default async function(d: any) { }`);
+      await makeRunner().runAutomation(auto.id, IOS, 'manual');
+      expect(iosDm.sleepDevice).not.toHaveBeenCalled();
+      await makeRunner().runAutomation(auto.id, IOS, 'schedule');
+      expect(iosDm.sleepDevice).toHaveBeenCalledWith(IOS);
+      expect(androidDm.executeShellCommand).not.toHaveBeenCalledWith(IOS, 'input keyevent KEYCODE_SLEEP');
     });
   });
 
