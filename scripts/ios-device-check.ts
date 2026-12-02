@@ -5,10 +5,13 @@
  * process list, app launch/kill, screenshots, the opt-in fast screen stream's
  * frame rate, crash reports and the device log.
  *
- *   npx tsx scripts/ios-device-check.ts [--udid <udid>] [--pair] [--mount] [--out <dir>] [--bundle <id>]
+ *   npx tsx scripts/ios-device-check.ts [--udid <udid>] [--pair] [--mount] [--remount] [--hid] [--out <dir>] [--bundle <id>]
  *
  * --pair pairs an unpaired device (tap Trust when asked); --mount mounts the
- * developer image if it is missing.
+ * developer image if it is missing (on iOS 27+ the pinned Xcode 27 image, as
+ * the server does). --remount (iOS 27+) replaces a mounted image with that
+ * one. --hid checks touch over HID through darkride-ios-hid (build it first
+ * with `npm run ios:hid:build`): it opens Settings and swipes home.
  *
  * Before running: connect the phone by USB, unlock it, tap Trust, and turn on
  * Developer Mode. On Linux, usbmuxd must be running. Stop the DarkRide server
@@ -31,13 +34,16 @@ import { IosTunnelSupervisor } from '../backend/services/ios/ios-tunnel-supervis
 import { runDeviceCheck, formatReport } from '../backend/services/ios/device-check';
 import { getDataRoot } from '../backend/config/paths';
 import { writeAppleRootCaDir } from '../backend/services/ios/apple-root-ca';
+import { ensurePinnedImage } from '../backend/services/ios/developer-image';
+import { HidClient } from '../backend/services/ios/hid-client';
+import { resolveHidHelper } from '../backend/services/ios/hid-helper-binary';
 
-const USAGE = 'Usage: npx tsx scripts/ios-device-check.ts [--udid <udid>] [--pair] [--mount] [--out <dir>] [--bundle <id>]';
+const USAGE = 'Usage: npx tsx scripts/ios-device-check.ts [--udid <udid>] [--pair] [--mount] [--remount] [--hid] [--out <dir>] [--bundle <id>]';
 
-export interface Args { udid?: string; mount: boolean; pair: boolean; out: string; bundle?: string }
+export interface Args { udid?: string; mount: boolean; remount: boolean; hid: boolean; pair: boolean; out: string; bundle?: string }
 
 export function parseArgs(argv: string[], now: Date, dataRoot: string): Args {
-  const args: Args = { mount: false, pair: false, out: path.join(dataRoot, `ios-device-check-${now.toISOString().replace(/[:.]/g, '-')}`) };
+  const args: Args = { mount: false, remount: false, hid: false, pair: false, out: path.join(dataRoot, `ios-device-check-${now.toISOString().replace(/[:.]/g, '-')}`) };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     const value = (): string => {
@@ -50,6 +56,8 @@ export function parseArgs(argv: string[], now: Date, dataRoot: string): Args {
     else if (a === '--bundle') args.bundle = value();
     else if (a === '--mount') args.mount = true;
     else if (a === '--pair') args.pair = true;
+    else if (a === '--remount') args.remount = true;
+    else if (a === '--hid') args.hid = true;
     else if (a === '--help' || a === '-h') { console.log(USAGE); process.exit(0); }
     else throw new Error(`Unknown argument ${a}\n${USAGE}`);
   }
@@ -74,6 +82,12 @@ async function main(): Promise<number> {
   const tunnel = new IosTunnelSupervisor(client, { dir: path.join(iosDir, 'tunnel') });
   // Harmless on iOS < 17.4; the check skips the tunnel step there.
   await tunnel.ensureRunning().catch((err) => console.error(`tunnel agent: ${err?.message ?? err}`));
+  const hid = args.hid
+    ? new HidClient({
+      helper: () => resolveHidHelper(),
+      env: () => ({ ...process.env, GO_IOS_AGENT_HOST: client.agentHost, GO_IOS_AGENT_PORT: String(client.agentPort) }),
+    })
+    : undefined;
 
   try {
     const steps = await runDeviceCheck(client, {
@@ -82,7 +96,18 @@ async function main(): Promise<number> {
       sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
       fetchJson: async (url) => (await fetch(url, { signal: AbortSignal.timeout(2000) })).json(),
       fetch,
-    }, { udid: args.udid, pair: args.pair, mount: args.mount, imageDir: path.join(iosDir, 'devimages'), launchBundleId: args.bundle });
+    }, {
+      udid: args.udid,
+      pair: args.pair,
+      mount: args.mount,
+      remount: args.remount,
+      imageDir: path.join(iosDir, 'devimages'),
+      // Same folder the server keeps the pinned image in.
+      pinnedImage: () => ensurePinnedImage(path.join(iosDir, 'devimages-pinned')),
+      refreshTunnel: (udid) => tunnel.refresh(udid),
+      hid,
+      launchBundleId: args.bundle,
+    });
 
     const report = formatReport(steps, {
       date: new Date().toISOString(),
@@ -94,6 +119,7 @@ async function main(): Promise<number> {
     process.stdout.write(`${report}\nOutput: ${out} (fixtures/ is shape-only; raw/ is personal, never commit it)\n`);
     return steps.some((s) => !s.ok) ? 1 : 0;
   } finally {
+    hid?.closeAll();
     await tunnel.stop();
   }
 }

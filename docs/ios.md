@@ -139,7 +139,10 @@ report. Commands that need the developer image also do this on demand the first 
 `npx tsx scripts/ios-device-check.ts` runs everything in the **No Apple account** column against the first
 attached device (or `--udid <udid>`): pairing, details, battery, Developer Mode, the tunnel, the developer image
 (`--mount` mounts it if missing), apps, processes, launching and killing Settings, a screenshot, crash reports and
-the device log. It prints a pass/fail table and writes, to `<data root>/ios-device-check-<timestamp>`:
+the device log. On iOS 27 and later, `--mount` mounts the pinned Xcode 27 image, and `--remount` replaces an
+image that is already mounted with it. `--hid` checks touch over HID, after `npm run ios:hid:build`. It opens
+Settings, swipes up from the bottom edge, and passes if the screen changed. It also taps the status bar and
+presses the home button. It prints a pass/fail table and writes, to `<data root>/ios-device-check-<timestamp>`:
 `report.md`; `fixtures/`, the shape of each output (keys and types, every value replaced) for building tests;
 and `raw/`, the output itself with serial numbers, phone numbers, MAC addresses and the UDID redacted. `raw/`
 still holds your app list, process list, log lines and a screenshot: keep it private. Stop DarkRide first, or
@@ -220,7 +223,12 @@ A swipe that starts at a screen edge counts as coming in over it. A swipe up fro
 and one down from the top opens Notification Center.
 
 Tested on an iPhone 13 mini on iOS 27.2.1 with Xcode 27's image mounted, using the go-ios library this helper
-is built on: tap, edge swipe, long press, the home and lock buttons, and touch on the lock screen.
+is built on: tap, edge swipe, long press, the home and lock buttons, and touch on the lock screen. DarkRide's
+own path has not run on a device yet: the go-ios 1.3.2 CLI mounting the image, its tunnel agent and this helper.
+`scripts/ios-device-check.ts --remount --hid` checks it.
+
+Until a helper release is published, each host that should drive touch over HID needs Go to run
+`npm run ios:hid:build` once, Linux servers included.
 
 ## Faster live view (opt-in)
 

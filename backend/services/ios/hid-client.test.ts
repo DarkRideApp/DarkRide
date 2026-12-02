@@ -176,4 +176,26 @@ describe('HidClient', () => {
     client.close('U1');
     expect((await pending).message).toMatch(/exited/);
   });
+
+  // The server must survive a tap that races the helper going away.
+  it('rejects a request sent after the helper was told to stop, without an unhandled pipe error', async () => {
+    const h = fakeHelper();
+    const client = make(h);
+    const s = await client.session('U1');
+    client.close('U1'); // ends stdin; the exit event comes a tick later
+    await expect(s.tap(0.5, 0.5)).rejects.toThrow(/stopping|exited|closed/);
+    await tick();
+    await tick();
+  });
+
+  it('kills a helper that finishes starting after closeAll', async () => {
+    const h = fakeHelper();
+    const client = make(h);
+    const pending = client.session('U1').catch((e) => e);
+    await Promise.resolve();
+    client.closeAll();
+    const err = await pending;
+    expect(err).toBeInstanceOf(HidUnavailableError);
+    expect(h.kills.length).toBe(1);
+  });
 });

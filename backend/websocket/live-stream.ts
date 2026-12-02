@@ -2165,8 +2165,10 @@ export function registerLiveStreamEndpoints(deviceManager: DeviceManager, iosDev
       // a signing identity to install) the view still works read-only from the
       // native screenshot service, so a failed launch is not fatal.
       const wdaStatus = await iosDeviceManager.wdaStatus(deviceId);
-      // With touch over HID (iOS 27+) the view needs no WebDriverAgent at all.
-      if (!wdaStatus.running && !(await iosDeviceManager.hidTouchReady(deviceId))) {
+      // With touch over HID (iOS 27+) the view needs WebDriverAgent only for typing: start it without waiting.
+      if (!wdaStatus.running && await iosDeviceManager.hidTouchReady(deviceId)) {
+        iosDeviceManager.launchWda(deviceId).catch((err: any) => log(`WebDriverAgent not started for ${deviceId} (typing unavailable): ${err.message}`));
+      } else if (!wdaStatus.running) {
         try {
           await iosDeviceManager.launchWda(deviceId, { waitMs: IOS_VIEW_WDA_WAIT_MS });
         } catch (err: any) {
@@ -2333,7 +2335,9 @@ export function registerLiveStreamEndpoints(deviceManager: DeviceManager, iosDev
       stopIosStream(deviceId);
       if (iosDeviceManager) {
         try {
-          if (!(await iosDeviceManager.hidTouchReady(deviceId))) {
+          if (await iosDeviceManager.hidTouchReady(deviceId)) {
+            iosDeviceManager.launchWda(deviceId).catch((err: any) => log(`WebDriverAgent not started for ${deviceId} (typing unavailable): ${err.message}`));
+          } else {
             await iosDeviceManager.launchWda(deviceId, { waitMs: IOS_VIEW_WDA_WAIT_MS });
           }
         } catch (err: any) {
@@ -2499,7 +2503,7 @@ export function registerLiveStreamEndpoints(deviceManager: DeviceManager, iosDev
       const iosStream = activeIosStreams.get(deviceId);
       if (iosStream && iosStream.screenWidth > 0 && iosDeviceManager && eventType === 'down') {
         try {
-          await iosDeviceManager.wdaTap(deviceId, x, y);
+          await iosDeviceManager.wdaTap(deviceId, x, y, { width: iosStream.screenWidth, height: iosStream.screenHeight });
         } catch (err: any) {
           error(`WDA tap failed for ${deviceId}: ${err.message}`);
         }
@@ -2564,7 +2568,7 @@ export function registerLiveStreamEndpoints(deviceManager: DeviceManager, iosDev
       }
       if (iosStream && iosDeviceManager) {
         try {
-          await iosDeviceManager.wdaSwipe(deviceId, startX, startY, endX, endY, duration / 1000);
+          await iosDeviceManager.wdaSwipe(deviceId, startX, startY, endX, endY, duration / 1000, { width: iosStream.screenWidth, height: iosStream.screenHeight });
           socket.send(JSON.stringify({ type: 'device-swipe-done', deviceId }));
         } catch (err: any) {
           error(`WDA swipe failed for ${deviceId}: ${err.message}`);

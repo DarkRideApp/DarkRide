@@ -322,3 +322,92 @@ describe('helpers', () => {
     expect(r).toContain('x\\|y');
   });
 });
+
+describe('device check on iOS 27: pinned image and touch over HID', () => {
+  const ios27 = () => ({
+    ProductType: 'iPhone14,4', ProductVersion: '27.2.1', DeviceName: 'Phone', BuildVersion: '24B156', SerialNumber: 'X',
+  });
+  const pinnedImage = vi.fn(async () => '/pinned/ddi-27B52/Restore');
+  const hidSession = () => ({
+    tap: vi.fn(async () => {}), swipe: vi.fn(async () => {}), press: vi.fn(async () => {}), button: vi.fn(async () => {}),
+  });
+  const hidWith = (session: ReturnType<typeof hidSession> | Error) => ({
+    session: vi.fn(async () => { if (session instanceof Error) throw session; return session; }),
+    close: vi.fn(),
+    closeAll: vi.fn(),
+  });
+  const stepNamed = (steps: Awaited<ReturnType<typeof runDeviceCheck>>, prefix: string) => steps.find((x) => x.name.startsWith(prefix))!;
+
+  it('--mount mounts the pinned Xcode 27 image through go-ios, as the server does', async () => {
+    const client = fakeClient({
+      lockdownValues: vi.fn(async () => ios27()),
+      listMountedImages: vi.fn(async () => []),
+      mountDeveloperImageAt: vi.fn(async () => 'mounted'),
+    });
+    const refreshTunnel = vi.fn(async () => {});
+    const steps = await runDeviceCheck(client, fakeIo().io, { udid: UDID, mount: true, imageDir: '/imgs', pinnedImage, refreshTunnel });
+    expect(stepNamed(steps, 'developer image')).toMatchObject({ ok: true, detail: 'mounted the Xcode 27B52 image' });
+    expect(client.mountDeveloperImageAt).toHaveBeenCalledWith(UDID, '/pinned/ddi-27B52/Restore');
+    expect(client.mountDeveloperImage).not.toHaveBeenCalled();
+    expect(refreshTunnel).toHaveBeenCalledWith(UDID);
+  });
+
+  it('--remount swaps a mounted image for the pinned one, and fails if go-ios keeps the old one', async () => {
+    const client = fakeClient({
+      lockdownValues: vi.fn(async () => ios27()),
+      unmountDeveloperImage: vi.fn(async () => {}),
+      mountDeveloperImageAt: vi.fn(async () => 'mounted'),
+    });
+    let steps = await runDeviceCheck(client, fakeIo().io, { udid: UDID, remount: true, pinnedImage });
+    expect(stepNamed(steps, 'developer image').detail).toBe('replaced with the Xcode 27B52 image');
+    expect(client.unmountDeveloperImage).toHaveBeenCalled();
+    client.mountDeveloperImageAt.mockResolvedValue('already-mounted');
+    steps = await runDeviceCheck(client, fakeIo().io, { udid: UDID, remount: true, pinnedImage });
+    expect(stepNamed(steps, 'developer image')).toMatchObject({ ok: false });
+    expect(stepNamed(steps, 'developer image').detail).toMatch(/restart the phone/);
+  });
+
+  it('leaves older iOS on go-ios\'s own image', async () => {
+    const client = fakeClient({ listMountedImages: vi.fn(async () => []), mountDeveloperImageAt: vi.fn() });
+    await runDeviceCheck(client, fakeIo().io, { udid: UDID, mount: true, imageDir: '/imgs', pinnedImage });
+    expect(client.mountDeveloperImage).toHaveBeenCalledWith(UDID, '/imgs');
+    expect(client.mountDeveloperImageAt).not.toHaveBeenCalled();
+  });
+
+  it('--hid swipes home from Settings and passes when the screen changed', async () => {
+    const shots = [Buffer.concat([PNG, Buffer.from('settings')]), Buffer.concat([PNG, Buffer.from('home')])];
+    const client = fakeClient({ lockdownValues: vi.fn(async () => ios27()), screenshot: vi.fn(async () => shots.shift() ?? PNG) });
+    const session = hidSession();
+    const hid = hidWith(session);
+    const { io, files } = fakeIo();
+    const steps = await runDeviceCheck(client, io, { udid: UDID, hid });
+    const s = stepNamed(steps, 'touch over HID');
+    expect(s.ok).toBe(true);
+    expect(s.detail).toMatch(/screen changed/);
+    expect(session.swipe).toHaveBeenCalledWith(0.5, 0.995, 0.5, 0.45, 300, 'bottom');
+    expect(session.button).toHaveBeenCalledWith('home');
+    expect(hid.close).toHaveBeenCalledWith(UDID);
+    expect(files.has('raw/hid-before.png')).toBe(true);
+  });
+
+  it('--hid fails when the screen did not change (display asleep)', async () => {
+    const client = fakeClient({ lockdownValues: vi.fn(async () => ios27()) });
+    const steps = await runDeviceCheck(client, fakeIo().io, { udid: UDID, hid: hidWith(hidSession()) });
+    expect(stepNamed(steps, 'touch over HID')).toMatchObject({ ok: false });
+    expect(stepNamed(steps, 'touch over HID').detail).toMatch(/asleep/);
+  });
+
+  it('--hid reports why the helper could not start', async () => {
+    const client = fakeClient({ lockdownValues: vi.fn(async () => ios27()) });
+    const steps = await runDeviceCheck(client, fakeIo().io, { udid: UDID, hid: hidWith(new Error('the device does not offer com.apple.coredevice.hid.indigo')) });
+    expect(stepNamed(steps, 'touch over HID').detail).toMatch(/hid\.indigo/);
+  });
+
+  it('--hid is skipped below iOS 27', async () => {
+    const hid = hidWith(hidSession());
+    const steps = await runDeviceCheck(fakeClient(), fakeIo().io, { udid: UDID, hid });
+    expect(stepNamed(steps, 'touch over HID')).toMatchObject({ ok: true });
+    expect(stepNamed(steps, 'touch over HID').detail).toMatch(/skipped/);
+    expect(hid.session).not.toHaveBeenCalled();
+  });
+});

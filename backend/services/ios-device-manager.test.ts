@@ -880,11 +880,61 @@ describe('IosDeviceManager', () => {
         m.stop();
       });
 
-      it('says so when go-ios keeps the old image mounted', async () => {
+      it('tries the session again when an image got mounted in between, and says to restart when that fails', async () => {
         await setMode('hid');
         client.mountDeveloperImageAt.mockResolvedValue('already-mounted');
-        const m = managerWith(makeHid(new HidSetupError('missing', 'SERVICE_MISSING')));
-        await expect(m.wdaTap(UDID, 1, 1)).rejects.toThrow(/could not be replaced/);
+        const hid = makeHid(new HidSetupError('missing', 'SERVICE_MISSING'));
+        const m = managerWith(hid);
+        await expect(m.wdaTap(UDID, 1, 1)).rejects.toThrow(/restart the phone/);
+        expect(hid.session).toHaveBeenCalledTimes(2);
+        m.stop();
+      });
+
+      it('holds the image lock during a swap, so a command needing the image waits instead of remounting', async () => {
+        await setMode('hid');
+        const s = makeSession();
+        const hid = makeHid(s);
+        hid.session.mockRejectedValueOnce(new HidSetupError('missing', 'SERVICE_MISSING')).mockResolvedValue(s);
+        let finishMount!: () => void;
+        client.mountDeveloperImageAt.mockImplementationOnce(() => new Promise((r) => { finishMount = () => r('mounted'); }));
+        // A screenshot that lands while nothing is mounted asks for the image.
+        client.screenshot
+          .mockRejectedValueOnce(new GoIosError('developer image not mounted', 'DEV_IMAGE_REQUIRED'))
+          .mockResolvedValue(pngOf(10, 20));
+        const m = managerWith(hid);
+        await m.launchWda(UDID);
+        const tap = m.wdaTap(UDID, 1, 1);
+        await vi.waitFor(() => expect(client.mountDeveloperImageAt).toHaveBeenCalledTimes(1));
+        const shot = m.screenshotNative(UDID);
+        await new Promise((r) => setTimeout(r, 10));
+        finishMount();
+        await tap;
+        await shot;
+        // The screenshot's retry joined the swap instead of mounting go-ios's image.
+        expect(client.mountDeveloperImage).not.toHaveBeenCalled();
+        expect(client.mountDeveloperImageAt).toHaveBeenCalledTimes(1);
+        m.stop();
+      });
+
+      it("normalizes by the caller's own screen space when it passes one", async () => {
+        await setMode('auto');
+        const s = makeSession();
+        const m = managerWith(makeHid(s));
+        await m.launchWda(UDID);
+        await m.wdaWindowSize(UDID); // someone else got points (375x812)
+        // The live view still works in the pixels it was given.
+        await m.wdaTap(UDID, 562.5, 609, { width: 1125, height: 2436 });
+        await m.wdaSwipe(UDID, 562.5, 2435, 562.5, 1218, 0.3, { width: 1125, height: 2436 });
+        expect(s.tap).toHaveBeenCalledWith(0.5, 0.25);
+        expect(s.swipe.mock.calls[0][5]).toBe('bottom');
+        m.stop();
+      });
+
+      it("falls back to go-ios's image when the pinned one cannot be mounted", async () => {
+        ensurePinned.mockRejectedValue(new GoIosError('Could not download: HTTP 404', 'DEV_IMAGE_REQUIRED'));
+        const m = managerWith(makeHid(makeSession()));
+        await m.prepareDevice(UDID);
+        expect(client.mountDeveloperImage).toHaveBeenCalledWith(UDID, '/tmp/imgs', expect.anything());
         m.stop();
       });
 

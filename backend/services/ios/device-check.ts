@@ -18,6 +18,8 @@ import type { GoIosClient } from './go-ios-client';
 import { GoIosError, describeLog, remedyFor } from './go-ios-errors';
 import { normalizeTunnel } from './ios-tunnel-supervisor';
 import { MjpegReader } from './mjpeg-reader';
+import { XCODE27_IMAGE, usesPinnedImage } from './developer-image';
+import type { HidSessions } from './hid-client';
 
 export interface CheckStep {
   name: string;
@@ -47,6 +49,17 @@ export interface CheckOptions {
   mount?: boolean;
   /** Where the developer image is cached when mounting. */
   imageDir?: string;
+  /**
+   * The pinned Xcode 27 image's Restore directory, downloading it if needed
+   * (developer-image.ts). On iOS 27+ it is what --mount mounts, as the server does.
+   */
+  pinnedImage?: () => Promise<string>;
+  /** On iOS 27+, replace a mounted image with the pinned one, the way the server swaps it for touch over HID. */
+  remount?: boolean;
+  /** Called after an image is mounted, so the tunnel agent sees the new services. */
+  refreshTunnel?: (udid: string) => Promise<void>;
+  /** Check touch over HID (iOS 27+) through darkride-ios-hid. */
+  hid?: HidSessions;
   /** Bundle id launched and killed to check app control. */
   launchBundleId?: string;
   /** How long to collect os_trace entries. */
@@ -258,8 +271,20 @@ export async function runDeviceCheck(client: GoIosClient, io: CheckIo, opts: Che
     const signatures = await client.listMountedImages(udid);
     save(files, 'image-list.json', { mounted: signatures.length });
     imageMounted = signatures.length > 0;
-    if (imageMounted) return 'mounted';
-    if (!opts.mount) throw new Error('not mounted; rerun with --mount to mount it (downloads it the first time)');
+    const pinned = usesPinnedImage(version) && opts.pinnedImage;
+    if (imageMounted && !(opts.remount && pinned)) return 'mounted';
+    if (!imageMounted && !opts.mount && !opts.remount) throw new Error('not mounted; rerun with --mount to mount it (downloads it the first time)');
+    if (pinned) {
+      // The server's path on iOS 27+: go-ios's `image mount --path` with the pinned image.
+      const restore = await opts.pinnedImage!();
+      const replacing = imageMounted;
+      if (replacing) await client.unmountDeveloperImage(udid);
+      const result = await client.mountDeveloperImageAt(udid, restore);
+      if (result === 'already-mounted') throw new Error('go-ios kept the image that was mounted; restart the phone and run again');
+      await opts.refreshTunnel?.(udid);
+      imageMounted = true;
+      return `${replacing ? 'replaced with' : 'mounted'} the Xcode ${XCODE27_IMAGE.build} image`;
+    }
     if (!opts.imageDir) throw new Error('not mounted, and no image directory was given to mount into');
     await client.mountDeveloperImage(udid, opts.imageDir);
     imageMounted = true;
@@ -297,6 +322,43 @@ export async function runDeviceCheck(client: GoIosClient, io: CheckIo, opts: Che
     if (png.length < 8 || png.readUInt32BE(0) !== 0x89504e47) throw new Error('output is not a PNG');
     return `${png.length} bytes, ${png.readUInt32BE(16)}x${png.readUInt32BE(20)} px`;
   });
+
+  // Touch over HID, the way the server drives it: the helper, one session, normalized points.
+  if (opts.hid) {
+    const hid = opts.hid;
+    await step('touch over HID (iOS 27+)', async (files) => {
+      if (!usesPinnedImage(version)) return `skipped: needs iOS 27 or later (this is iOS ${version ?? '?'})`;
+      const time = async (fn: () => Promise<void>): Promise<number> => {
+        const t = io.now();
+        await fn();
+        return io.now() - t;
+      };
+      let session!: Awaited<ReturnType<HidSessions['session']>>;
+      const readyMs = await time(async () => { session = await hid.session(udid); });
+      try {
+        // Settings in front, then a swipe up from the bottom edge should go home.
+        await client.launch(udid, bundle, { killExisting: true });
+        await io.sleep(2000);
+        const before = await client.screenshot(udid);
+        const swipeMs = await time(() => session.swipe(0.5, 0.995, 0.5, 0.45, 300, 'bottom'));
+        await io.sleep(1500);
+        const after = await client.screenshot(udid);
+        io.writeFile('raw/hid-before.png', before);
+        io.writeFile('raw/hid-after.png', after);
+        files.push('raw/hid-before.png', 'raw/hid-after.png');
+        // A tap on the status bar, which does nothing on the home screen, and the home button.
+        const tapMs = await time(() => session.tap(0.5, 0.02));
+        const buttonMs = await time(() => session.button('home'));
+        save(files, 'hid.json', { readyMs, swipeMs, tapMs, buttonMs });
+        if (before.equals(after)) {
+          throw new Error('the screen did not change after the swipe home: is the display asleep? Press the side button and run again (raw/hid-*.png)');
+        }
+        return `session ready in ${readyMs} ms; swipe home ${swipeMs} ms and the screen changed; tap ${tapMs} ms; home button ${buttonMs} ms`;
+      } finally {
+        hid.close(udid);
+      }
+    });
+  }
 
   // The opt-in fast live view. Measures what it is worth: frames per second
   // and frame size. go-ios serves it on 0.0.0.0 for the few seconds this runs.

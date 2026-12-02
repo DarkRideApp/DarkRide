@@ -163,6 +163,8 @@ class HelperProcess implements HidSession {
       this.onExit();
     };
     child.on('error', (err) => onGone(new Error(`HID helper failed to run: ${err.message}`)));
+    // A write racing the helper's exit fails on the pipe: without a listener that error would crash the server.
+    child.stdin?.on('error', (err) => onGone(new Error(`HID helper pipe closed: ${err.message}`)));
     child.on('exit', (code, signal) => onGone(new Error(`HID helper exited (${signal ?? `code ${code}`})`)));
   }
 
@@ -173,6 +175,8 @@ class HelperProcess implements HidSession {
 
   private request(body: Record<string, unknown>, gestureMs = 0): Promise<void> {
     if (this.exited) return Promise.reject(this.exited);
+    const stdin = this.child.stdin;
+    if (!stdin || !stdin.writable) return Promise.reject(new Error('HID helper is stopping'));
     const id = this.nextId++;
     return new Promise<void>((resolve, reject) => {
       const timer = setTimeout(() => {
@@ -182,7 +186,7 @@ class HelperProcess implements HidSession {
         this.kill();
       }, gestureMs + REQUEST_SLACK_MS);
       this.pending.set(id, { resolve, reject, timer });
-      this.child.stdin!.write(`${JSON.stringify({ id, ...body })}\n`);
+      stdin.write(`${JSON.stringify({ id, ...body })}\n`);
     });
   }
 
@@ -216,6 +220,8 @@ class HelperProcess implements HidSession {
 export class HidClient implements HidSessions {
   private helpers = new Map<string, HelperProcess>();
   private starting = new Map<string, Promise<HelperProcess>>();
+  /** Bumped by close/closeAll, so a start still in flight kills its helper instead of keeping it. */
+  private generation = new Map<string, number>();
   private readonly spawnFn: HidSpawnFn;
 
   constructor(private readonly opts: HidClientOptions) {
@@ -234,6 +240,7 @@ export class HidClient implements HidSessions {
   }
 
   private async start(udid: string): Promise<HelperProcess> {
+    const gen = this.generation.get(udid) ?? 0;
     let file: string;
     try {
       file = await this.opts.helper();
@@ -250,17 +257,22 @@ export class HidClient implements HidSessions {
       helper.kill();
       throw err;
     }
+    if ((this.generation.get(udid) ?? 0) !== gen) {
+      helper.kill();
+      throw new HidUnavailableError('The HID session was closed while it was starting.');
+    }
     this.helpers.set(udid, helper);
     log(`HID session open for ${udid}`);
     return helper;
   }
 
   close(udid: string): void {
+    this.generation.set(udid, (this.generation.get(udid) ?? 0) + 1);
     this.helpers.get(udid)?.kill();
     this.helpers.delete(udid);
   }
 
   closeAll(): void {
-    for (const udid of [...this.helpers.keys()]) this.close(udid);
+    for (const udid of new Set([...this.helpers.keys(), ...this.starting.keys()])) this.close(udid);
   }
 }

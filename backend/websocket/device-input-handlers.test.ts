@@ -277,7 +277,7 @@ describe('device-stream-started', () => {
 
     // Taps arrive in the reported (point) space and go to WDA unchanged.
     await handler('device-touch')({ deviceId: 'ios-pt', eventType: 'down', x: 196, y: 426 }, ws);
-    expect(ios.wdaTap).toHaveBeenCalledWith('ios-pt', 196, 426);
+    expect(ios.wdaTap).toHaveBeenCalledWith('ios-pt', 196, 426, { width: 393, height: 852 });
 
     const ws2 = fakeWs();
     await handler('device-stream-restart')({ deviceId: 'ios-pt', viewerId: 'v2' }, ws2);
@@ -325,7 +325,7 @@ describe('device-stream-started', () => {
     expect(started[1]).toMatchObject({ screenWidth: 393, screenHeight: 852 });
 
     await handler('device-touch')({ deviceId: 'ios-late', eventType: 'down', x: 196, y: 426 }, ws);
-    expect(ios.wdaTap).toHaveBeenCalledWith('ios-late', 196, 426);
+    expect(ios.wdaTap).toHaveBeenCalledWith('ios-late', 196, 426, { width: 393, height: 852 });
 
     // Once known, the size is not probed again.
     const probes = ios.wdaWindowSize.mock.calls.length;
@@ -495,7 +495,7 @@ describe('device-stream-started', () => {
     });
   });
 
-  it('iOS live view with touch over HID skips the WebDriverAgent wait and reports the HID touch size', async () => {
+  it('iOS live view with touch over HID does not wait for WebDriverAgent and reports the HID touch size', async () => {
     vi.useFakeTimers();
     clearWebsocketHandlers();
     const ios: any = {
@@ -511,7 +511,8 @@ describe('device-stream-started', () => {
     registerLiveStreamEndpoints(fakeDm, ios);
     const ws = fakeWs();
     await handler('device-stream-start')({ deviceId: 'ios-hid', viewerId: 'v1' }, ws);
-    expect(ios.launchWda).not.toHaveBeenCalled();
+    // Started for typing, but not waited for.
+    expect(ios.launchWda).toHaveBeenCalledWith('ios-hid');
     expect(ws.ofType('device-stream-started')[0]).toMatchObject({ screenWidth: 1125, screenHeight: 2436 });
     ws.emit('close');
     vi.clearAllTimers();

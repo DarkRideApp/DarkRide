@@ -223,6 +223,8 @@ export class IosDeviceManager {
   private hidFailed = new Map<string, { at: number; err: HidUnavailableError }>();
   /** Devices whose developer image was already swapped for the pinned one this run. */
   private hidImageSwapped = new Set<string>();
+  /** The last reason logged for HID being unavailable, per device, so it is logged once, not per tick. */
+  private hidReasonLogged = new Map<string, string>();
 
   private infoCache = new Map<string, { info: IosDeviceInfo; at: number }>();
   private pairedState = new Map<string, boolean>();
@@ -520,8 +522,15 @@ export class IosDeviceManager {
       const version = await this.getDeviceInfo(udid).then((i) => i.ios_version, () => null);
       if (usesPinnedImage(version)) {
         // go-ios would pick an image without the iOS 27 HID services (developer-image.ts).
-        const restore = await this.ensurePinned(this.pinnedImageDir);
-        await this.client.mountDeveloperImageAt(udid, restore, this.lifetime.signal);
+        try {
+          const restore = await this.ensurePinned(this.pinnedImageDir);
+          await this.client.mountDeveloperImageAt(udid, restore, this.lifetime.signal);
+        } catch (err: any) {
+          if (err instanceof GoIosError && err.code === 'CANCELLED') throw err;
+          // Everything but touch over HID works on go-ios's own pick, so fall back to it.
+          log(`Mounting the pinned Xcode 27 image on ${udid} failed, using go-ios's image instead: ${err?.message ?? err}`);
+          await this.client.mountDeveloperImage(udid, this.imageDir, this.lifetime.signal);
+        }
       } else {
         await this.client.mountDeveloperImage(udid, this.imageDir, this.lifetime.signal);
       }
@@ -841,12 +850,16 @@ export class IosDeviceManager {
     return parseTouchMode(row?.value || process.env.IOS_TOUCH_BACKEND);
   }
 
-  /** Who sends taps, swipes and button presses for this device. `hid` and `auto` use HID only when it works. */
-  private async touchFor(udid: string): Promise<TouchBackend> {
+  /**
+   * Who sends taps, swipes and button presses for this device. `hid` and
+   * `auto` use HID only when it works. `space` is the screen size the
+   * caller's coordinates are in, when it keeps its own (the live view).
+   */
+  private async touchFor(udid: string, space?: ScreenSpace): Promise<TouchBackend> {
     const mode = this.touchMode();
     if (mode === 'wda') return this.wdaReady(udid);
     try {
-      return await this.hidTouch(udid);
+      return await this.hidTouch(udid, space);
     } catch (err) {
       if (mode === 'hid' || !(err instanceof HidUnavailableError)) throw err;
       return this.wdaReady(udid);
@@ -859,7 +872,7 @@ export class IosDeviceManager {
    * mounted developer image is the wrong one (go-ios `image auto` picks one
    * without it): swap it for the pinned Xcode 27 image once, then retry.
    */
-  private async hidTouch(udid: string): Promise<TouchBackend> {
+  private async hidTouch(udid: string, space?: ScreenSpace): Promise<TouchBackend> {
     const failed = this.hidFailed.get(udid);
     if (failed && Date.now() - failed.at < HID_RETRY_MS) throw failed.err;
     try {
@@ -874,10 +887,20 @@ export class IosDeviceManager {
         if (!(err instanceof HidUnavailableError) || err.code !== 'SERVICE_MISSING' || this.hidImageSwapped.has(udid)) throw err;
         this.hidImageSwapped.add(udid);
         await this.mountPinnedImage(udid);
-        session = await this.hid.session(udid);
+        try {
+          session = await this.hid.session(udid);
+        } catch (retryErr) {
+          if (retryErr instanceof HidUnavailableError && retryErr.code === 'SERVICE_MISSING') {
+            throw new HidUnavailableError(
+              `${retryErr.message}. Replacing the developer image did not help: restart the phone so nothing is mounted, then try again.`,
+              'SERVICE_MISSING',
+            );
+          }
+          throw retryErr;
+        }
       }
       this.hidFailed.delete(udid);
-      return new HidTouch(session, () => this.touchSpaceFor(udid));
+      return new HidTouch(session, async () => (space && space.width > 0 && space.height > 0 ? space : this.touchSpaceFor(udid)));
     } catch (err) {
       const unavailable = err instanceof HidUnavailableError
         ? err
@@ -887,20 +910,31 @@ export class IosDeviceManager {
     }
   }
 
-  /** Replace whatever developer image is mounted with the pinned Xcode 27 one. Stops a running WebDriverAgent's tests. */
-  private async mountPinnedImage(udid: string): Promise<void> {
-    const restore = await this.ensurePinned(this.pinnedImageDir);
-    log(`Replacing the developer image on ${udid} with the Xcode 27 image, which provides touch over HID`);
-    try {
-      await this.client.unmountDeveloperImage(udid);
-    } catch (err: any) {
-      log(`Unmounting the developer image on ${udid} failed (mounting anyway): ${err?.message ?? err}`);
-    }
-    const result = await this.client.mountDeveloperImageAt(udid, restore, this.lifetime.signal);
-    if (result === 'already-mounted') {
-      throw new HidUnavailableError('The developer image could not be replaced (go-ios kept the mounted one). Restart the phone and try again.', 'SERVICE_MISSING');
-    }
-    await this.tunnel.refresh(udid);
+  /**
+   * Replace whatever developer image is mounted with the pinned Xcode 27 one.
+   * Stops a running WebDriverAgent's tests. Holds the same per-device lock as
+   * mountDeveloperImage, so a command that finds no image mounted in the gap
+   * waits for this instead of mounting go-ios's pick again.
+   */
+  private mountPinnedImage(udid: string): Promise<void> {
+    const job = (async () => {
+      await this.imageMounting.get(udid)?.catch(() => {});
+      const restore = await this.ensurePinned(this.pinnedImageDir);
+      log(`Replacing the developer image on ${udid} with the Xcode 27 image, which provides touch over HID`);
+      try {
+        await this.client.unmountDeveloperImage(udid);
+      } catch (err: any) {
+        log(`Unmounting the developer image on ${udid} failed (mounting anyway): ${err?.message ?? err}`);
+      }
+      const result = await this.client.mountDeveloperImageAt(udid, restore, this.lifetime.signal);
+      // Something mounted an image in between. It may be the right one: the retried session says.
+      if (result === 'already-mounted') log(`An image was already mounted again on ${udid}; trying it`);
+      await this.tunnel.refresh(udid);
+    })().finally(() => {
+      if (this.imageMounting.get(udid) === job) this.imageMounting.delete(udid);
+    });
+    this.imageMounting.set(udid, job);
+    return job;
   }
 
   /** The size the caller's coordinates are in: the last one handed out, else the current one. */
@@ -919,18 +953,18 @@ export class IosDeviceManager {
     return size;
   }
 
-  async wdaTap(udid: string, x: number, y: number): Promise<{ success: boolean }> {
-    await (await this.touchFor(udid)).tap(x, y);
+  async wdaTap(udid: string, x: number, y: number, space?: ScreenSpace): Promise<{ success: boolean }> {
+    await (await this.touchFor(udid, space)).tap(x, y);
     return { success: true };
   }
 
-  async wdaLongPress(udid: string, x: number, y: number, durationSec = 1): Promise<{ success: boolean }> {
-    await (await this.touchFor(udid)).longPress(x, y, durationSec);
+  async wdaLongPress(udid: string, x: number, y: number, durationSec = 1, space?: ScreenSpace): Promise<{ success: boolean }> {
+    await (await this.touchFor(udid, space)).longPress(x, y, durationSec);
     return { success: true };
   }
 
-  async wdaSwipe(udid: string, startX: number, startY: number, endX: number, endY: number, duration = 0.3): Promise<{ success: boolean }> {
-    await (await this.touchFor(udid)).swipe(startX, startY, endX, endY, duration);
+  async wdaSwipe(udid: string, startX: number, startY: number, endX: number, endY: number, duration = 0.3, space?: ScreenSpace): Promise<{ success: boolean }> {
+    await (await this.touchFor(udid, space)).swipe(startX, startY, endX, endY, duration);
     return { success: true };
   }
 
@@ -967,8 +1001,14 @@ export class IosDeviceManager {
     if (this.touchMode() === 'wda') return false;
     try {
       await this.hidTouch(udid);
+      this.hidReasonLogged.delete(udid);
       return true;
-    } catch {
+    } catch (err: any) {
+      const reason = String(err?.message ?? err);
+      if (this.hidReasonLogged.get(udid) !== reason) {
+        this.hidReasonLogged.set(udid, reason);
+        log(`Touch over HID is not available for ${udid}: ${reason}`);
+      }
       return false;
     }
   }
