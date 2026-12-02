@@ -160,6 +160,26 @@ describe('AutomationRunner with an iOS device', () => {
     expect(mitm.stopCapture).toHaveBeenCalledWith(IOS); // the run's own capture is still torn down
   });
 
+  it('waits for an always-on iPhone tunnel to reconnect before running the script', async () => {
+    let capturing = false;
+    const order: string[] = [];
+    const mitm = {
+      isCapturing: vi.fn(() => capturing),
+      startCapture: vi.fn(async () => { capturing = true; order.push('capture'); return undefined; }),
+      stopCapture: vi.fn(async () => { capturing = false; }),
+      passthroughPort: vi.fn(() => 51821),
+      waitForClient: vi.fn(async () => { order.push('reconnected'); return true; }),
+    };
+    iosDm.launchApp.mockImplementation(async () => { order.push('script'); });
+    const auto = create(`export default async function(d: any) { await d.startApp('com.example'); }`, { requiresHttpsCapture: true });
+
+    const result = await makeRunner({ mitm }).runAutomation(auto.id, IOS, 'manual');
+
+    expect(result.success).toBe(true);
+    expect(mitm.waitForClient).toHaveBeenCalledWith(IOS, expect.any(Number), 30_000);
+    expect(order).toEqual(['capture', 'reconnected', 'script']);
+  });
+
   it('device.setProxy starts the capture proxy on iOS without adb', async () => {
     let capturing = false;
     const mitm = {

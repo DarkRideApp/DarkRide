@@ -4,7 +4,7 @@ import { useWebSocket } from '@darkrideapp/plugin-sdk/react';
 import { StatusBadge } from '@darkrideapp/plugin-sdk/react';
 import { LoadingSpinner } from '@darkrideapp/plugin-sdk/react';
 import { AppsTab } from '../components/devices/AppsTab';
-import { WireGuardSetup } from '../components/devices/WireGuardSetup';
+import { IosCaptureSetup } from '../components/devices/IosCaptureSetup';
 import { DeviceViewer, DeviceAction } from '../components/devices/DeviceViewer';
 import { SetupWizardModal } from '../components/devices/SetupWizardModal';
 import { CURRENT_SETUP_VERSION } from '../../shared/types/api';
@@ -880,7 +880,7 @@ export function DeviceView() {
             {isIos && tab === 'details' && sidebarCard}
             {isIos && tab !== 'capture' && (
               <div style={{ marginTop: 4 }}>
-                <WireGuardSetup deviceId={device.id} />
+                <IosCaptureSetup deviceId={device.id} />
               </div>
             )}
             {isIos && tab !== 'capture' && syslogPanel}

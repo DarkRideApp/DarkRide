@@ -25,6 +25,8 @@ import { scopeMatches } from '../auth/scope-matcher';
 import { runWithCaller } from '../auth/request-caller';
 import type { HookBus } from '@darkrideapp/plugin-sdk';
 
+import { IOS_RECONNECT_WAIT_MS } from './capture-handlers';
+
 const { log, error } = createLoggers('automation-runner');
 
 const DEFAULT_TIMEOUT_MS = 300_000; // 5 minutes
@@ -309,6 +311,7 @@ export class AutomationRunner implements IAutomationRunner {
     if (needsDevice && deviceId && automation.requiresHttpsCapture && this.mitmproxyManager) {
       try {
         const tlsProfile = captureHandlers?.getTlsProfile();
+        const captureRequestedAt = Date.now();
         const tunnelInfo = await this.mitmproxyManager.startCapture(deviceId, {
           sessionId,
           deviceId,
@@ -317,7 +320,15 @@ export class AutomationRunner implements IAutomationRunner {
         });
         captureStarted = true;
 
-        if (isIos) {
+        if (isIos && this.mitmproxyManager.passthroughPort?.(deviceId) !== undefined) {
+          // Always-on tunnel (ios-capture-tunnel.ts): the phone reconnects to the
+          // recording mitmdump by itself. Wait for it, or the script's first
+          // requests go out before the tunnel is back.
+          const back = await this.mitmproxyManager.waitForClient(deviceId, captureRequestedAt, IOS_RECONNECT_WAIT_MS);
+          log(back
+            ? `iPhone ${deviceId} reconnected to the capture tunnel`
+            : `iPhone ${deviceId} did not reconnect to the capture tunnel within ${IOS_RECONNECT_WAIT_MS / 1000}s; running anyway`);
+        } else if (isIos) {
           // iOS has no root, so the phone's WireGuard tunnel and CA trust are
           // set up by the user (QR scan). Only the proxy runs here; traffic
           // shows up once the tunnel is connected.

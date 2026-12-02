@@ -90,6 +90,20 @@ export interface MitmproxyOptions {
 export class MitmproxyManager {
   private processes = new Map<string, ChildProcess>();
   private socksProxies = new Map<string, SocksProxyServer>();
+  /**
+   * Always-on tunnels (iOS): devices whose phone keeps a WireGuard tunnel to
+   * this port permanently. Between captures a pass-through mitmdump serves the
+   * port, so the phone stays online; a capture swaps it for a recording one on
+   * the same port and keys, and every way out of recording swaps it back.
+   */
+  private passthroughPorts = new Map<string, number>();
+  private passthrough = new Map<string, ChildProcess>();
+  private passthroughRetry = new Map<string, ReturnType<typeof setTimeout>>();
+  private passthroughFailures = new Map<string, number>();
+  /** When each device's tunnel last carried a new connection ("[DarkRide] CLIENT"). */
+  private lastClientAt = new Map<string, number>();
+  private clientWaiters = new Map<string, Set<() => void>>();
+  private shuttingDown = false;
 
   constructor(
     private proxyRotator: ProxyRotator,
@@ -107,7 +121,21 @@ export class MitmproxyManager {
       log(`Capture already running for device ${deviceId}`);
       return undefined;
     }
+    const port = this.passthroughPorts.get(deviceId);
+    if (port === undefined) return this.startRecording(deviceId, options);
+    // Always-on tunnel: the recording process takes over the pass-through's port and keys.
+    this.cancelPassthroughRetry(deviceId);
+    await this.stopPassthrough(deviceId);
+    try {
+      return await this.startRecording(deviceId, { ...options, wgPort: port });
+    } catch (err) {
+      // The phone must not be left with a tunnel to nothing.
+      void this.startPassthrough(deviceId);
+      throw err;
+    }
+  }
 
+  private async startRecording(deviceId: string, options?: MitmproxyOptions): Promise<WireGuardTunnelInfo | undefined> {
     const wgPort = options?.wgPort ?? 51820;
     // Resolve the device's LAN IP first (before any tunnel exists) so the
     // WireGuard endpoint is chosen on the device's own subnet — otherwise, on a
@@ -245,12 +273,7 @@ export class MitmproxyManager {
     });
 
     // Log all [DarkRide] lines from stdout for observability
-    child.stdout?.on('data', (data: Buffer) => {
-      for (const line of data.toString().split('\n')) {
-        const trimmed = line.trim();
-        if (trimmed && trimmed.includes('[DarkRide]')) log(`[${deviceId}] ${trimmed}`);
-      }
-    });
+    child.stdout?.on('data', (data: Buffer) => this.onDarkRideOutput(deviceId, data));
 
     // Surface all mitmproxy stderr — [DarkRide] lines as errors, rest as info
     child.stderr?.on('data', (data: Buffer) => {
@@ -272,6 +295,9 @@ export class MitmproxyManager {
       log(`mitmdump for device ${deviceId} exited with code ${code}`);
       if (this.processes.get(deviceId) === child) {
         this.processes.delete(deviceId);
+        // Crashed while recording (stopCapture removes it from the map first):
+        // an always-on tunnel goes back to pass-through.
+        if (this.passthroughPorts.has(deviceId)) void this.startPassthrough(deviceId);
       }
     });
 
@@ -428,7 +454,15 @@ export class MitmproxyManager {
    * Stop the mitmdump capture for a device.
    * Returns a Promise that resolves when the process has exited.
    */
-  stopCapture(deviceId: string): Promise<void> {
+  stopCapture(deviceId: string, opts: { restorePassthrough?: boolean } = {}): Promise<void> {
+    const stopped = this.stopRecording(deviceId);
+    if (opts.restorePassthrough === false || !this.passthroughPorts.has(deviceId)) return stopped;
+    return stopped.then(() => this.startPassthrough(deviceId).catch((err) => {
+      error(`Pass-through tunnel for ${deviceId} did not come back after the capture: ${err?.message ?? err}`);
+    }));
+  }
+
+  private stopRecording(deviceId: string): Promise<void> {
     const child = this.processes.get(deviceId);
     if (!child) {
       log(`No capture running for device ${deviceId}`);
@@ -481,7 +515,8 @@ export class MitmproxyManager {
    * Waits for the old process to exit before starting the new one.
    */
   async restartCapture(deviceId: string, options?: MitmproxyOptions): Promise<WireGuardTunnelInfo | undefined> {
-    await this.stopCapture(deviceId);
+    // No pass-through in between: startCapture would only stop it again.
+    await this.stopCapture(deviceId, { restorePassthrough: false });
     return this.startCapture(deviceId, options);
   }
 
@@ -532,10 +567,192 @@ export class MitmproxyManager {
   /**
    * Stop all active captures (for shutdown).
    */
+  /** From now on nothing restarts a pass-through tunnel (server shutdown). */
+  beginShutdown(): void {
+    this.shuttingDown = true;
+    for (const deviceId of [...this.passthroughRetry.keys()]) this.cancelPassthroughRetry(deviceId);
+  }
+
   stopAll(): void {
+    this.beginShutdown();
     for (const [deviceId] of this.processes) {
       // Fire-and-forget during shutdown — don't await
-      this.stopCapture(deviceId);
+      this.stopCapture(deviceId, { restorePassthrough: false });
     }
+    for (const deviceId of [...this.passthrough.keys()]) void this.stopPassthrough(deviceId);
+    for (const deviceId of [...this.passthroughRetry.keys()]) this.cancelPassthroughRetry(deviceId);
+  }
+
+  // ---- Always-on tunnels (pass-through between captures) -------------------
+
+  /**
+   * Keep a pass-through mitmdump on `port` for this device whenever it is not
+   * recording. Idempotent; a different port restarts it.
+   */
+  async enablePassthrough(deviceId: string, port: number): Promise<void> {
+    const previous = this.passthroughPorts.get(deviceId);
+    this.passthroughPorts.set(deviceId, port);
+    if (previous !== undefined && previous !== port) await this.stopPassthrough(deviceId);
+    if (!this.processes.has(deviceId)) await this.startPassthrough(deviceId);
+  }
+
+  async disablePassthrough(deviceId: string): Promise<void> {
+    this.passthroughPorts.delete(deviceId);
+    this.cancelPassthroughRetry(deviceId);
+    await this.stopPassthrough(deviceId);
+  }
+
+  passthroughPort(deviceId: string): number | undefined {
+    return this.passthroughPorts.get(deviceId);
+  }
+
+  isPassthroughRunning(deviceId: string): boolean {
+    return this.passthrough.has(deviceId);
+  }
+
+  /** When the device's tunnel last carried a new connection, or undefined if never this run. */
+  lastClientActivity(deviceId: string): number | undefined {
+    return this.lastClientAt.get(deviceId);
+  }
+
+  /**
+   * Wait until the device's tunnel carries a connection after `since`. After a
+   * swap the phone has to notice the old session is gone and handshake again,
+   * so a capture is not really live until this resolves.
+   */
+  waitForClient(deviceId: string, since: number, timeoutMs: number): Promise<boolean> {
+    if ((this.lastClientAt.get(deviceId) ?? 0) > since) return Promise.resolve(true);
+    return new Promise((resolve) => {
+      const waiters = this.clientWaiters.get(deviceId) ?? new Set();
+      this.clientWaiters.set(deviceId, waiters);
+      const done = (ok: boolean) => {
+        clearTimeout(timer);
+        waiters.delete(onClient);
+        resolve(ok);
+      };
+      const onClient = () => done(true);
+      const timer = setTimeout(() => done(false), timeoutMs);
+      waiters.add(onClient);
+    });
+  }
+
+  private onDarkRideOutput(deviceId: string, data: Buffer): void {
+    for (const line of data.toString().split('\n')) {
+      const trimmed = line.trim();
+      if (!trimmed || !trimmed.includes('[DarkRide]')) continue;
+      if (trimmed.includes('[DarkRide] CLIENT')) {
+        this.lastClientAt.set(deviceId, Date.now());
+        for (const w of [...(this.clientWaiters.get(deviceId) ?? [])]) w();
+        continue; // every few seconds: too noisy to log
+      }
+      log(`[${deviceId}] ${trimmed}`);
+    }
+  }
+
+  private cancelPassthroughRetry(deviceId: string): void {
+    const t = this.passthroughRetry.get(deviceId);
+    if (t) clearTimeout(t);
+    this.passthroughRetry.delete(deviceId);
+  }
+
+  private passthroughScriptPath(): string {
+    return path.join(path.dirname(path.resolve(this.bridgeScriptPath)), 'mitm_passthrough.py');
+  }
+
+  /** The pass-through process's arguments: forward everything, decrypt and record nothing. */
+  passthroughArgs(deviceId: string, port: number): string[] {
+    const configs = ensureConfigs(deviceId, port);
+    return [
+      '--set', `confdir=${getMitmproxyConfdir()}`,
+      '--mode', `wireguard:${configs.serverConfigPath}@${port}`,
+      '-s', this.passthroughScriptPath(),
+      '--ignore-hosts', '.*',
+      '--set', 'flow_detail=0',
+    ];
+  }
+
+  private async startPassthrough(deviceId: string): Promise<void> {
+    const port = this.passthroughPorts.get(deviceId);
+    if (port === undefined || this.shuttingDown || this.processes.has(deviceId) || this.passthrough.has(deviceId)) return;
+    this.cancelPassthroughRetry(deviceId);
+    migrateCertsIfNeeded(getMitmproxyConfdir());
+    const bin = resolveVenvBin('mitmdump');
+    log(`Starting the pass-through tunnel for ${deviceId} on UDP ${port}`);
+    const child = spawn(bin, this.passthroughArgs(deviceId, port), {
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: { ...process.env, PYTHONUNBUFFERED: '1' },
+    });
+    this.passthrough.set(deviceId, child);
+    child.stdout?.on('data', (data: Buffer) => this.onDarkRideOutput(deviceId, data));
+    child.stderr?.on('data', (data: Buffer) => {
+      for (const line of data.toString().split('\n')) if (line.trim()) log(`[passthrough-${deviceId}] ${line.trim()}`);
+    });
+    const ready = new Promise<void>((resolve, reject) => {
+      const timeout = setTimeout(() => reject(new Error('the pass-through mitmdump did not become ready within 30s')), 30_000);
+      const onData = (data: Buffer) => {
+        if (data.toString().includes('[DarkRide] READY')) {
+          clearTimeout(timeout);
+          child.stdout?.off('data', onData);
+          resolve();
+        }
+      };
+      child.stdout?.on('data', onData);
+      child.once('exit', (code) => {
+        clearTimeout(timeout);
+        reject(new Error(`the pass-through mitmdump exited with code ${code} before becoming ready`));
+      });
+      child.once('error', (err) => {
+        clearTimeout(timeout);
+        reject(err);
+      });
+    });
+    child.once('exit', (code) => {
+      if (this.passthrough.get(deviceId) !== child) return; // stopped on purpose
+      this.passthrough.delete(deviceId);
+      error(`The pass-through tunnel for ${deviceId} exited (code ${code}); restarting it`);
+      this.schedulePassthroughRetry(deviceId);
+    });
+    try {
+      await ready;
+      this.passthroughFailures.delete(deviceId);
+    } catch (err) {
+      if (this.passthrough.get(deviceId) === child) {
+        this.passthrough.delete(deviceId);
+        child.kill('SIGKILL');
+        this.schedulePassthroughRetry(deviceId);
+      }
+      throw err;
+    }
+  }
+
+  /** Retry with backoff (5 s, doubling to 60 s): a phone left without its tunnel is offline. */
+  private schedulePassthroughRetry(deviceId: string): void {
+    if (this.shuttingDown || !this.passthroughPorts.has(deviceId) || this.passthroughRetry.has(deviceId)) return;
+    const failures = (this.passthroughFailures.get(deviceId) ?? 0) + 1;
+    this.passthroughFailures.set(deviceId, failures);
+    const delay = Math.min(60_000, 5_000 * 2 ** (failures - 1));
+    this.passthroughRetry.set(deviceId, setTimeout(() => {
+      this.passthroughRetry.delete(deviceId);
+      this.startPassthrough(deviceId).catch((err) => error(`Pass-through tunnel for ${deviceId}: ${err?.message ?? err}`));
+    }, delay));
+  }
+
+  private stopPassthrough(deviceId: string): Promise<void> {
+    const child = this.passthrough.get(deviceId);
+    if (!child) return Promise.resolve();
+    this.passthrough.delete(deviceId);
+    return new Promise<void>((resolve) => {
+      if (child.exitCode !== null || child.signalCode !== null) return resolve();
+      // The port must be free before the recording process binds it.
+      const timeout = setTimeout(() => {
+        child.kill('SIGKILL');
+        resolve();
+      }, 3000);
+      child.once('exit', () => {
+        clearTimeout(timeout);
+        resolve();
+      });
+      child.kill('SIGINT');
+    });
   }
 }

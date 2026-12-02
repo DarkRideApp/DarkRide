@@ -217,6 +217,27 @@ describe('GoIosClient.run', () => {
     });
   });
 
+  describe('configuration profiles', () => {
+    it('adds, lists and removes profiles', async () => {
+      const list = '[{"Identifier":"app.darkride.capture.abc","Manifest":{"Description":"d","IsActive":true},"Metadata":{"PayloadDisplayName":"DarkRide capture"},"Status":"Acknowledged"}]\n';
+      const { spawn, calls } = fakeSpawn((args) => ({ stdout: args[1] === 'list' ? list : '', code: 0 }));
+      const c = client(spawn);
+      await c.addProfile('U1', '/tmp/p.mobileconfig');
+      expect(await c.listProfiles('U1')).toEqual([expect.objectContaining({ Identifier: 'app.darkride.capture.abc', Manifest: { Description: 'd', IsActive: true } })]);
+      await c.removeProfile('U1', 'app.darkride.capture.abc');
+      expect(calls.map((x) => x.args)).toEqual([
+        ['profile', 'add', '/tmp/p.mobileconfig', '--udid=U1'],
+        ['profile', 'list', '--udid=U1'],
+        ['profile', 'remove', 'app.darkride.capture.abc', '--udid=U1'],
+      ]);
+    });
+
+    it('reads an empty list as no profiles', async () => {
+      const { spawn } = fakeSpawn({ stdout: 'null\n', code: 0 });
+      expect(await client(spawn).listProfiles('U1')).toEqual([]);
+    });
+  });
+
   describe('RSD services', () => {
     it('lists service names from `ios rsd ls`', async () => {
       const { spawn, calls } = fakeSpawn({ stdout: '{"com.apple.instruments.dtservicehub":{"Port":"5"},"com.apple.coredevice.hid.indigo":{"Port":"6"}}\n', code: 0 });

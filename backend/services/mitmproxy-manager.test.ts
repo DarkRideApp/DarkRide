@@ -282,4 +282,117 @@ describe('MitmproxyManager', () => {
       expect(manager.isCapturing('device-2')).toBe(false);
     });
   });
+
+  describe('always-on tunnels (pass-through between captures)', () => {
+    const argsOf = (i: number): string[] => spawnMock.mock.calls[i][1];
+    const isPassthrough = (args: string[]) => args.some((a) => a.endsWith('mitm_passthrough.py'));
+    const tick = () => new Promise((r) => setTimeout(r, 0));
+
+    it('runs a pass-through mitmdump on the pinned port that forwards everything and records nothing', async () => {
+      await manager.enablePassthrough('iphone', 51821);
+      expect(spawnMock).toHaveBeenCalledTimes(1);
+      const args = argsOf(0);
+      expect(isPassthrough(args)).toBe(true);
+      expect(args).toContain('wireguard:./data/wireguard/device-1.json@51821');
+      expect(args.join(' ')).toContain('--ignore-hosts .*');
+      expect(args).not.toContain('python/mitmproxy_bridge.py');
+      expect(manager.isPassthroughRunning('iphone')).toBe(true);
+      expect(manager.isCapturing('iphone')).toBe(false);
+    });
+
+    it('swaps pass-through for recording on the same port, and back when the capture stops', async () => {
+      await manager.enablePassthrough('iphone', 51821);
+      await manager.startCapture('iphone', { wgPort: 51820 });
+      // The pass-through was stopped before recording bound the port.
+      expect((mockChildren[0] as any).kill).toHaveBeenCalledWith('SIGINT');
+      expect(argsOf(1)).toContain('wireguard:./data/wireguard/device-1.json@51821');
+      expect(isPassthrough(argsOf(1))).toBe(false);
+      expect(manager.isPassthroughRunning('iphone')).toBe(false);
+      expect(manager.isCapturing('iphone')).toBe(true);
+
+      await manager.stopCapture('iphone');
+      expect(spawnMock).toHaveBeenCalledTimes(3);
+      expect(isPassthrough(argsOf(2))).toBe(true);
+      expect(manager.isPassthroughRunning('iphone')).toBe(true);
+    });
+
+    it('goes back to pass-through when recording fails to start', async () => {
+      await manager.enablePassthrough('iphone', 51821);
+      mockEnsureConfigs.mockImplementationOnce(() => { throw new Error('config broke'); });
+      await expect(manager.startCapture('iphone')).rejects.toThrow(/config broke/);
+      await tick();
+      expect(manager.isPassthroughRunning('iphone')).toBe(true);
+    });
+
+    it('goes back to pass-through when the recording process crashes', async () => {
+      await manager.enablePassthrough('iphone', 51821);
+      await manager.startCapture('iphone');
+      mockChildren[1].emit('exit', 1, null);
+      await tick();
+      expect(manager.isCapturing('iphone')).toBe(false);
+      expect(manager.isPassthroughRunning('iphone')).toBe(true);
+    });
+
+    it('does not bounce through pass-through on a restart', async () => {
+      await manager.enablePassthrough('iphone', 51821);
+      await manager.startCapture('iphone');
+      await manager.restartCapture('iphone');
+      const kinds = spawnMock.mock.calls.map((c) => (isPassthrough(c[1]) ? 'pass' : 'rec'));
+      expect(kinds).toEqual(['pass', 'rec', 'rec']);
+    });
+
+    it('stops for good once disabled, and leaves Android captures exactly as they were', async () => {
+      await manager.enablePassthrough('iphone', 51821);
+      await manager.disablePassthrough('iphone');
+      expect(manager.isPassthroughRunning('iphone')).toBe(false);
+      await manager.startCapture('pixel');
+      await manager.stopCapture('pixel');
+      const pixelArgs = argsOf(1);
+      expect(pixelArgs).toContain('wireguard:./data/wireguard/device-1.json@51820');
+      expect(pixelArgs[pixelArgs.indexOf('-s') + 1]).toMatch(/mitmproxy_bridge\.py$/);
+      expect(spawnMock).toHaveBeenCalledTimes(2); // no pass-through after an Android capture
+    });
+
+    it('records when the tunnel carries traffic and lets a capture wait for it', async () => {
+      await manager.enablePassthrough('iphone', 51821);
+      const since = Date.now() - 1;
+      const waiting = manager.waitForClient('iphone', since, 1000);
+      (mockChildren[0] as any).stdout.emit('data', Buffer.from('[12:00:00.000] [DarkRide] CLIENT\n'));
+      expect(await waiting).toBe(true);
+      expect(manager.lastClientActivity('iphone')).toBeGreaterThan(since);
+      expect(await manager.waitForClient('iphone', Date.now() + 1000, 20)).toBe(false);
+    });
+
+    it('restarts a pass-through that dies on its own, with backoff', async () => {
+      vi.useFakeTimers();
+      try {
+        await manager.enablePassthrough('iphone', 51821);
+        mockChildren[0].emit('exit', 1, null);
+        expect(manager.isPassthroughRunning('iphone')).toBe(false);
+        await vi.advanceTimersByTimeAsync(5_000);
+        expect(spawnMock).toHaveBeenCalledTimes(2);
+        expect(manager.isPassthroughRunning('iphone')).toBe(true);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('does not bring pass-through back when captures stop during shutdown', async () => {
+      await manager.enablePassthrough('iphone', 51821);
+      await manager.startCapture('iphone');
+      manager.beginShutdown();
+      await manager.stopCapture('iphone');
+      expect(manager.isPassthroughRunning('iphone')).toBe(false);
+      expect(spawnMock).toHaveBeenCalledTimes(2);
+    });
+
+    it('stopAll stops pass-through and does not restart it', async () => {
+      await manager.enablePassthrough('iphone', 51821);
+      manager.stopAll();
+      await tick();
+      expect(manager.isPassthroughRunning('iphone')).toBe(false);
+      expect(spawnMock).toHaveBeenCalledTimes(1);
+    });
+  });
 });
+

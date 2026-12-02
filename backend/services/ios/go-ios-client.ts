@@ -58,6 +58,14 @@ export interface RunOptions {
   signal?: AbortSignal;
 }
 
+/** One installed profile, as go-ios v1.3.2 prints it (ios/mcinstall/mcinstall.go ProfileInfo). */
+export interface IosProfileInfo {
+  Identifier: string;
+  Manifest?: { Description?: string; IsActive?: boolean };
+  Metadata?: { PayloadDisplayName?: string; PayloadUUID?: string; PayloadVersion?: number };
+  Status?: string;
+}
+
 export interface RunResult {
   stdout: string;
   stderr: string;
@@ -378,6 +386,26 @@ export class GoIosClient {
 
   async unmountDeveloperImage(udid: string): Promise<void> {
     await this.run(['image', 'unmount'], { udid, timeoutMs: 60_000 });
+  }
+
+  /**
+   * Send a configuration profile to the device (`ios profile add`). On a phone
+   * that is not supervised this does not install it: iOS holds it under
+   * Settings as "Profile Downloaded" until someone taps Install, and drops it
+   * if nobody does within a few minutes.
+   */
+  async addProfile(udid: string, file: string): Promise<void> {
+    await this.run(['profile', 'add', file], { udid, timeoutMs: 60_000 });
+  }
+
+  /** Installed configuration profiles (`ios profile list`, JSON of mcinstall.ProfileInfo). */
+  async listProfiles(udid: string): Promise<IosProfileInfo[]> {
+    const out = await this.json<IosProfileInfo[] | null>(['profile', 'list'], { udid, timeoutMs: 60_000 });
+    return Array.isArray(out) ? out : [];
+  }
+
+  async removeProfile(udid: string, identifier: string): Promise<void> {
+    await this.run(['profile', 'remove', identifier], { udid, timeoutMs: 60_000 });
   }
 
   /** Names of the services the device offers over RSD (iOS 17+, through the tunnel): `ios rsd ls`. */

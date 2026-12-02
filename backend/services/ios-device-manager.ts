@@ -8,7 +8,7 @@ import { getDataRoot } from '../config/paths';
 import { broadcastToAll } from '../websocket/index';
 import type { AppInfo, DOMNode, Selector } from '../../shared/types/automation';
 import type { BusyReason, DeviceStatus } from './device-manager';
-import { GoIosClient, DEFAULT_AGENT_HOST, DEFAULT_AGENT_PORT, type IosOsTraceEntry, type ManagedProcess } from './ios/go-ios-client';
+import { GoIosClient, DEFAULT_AGENT_HOST, DEFAULT_AGENT_PORT, type IosOsTraceEntry, type IosProfileInfo, type ManagedProcess } from './ios/go-ios-client';
 import { resolveGoIosBinary } from './ios/go-ios-binary';
 import { MjpegReader } from './ios/mjpeg-reader';
 import { writeAppleRootCaDir } from './ios/apple-root-ca';
@@ -1133,6 +1133,25 @@ export class IosDeviceManager {
       versionName: String(app.CFBundleShortVersionString ?? ''),
       apkPath: String(app.Path ?? ''),
     };
+  }
+
+  // ---- Configuration profiles (always-on capture, ios-capture-tunnel.ts) ---
+
+  addProfile(udid: string, file: string): Promise<void> {
+    return this.client.addProfile(udid, file);
+  }
+
+  listProfiles(udid: string): Promise<IosProfileInfo[]> {
+    return this.client.listProfiles(udid);
+  }
+
+  removeProfile(udid: string, identifier: string): Promise<void> {
+    return this.client.removeProfile(udid, identifier);
+  }
+
+  async userAppIds(udid: string): Promise<string[]> {
+    const apps = await this.client.listApps(udid, 'user');
+    return apps.map((a) => String(a.CFBundleIdentifier ?? '')).filter(Boolean);
   }
 
   async launchApp(udid: string, bundleId: string): Promise<void> {

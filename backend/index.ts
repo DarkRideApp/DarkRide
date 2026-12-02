@@ -1,4 +1,4 @@
-import { mkdirSync, statSync, existsSync } from 'fs';
+import { mkdirSync, statSync, existsSync, readFileSync } from 'fs';
 import { join as pathJoin } from 'path';
 import { app, httpServer, mountApiRouter } from './app';
 import { initDatabase } from './db/index';
@@ -13,7 +13,9 @@ import { AutomationCompiler } from './services/automation-compiler';
 import { AutomationRunner } from './services/automation-runner';
 import { reconcileManagedAutomations } from './services/managed-automation-reconciler';
 import { AutomationScheduler } from './services/automation-scheduler';
-import { MitmproxyManager } from './services/mitmproxy-manager';
+import { MitmproxyManager, getMitmproxyConfdir } from './services/mitmproxy-manager';
+import { IosCaptureTunnel } from './services/ios/ios-capture-tunnel';
+import { registerIosCaptureEndpoints } from './api/ios-capture';
 import { registerProxyEndpoints } from './api/proxies';
 import { registerDeviceEndpoints } from './api/devices';
 import { registerTrafficEndpoints } from './api/traffic';
@@ -343,6 +345,18 @@ providerRegistry.register(createIosDeviceProvider(iosDeviceManager));
 scheduler.setIosDeviceManager(iosDeviceManager);
 const captureManager = new CaptureSessionManager(db, mitmproxyManager, deviceManager, runner, trafficHookRegistry);
 captureManager.setIosDeviceManager(iosDeviceManager);
+// Always-on HTTPS capture for iPhones: each set-up phone keeps its WireGuard
+// tunnel to its own port, served by a pass-through mitmdump between captures.
+const iosCaptureTunnel = new IosCaptureTunnel(db, iosDeviceManager, mitmproxyManager, {
+  keys: (deviceId, port) => ensureConfigs(deviceId, port),
+  hostIp: () => getServerIp(),
+  caPem: () => {
+    const caPath = pathJoin(getMitmproxyConfdir(), 'mitmproxy-ca-cert.pem');
+    return existsSync(caPath) ? readFileSync(caPath, 'utf8') : null;
+  },
+  scratchDir: pathJoin(getDataRoot(), 'ios', 'capture-profiles'),
+});
+void iosCaptureTunnel.restore();
 captureManager.setCaptureModeRegistry(captureModeRegistry);
 captureManager.setProviderRegistry(providerRegistry);
 
@@ -445,6 +459,7 @@ registerAutomationEndpoints(db, runner, compiler, scheduler, captureManager, fil
 registerManagedAutomationEndpoints(db, scheduler);
 registerAutomationTemplateEndpoints();
 registerCaptureEndpoints(captureManager);
+registerIosCaptureEndpoints({ db, tunnel: iosCaptureTunnel, launchApp: (udid, bundleId) => iosDeviceManager.launchApp(udid, bundleId) });
 registerBlocklistEndpoints(db);
 registerHiddenlistEndpoints(db);
 registerCredentialsEndpoints(db);
@@ -1528,6 +1543,8 @@ async function shutdown() {
   claudeCliProvider?.killAll();
 
   // Stop capture sessions (deactivates WireGuard tunnels)
+  // Stopping captures must not bring iPhones' pass-through tunnels back up on the way out.
+  mitmproxyManager.beginShutdown();
   try { await captureManager.stopAll(); } catch (err: any) { error(`Capture cleanup: ${err.message}`); }
 
   proxiedRequestService.stop();
