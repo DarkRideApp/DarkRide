@@ -363,6 +363,36 @@ describe('MitmproxyManager', () => {
       expect(await manager.waitForClient('iphone', Date.now() + 1000, 20)).toBe(false);
     });
 
+    it('ignores a CLIENT line from the process being swapped out', async () => {
+      await manager.enablePassthrough('iphone', 51821);
+      const old = mockChildren[0] as any;
+      await manager.startCapture('iphone');
+      // The stopped pass-through accepted one last connection on its way out.
+      old.stdout.emit('data', Buffer.from('[DarkRide] CLIENT\n'));
+      expect(manager.lastClientActivity('iphone')).toBeUndefined();
+      (mockChildren[1] as any).stdout.emit('data', Buffer.from('[DarkRide] CLIENT\n'));
+      expect(manager.lastClientActivity('iphone')).toBeDefined();
+    });
+
+    it('awaitTunnel resolves when the phone reconnects after the swap, and at once for other devices', async () => {
+      await manager.enablePassthrough('iphone', 51821);
+      await manager.startCapture('iphone');
+      let back: boolean | undefined;
+      void manager.awaitTunnel('iphone').then((v) => { back = v; });
+      await tick();
+      expect(back).toBeUndefined();
+      (mockChildren[1] as any).stdout.emit('data', Buffer.from('[DarkRide] CLIENT\n'));
+      await tick();
+      expect(back).toBe(true);
+      expect(await manager.awaitTunnel('pixel')).toBe(true);
+    });
+
+    it('a reserved port is used by a capture before its pass-through has started', async () => {
+      manager.reservePassthrough('iphone', 51830);
+      await manager.startCapture('iphone');
+      expect(argsOf(0)).toContain('wireguard:./data/wireguard/device-1.json@51830');
+    });
+
     it('restarts a pass-through that dies on its own, with backoff', async () => {
       vi.useFakeTimers();
       try {

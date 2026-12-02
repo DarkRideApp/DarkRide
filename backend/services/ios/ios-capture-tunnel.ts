@@ -1,3 +1,4 @@
+import { X509Certificate } from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import { eq } from 'drizzle-orm';
@@ -25,8 +26,9 @@ const { log, error } = createLoggers('ios-capture-tunnel');
  *    (capture-profile.ts) and send it with `ios profile add`.
  * 2. On the phone (from the live view, with touch over HID): Settings >
  *    Profile Downloaded > Install; then Settings > General > About >
- *    Certificate Trust Settings > enable the DarkRide certificate. Apple
- *    requires both taps on a phone that is not supervised.
+ *    Certificate Trust Settings > enable the CA, listed under its own name
+ *    (mitmproxy's: "mitmproxy"). Apple requires both taps on a phone that
+ *    is not supervised.
  * 3. The WireGuard app installed from the App Store and opened once (it moves
  *    a tunnel from a profile into its keychain on first open).
  * status() reports each step it can observe.
@@ -58,6 +60,7 @@ export interface CaptureTunnelDevice {
 
 /** What the service needs from mitmproxy (MitmproxyManager provides it). */
 export interface CaptureTunnelProxy {
+  reservePassthrough(deviceId: string, port: number): void;
   enablePassthrough(deviceId: string, port: number): Promise<void>;
   disablePassthrough(deviceId: string): Promise<void>;
   isPassthroughRunning(deviceId: string): boolean;
@@ -96,6 +99,23 @@ export interface CaptureTunnelStatus {
   capturing: boolean;
   /** When the phone's tunnel last carried a new connection (ISO), or null if not since the server started. */
   lastTrafficAt: string | null;
+  /** The name Certificate Trust Settings lists the CA under (its subject CN), or null before mitmproxy has made it. */
+  certificateName: string | null;
+  /** When profileInstalled and wireguardAppInstalled were read from the phone (ISO). */
+  checkedAt: string | null;
+}
+
+/** How long what the phone reported is reused: each check runs two go-ios commands on it. */
+export const PHONE_CHECK_TTL_MS = 60_000;
+
+/** The subject CN of a PEM certificate: the name iOS shows it under. */
+export function certificateCommonName(pem: string): string | null {
+  try {
+    const subject = new X509Certificate(pem).subject;
+    return /(?:^|\n)CN=([^\n]+)/.exec(subject)?.[1] ?? null;
+  } catch {
+    return null;
+  }
 }
 
 /** The wg-quick config the WireGuard app gets for the tunnel (as in utils/qr-code.ts, with the pinned endpoint). */
@@ -116,6 +136,7 @@ export function tunnelWgQuickConfig(k: { clientPrivateKey: string; serverPublicK
 
 export class IosCaptureTunnel {
   private readonly now: () => Date;
+  private phoneChecks = new Map<string, { at: number; profileInstalled: boolean | null; wireguardAppInstalled: boolean | null }>();
 
   constructor(
     private readonly db: AppDatabase,
@@ -162,7 +183,11 @@ export class IosCaptureTunnel {
 
   /** Start the pass-through for every phone set up before the server restarted. */
   async restore(): Promise<void> {
-    for (const [udid, r] of Object.entries(this.records())) {
+    const records = Object.entries(this.records());
+    // Every port first: a capture that starts while an earlier phone is still
+    // coming up must already land on its own phone's port.
+    for (const [udid, r] of records) this.proxy.reservePassthrough(udid, r.port);
+    for (const [udid, r] of records) {
       try {
         await this.proxy.enablePassthrough(udid, r.port);
         log(`Always-on capture tunnel for ${udid} serving UDP ${r.port}`);
@@ -192,20 +217,25 @@ export class IosCaptureTunnel {
    */
   async enable(udid: string): Promise<{ port: number; endpoint: string; profileIdentifier: string }> {
     const records = this.records();
+    const wasEnabled = !!records[udid];
     const port = this.portFor(udid, records);
     const endpoint = `${this.host()}:${port}`;
     // The pass-through first: it is also what creates mitmproxy's CA on a fresh install.
     await this.proxy.enablePassthrough(udid, port);
-    const xml = this.build(udid, port, endpoint);
-
-    fs.mkdirSync(this.deps.scratchDir, { recursive: true, mode: 0o700 });
     const file = path.join(this.deps.scratchDir, `${captureProfileIdentifier(udid)}.mobileconfig`);
-    fs.writeFileSync(file, xml, { mode: 0o600 });
     try {
+      const xml = this.build(udid, port, endpoint);
+      fs.mkdirSync(this.deps.scratchDir, { recursive: true, mode: 0o700 });
+      fs.writeFileSync(file, xml, { mode: 0o600 });
       await this.device.addProfile(udid, file);
+    } catch (err) {
+      // A phone that was not set up keeps nothing: no pass-through holding a port no record owns.
+      if (!wasEnabled) await this.proxy.disablePassthrough(udid).catch(() => {});
+      throw err;
     } finally {
       fs.rmSync(file, { force: true });
     }
+    this.phoneChecks.delete(udid);
     records[udid] = { port, endpoint, pushedAt: this.now().toISOString() };
     this.save(records);
     log(`Capture profile sent to ${udid} (tunnel to ${endpoint}); waiting for Install on the phone`);
@@ -213,32 +243,54 @@ export class IosCaptureTunnel {
   }
 
   /**
-   * Stop the always-on tunnel and try to take the profile off the phone.
-   * Without the profile removed, the phone keeps a tunnel to nothing and has
-   * no internet: `profileRemoved: false` means remove it by hand (Settings >
-   * General > VPN & Device Management).
+   * Take the profile off the phone, then stop the always-on tunnel. If the
+   * profile cannot be removed, the tunnel stays up (`disabled: false`):
+   * stopping it would leave the phone tunnelling to nothing, with no
+   * internet. Remove the profile by hand (Settings > General > VPN & Device
+   * Management) and call again, or pass `force`.
    */
-  async disable(udid: string): Promise<{ profileRemoved: boolean; detail?: string }> {
-    const records = this.records();
-    await this.proxy.disablePassthrough(udid);
-    delete records[udid];
-    this.save(records);
+  async disable(udid: string, opts: { force?: boolean } = {}): Promise<{ disabled: boolean; profileRemoved: boolean; detail?: string }> {
+    let profileRemoved = false;
+    let detail: string | undefined;
     try {
       await this.device.removeProfile(udid, captureProfileIdentifier(udid));
-      return { profileRemoved: true };
+      profileRemoved = true;
     } catch (err: any) {
-      return { profileRemoved: false, detail: String(err?.message ?? err) };
+      detail = String(err?.message ?? err);
+      if (!opts.force) return { disabled: false, profileRemoved, detail };
     }
+    await this.proxy.disablePassthrough(udid);
+    const records = this.records();
+    delete records[udid];
+    this.save(records);
+    this.phoneChecks.delete(udid);
+    return { disabled: true, profileRemoved, ...(detail ? { detail } : {}) };
   }
 
-  async status(udid: string): Promise<CaptureTunnelStatus> {
-    const r = this.records()[udid];
-    const currentEndpoint = `${this.host()}:${r?.port ?? this.portFor(udid, this.records())}`;
+  /** Ask the phone which steps are done, or reuse the last answer for PHONE_CHECK_TTL_MS. */
+  private async phoneCheck(udid: string, force: boolean) {
+    const cached = this.phoneChecks.get(udid);
+    if (!force && cached && this.now().getTime() - cached.at < PHONE_CHECK_TTL_MS) return cached;
     const id = captureProfileIdentifier(udid);
     const [profiles, apps] = await Promise.all([
       this.device.listProfiles(udid).catch(() => null),
       this.device.userAppIds(udid).catch(() => null),
     ]);
+    const check = {
+      at: this.now().getTime(),
+      profileInstalled: profiles ? profiles.some((p) => p.Identifier === id) : null,
+      wireguardAppInstalled: apps ? apps.includes(WIREGUARD_APP_ID) : null,
+    };
+    this.phoneChecks.set(udid, check);
+    return check;
+  }
+
+  /** Setup state. `refresh` asks the phone now instead of reusing an answer under a minute old. */
+  async status(udid: string, opts: { refresh?: boolean } = {}): Promise<CaptureTunnelStatus> {
+    const r = this.records()[udid];
+    const currentEndpoint = `${this.host()}:${r?.port ?? this.portFor(udid, this.records())}`;
+    const check = await this.phoneCheck(udid, !!opts.refresh);
+    const caPem = this.deps.caPem();
     const last = this.proxy.lastClientActivity(udid);
     return {
       enabled: !!r,
@@ -247,11 +299,13 @@ export class IosCaptureTunnel {
       currentEndpoint,
       endpointChanged: !!r && r.endpoint !== currentEndpoint,
       pushedAt: r?.pushedAt ?? null,
-      profileInstalled: profiles ? profiles.some((p) => p.Identifier === id) : null,
-      wireguardAppInstalled: apps ? apps.includes(WIREGUARD_APP_ID) : null,
+      profileInstalled: check.profileInstalled,
+      wireguardAppInstalled: check.wireguardAppInstalled,
       passthroughRunning: this.proxy.isPassthroughRunning(udid),
       capturing: this.proxy.isCapturing(udid),
       lastTrafficAt: last ? new Date(last).toISOString() : null,
+      certificateName: caPem ? certificateCommonName(caPem) : null,
+      checkedAt: new Date(check.at).toISOString(),
     };
   }
 }

@@ -35,7 +35,8 @@ export function registerIosCaptureEndpoints(deps: IosCaptureApiDeps): void {
   registerEndpoint('GET', '/v1/device/ios-capture/:id', async (req, res) => {
     if (!guard(req.params.id, res)) return;
     try {
-      res.json({ success: true, data: await deps.tunnel.status(req.params.id) });
+      // ?refresh=1 asks the phone now; otherwise its answer from the last minute is reused.
+      res.json({ success: true, data: await deps.tunnel.status(req.params.id, { refresh: req.query.refresh === '1' }) });
     } catch (err: any) {
       error(`iOS capture status for ${req.params.id} failed: ${err.message}`);
       res.status(500).json({ success: false, error: err.message });
@@ -53,11 +54,11 @@ export function registerIosCaptureEndpoints(deps: IosCaptureApiDeps): void {
     }
   }, { requires: ['core.traffic:manage'] });
 
-  // POST /v1/device/ios-capture/:id/disable — stop the tunnel and take the profile off the phone
+  // POST /v1/device/ios-capture/:id/disable — take the profile off the phone, then stop the tunnel ({ force: true } stops it even if the profile stays)
   registerEndpoint('POST', '/v1/device/ios-capture/:id/disable', async (req, res) => {
     if (!guard(req.params.id, res)) return;
     try {
-      res.json({ success: true, data: await deps.tunnel.disable(req.params.id) });
+      res.json({ success: true, data: await deps.tunnel.disable(req.params.id, { force: req.body?.force === true }) });
     } catch (err: any) {
       error(`iOS capture removal for ${req.params.id} failed: ${err.message}`);
       res.status(500).json({ success: false, error: err.message });

@@ -168,7 +168,7 @@ describe('AutomationRunner with an iOS device', () => {
       startCapture: vi.fn(async () => { capturing = true; order.push('capture'); return undefined; }),
       stopCapture: vi.fn(async () => { capturing = false; }),
       passthroughPort: vi.fn(() => 51821),
-      waitForClient: vi.fn(async () => { order.push('reconnected'); return true; }),
+      awaitTunnel: vi.fn(async () => { order.push('reconnected'); return true; }),
     };
     iosDm.launchApp.mockImplementation(async () => { order.push('script'); });
     const auto = create(`export default async function(d: any) { await d.startApp('com.example'); }`, { requiresHttpsCapture: true });
@@ -176,7 +176,32 @@ describe('AutomationRunner with an iOS device', () => {
     const result = await makeRunner({ mitm }).runAutomation(auto.id, IOS, 'manual');
 
     expect(result.success).toBe(true);
-    expect(mitm.waitForClient).toHaveBeenCalledWith(IOS, expect.any(Number), 30_000);
+    expect(mitm.awaitTunnel).toHaveBeenCalledWith(IOS);
+    expect(order).toEqual(['capture', 'reconnected', 'script']);
+  });
+
+  it('device.setProxy on an always-on iPhone waits for the reconnect before the script carries on', async () => {
+    let capturing = false;
+    const order: string[] = [];
+    const mitm = {
+      isCapturing: vi.fn(() => capturing),
+      startCapture: vi.fn(async () => { capturing = true; order.push('capture'); return undefined; }),
+      restartCapture: vi.fn(async () => { order.push('restart'); return undefined; }),
+      stopCapture: vi.fn(async () => { capturing = false; }),
+      passthroughPort: vi.fn(() => 51821),
+      awaitTunnel: vi.fn(async () => { order.push('reconnected'); return true; }),
+    };
+    iosDm.launchApp.mockImplementation(async () => { order.push('script'); });
+    const auto = create(`export default async function(d: any) { await d.setProxy('normal'); await d.startApp('com.example'); }`);
+    // setProxy is gated on the proxies scope; give the script's author admin access.
+    const now = new Date();
+    db.insert(schema.users).values({ username: 'admin2', providerId: 'core.local', scopes: ['core.admin:*'], enabled: true, createdAt: now, updatedAt: now }).run();
+    const user = db.select().from(schema.users).all().pop()!;
+    recordAuthor(db, auto.id, { userId: user.id, effectiveScopes: new Set(['core.admin:*']) });
+
+    const result = await makeRunner({ mitm }).runAutomation(auto.id, IOS, 'manual');
+
+    expect(result.success).toBe(true);
     expect(order).toEqual(['capture', 'reconnected', 'script']);
   });
 

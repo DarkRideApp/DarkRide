@@ -35,6 +35,7 @@ describe('IosCaptureTunnel', () => {
       userAppIds: vi.fn(async () => []),
     };
     proxy = {
+      reservePassthrough: vi.fn(),
       enablePassthrough: vi.fn(async () => {}),
       disablePassthrough: vi.fn(async () => {}),
       isPassthroughRunning: vi.fn(() => true),
@@ -83,7 +84,7 @@ describe('IosCaptureTunnel', () => {
     device.listProfiles.mockResolvedValue([{ Identifier: captureProfileIdentifier('U1') }]);
     device.userAppIds.mockResolvedValue(['com.example', 'com.wireguard.ios']);
     proxy.lastClientActivity.mockReturnValue(Date.parse('2026-12-02T12:05:00Z'));
-    expect(await t.status('U1')).toEqual({
+    expect(await t.status('U1', { refresh: true })).toEqual({
       enabled: true,
       port: TUNNEL_PORT_MIN,
       endpoint: `192.168.1.10:${TUNNEL_PORT_MIN}`,
@@ -95,7 +96,32 @@ describe('IosCaptureTunnel', () => {
       passthroughRunning: true,
       capturing: false,
       lastTrafficAt: '2026-12-02T12:05:00.000Z',
+      certificateName: null, // the test CA is not a parseable certificate
+      checkedAt: '2026-12-02T12:00:00.000Z',
     });
+  });
+
+  it('reuses what the phone said for a minute, so polling does not run go-ios each time', async () => {
+    const t = make();
+    await t.status('U1');
+    await t.status('U1');
+    expect(device.listProfiles).toHaveBeenCalledTimes(1);
+    await t.status('U1', { refresh: true });
+    expect(device.listProfiles).toHaveBeenCalledTimes(2);
+  });
+
+  it('names the certificate the way the phone lists it', async () => {
+    const { certificateCommonName } = await import('./ios-capture-tunnel');
+    const { execFileSync } = await import('child_process');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ca-'));
+    try {
+      execFileSync('openssl', ['req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes', '-days', '1',
+        '-subj', '/CN=mitmproxy/O=mitmproxy', '-keyout', path.join(dir, 'k.pem'), '-out', path.join(dir, 'c.pem')], { stdio: 'ignore' });
+    } catch {
+      return; // no openssl here
+    }
+    expect(certificateCommonName(fs.readFileSync(path.join(dir, 'c.pem'), 'utf8'))).toBe('mitmproxy');
+    expect(certificateCommonName('garbage')).toBeNull();
   });
 
   it('warns when the machine moved since the profile was pushed', async () => {
@@ -111,25 +137,51 @@ describe('IosCaptureTunnel', () => {
     expect(await make().status('U1')).toMatchObject({ profileInstalled: null, wireguardAppInstalled: null });
   });
 
-  it('restores every set-up phone\'s pass-through after a restart', async () => {
+  it('restores every set-up phone\'s pass-through after a restart, reserving every port first', async () => {
     await make().enable('U1');
     await make().enable('U2');
     proxy.enablePassthrough.mockClear();
-    proxy.enablePassthrough.mockRejectedValueOnce(new Error('port busy'));
+    const order: string[] = [];
+    proxy.reservePassthrough.mockImplementation((u: string) => order.push(`reserve ${u}`));
+    proxy.enablePassthrough.mockImplementation(async (u: string) => {
+      order.push(`start ${u}`);
+      if (u === 'U1') throw new Error('port busy');
+    });
     await make().restore();
-    expect(proxy.enablePassthrough.mock.calls).toEqual([['U1', TUNNEL_PORT_MIN], ['U2', TUNNEL_PORT_MIN + 1]]);
+    expect(order).toEqual(['reserve U1', 'reserve U2', 'start U1', 'start U2']);
   });
 
-  it('disables: stops the pass-through, frees the port and removes the profile, or says to remove it by hand', async () => {
+  it('rolls back a first push that fails: no pass-through left holding a port', async () => {
+    device.addProfile.mockRejectedValueOnce(new Error('device locked'));
+    await expect(make().enable('U1')).rejects.toThrow(/device locked/);
+    expect(proxy.disablePassthrough).toHaveBeenCalledWith('U1');
+    // A failed re-push keeps a working setup.
+    await make().enable('U2');
+    device.addProfile.mockRejectedValueOnce(new Error('device locked'));
+    await expect(make().enable('U2')).rejects.toThrow();
+    expect(proxy.disablePassthrough).not.toHaveBeenCalledWith('U2');
+    expect(make().isEnabled('U2')).toBe(true);
+  });
+
+  it('disables: removes the profile first, then stops the pass-through and frees the port', async () => {
     const t = make();
     await t.enable('U1');
-    expect(await t.disable('U1')).toEqual({ profileRemoved: true });
-    expect(proxy.disablePassthrough).toHaveBeenCalledWith('U1');
+    expect(await t.disable('U1')).toEqual({ disabled: true, profileRemoved: true });
     expect(device.removeProfile).toHaveBeenCalledWith('U1', captureProfileIdentifier('U1'));
+    expect(proxy.disablePassthrough).toHaveBeenCalledWith('U1');
     expect(t.isEnabled('U1')).toBe(false);
+  });
+
+  // Stopping the tunnel with the profile still on the phone would leave it with no internet.
+  it('keeps the tunnel up when the profile cannot be removed, unless forced', async () => {
+    const t = make();
     await t.enable('U1');
-    device.removeProfile.mockRejectedValueOnce(new Error('removal not allowed'));
-    expect(await t.disable('U1')).toEqual({ profileRemoved: false, detail: 'removal not allowed' });
+    device.removeProfile.mockRejectedValue(new Error('removal not allowed'));
+    expect(await t.disable('U1')).toEqual({ disabled: false, profileRemoved: false, detail: 'removal not allowed' });
+    expect(proxy.disablePassthrough).not.toHaveBeenCalled();
+    expect(t.isEnabled('U1')).toBe(true);
+    expect(await t.disable('U1', { force: true })).toEqual({ disabled: true, profileRemoved: false, detail: 'removal not allowed' });
+    expect(t.isEnabled('U1')).toBe(false);
   });
 
   it('serves the pushed profile for download, and refuses before setup or before mitmproxy has made its CA', async () => {

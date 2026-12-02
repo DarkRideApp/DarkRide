@@ -254,6 +254,11 @@ start, stops delivering frames for 10 seconds, or exits, the view says so and go
 
 ### Always-on capture
 
+> **Not yet run on a phone.** The parts that need one still have to be checked: whether the profile is held
+> on iOS 27, whether Connect On Demand brings the tunnel up, and how long the phone takes to reconnect after a
+> capture starts. The pass-through and the switch to recording have run against real mitmdump: a real
+> HTTPS request went through the pass-through undecrypted, and each switch took under a second.
+
 The iPhone page's **HTTPS capture setup** card sets a phone up once, from the browser. After that, every
 capture (from the page, an automation, or `device.setProxy`) starts with nothing to do on the phone.
 
@@ -264,12 +269,13 @@ capture (from the page, an automation, or `device.setProxy`) starts with nothing
    certificate.
 3. **Install it.** In Settings, tap **Profile Downloaded**, then **Install**, and enter the passcode if asked.
    iOS drops a downloaded profile after a few minutes, so send it again if it has gone.
-4. **Trust the certificate.** Settings → General → About → Certificate Trust Settings → turn on **DarkRide
-   capture certificate**.
+4. **Trust the certificate.** Settings → General → About → Certificate Trust Settings → turn on the
+   certificate. It is listed under its own name, mitmproxy's: **mitmproxy**. The card shows the name.
 5. **Open WireGuard once.** It takes over the tunnel from the profile the first time it opens.
 
 Apple requires the taps in steps 3 and 4 on a phone that is not supervised. With touch over HID they are
-made in the live view, so the phone can stay plugged into a remote machine.
+made in the live view, so the phone can stay plugged into a remote machine. Without WebDriverAgent there is
+no typing from the keyboard: enter a passcode or a search by tapping the phone's on-screen keyboard.
 
 How it works:
 - Each phone gets its own UDP port (51821–51899), so it never collides with Android captures on 51820 or with
@@ -277,8 +283,8 @@ How it works:
 - Between captures, a pass-through mitmdump serves that port. It forwards everything and decrypts and
   records nothing, so the phone stays online.
 - Starting a capture swaps in the recording mitmdump on the same port and keys. The phone reconnects by
-  itself: the capture's **connectivity** check turns green when it does, and automations wait for it, up
-  to 30 s.
+  itself: the capture's **connectivity** check turns green when it does. Automations, `device.setProxy` and
+  `device.setTlsProfile` wait for it, up to 30 s. The server log records how long each reconnect took.
 - Every way out of recording brings pass-through back: stop, a crash, or a capture that failed to start.
   After a server restart, every phone that was set up gets its pass-through again.
 
@@ -292,6 +298,9 @@ Requirements and limits:
   refuses, remove it by hand under Settings → General → VPN & Device Management.
 - DarkRide cannot read whether the certificate is trusted. If a capture shows HTTPS requests failing their
   TLS handshake, it is still off.
+- The tunnel carries IPv4 only (`AllowedIPs = 0.0.0.0/0`, as with the QR code). On a network with IPv6, an app
+  that connects over IPv6 bypasses the capture.
+- The card shows what the phone reported up to a minute ago, and asks it again after each button.
 - Apps that pin their certificates still cannot be decrypted (no Frida on iOS).
 - The profile contains the tunnel's private key. Sending and downloading it need the `core.traffic:manage`
   permission, and the file DarkRide writes for the push is deleted straight after.

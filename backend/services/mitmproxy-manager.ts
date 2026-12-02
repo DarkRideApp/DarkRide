@@ -87,6 +87,13 @@ export interface MitmproxyOptions {
   interceptHooks?: boolean;
 }
 
+/**
+ * How long a phone on an always-on tunnel gets to reconnect after a swap of
+ * mitmdump processes (WireGuard re-handshakes when it hears nothing back;
+ * keepalive is 25 s).
+ */
+export const TUNNEL_RECONNECT_WAIT_MS = 30_000;
+
 export class MitmproxyManager {
   private processes = new Map<string, ChildProcess>();
   private socksProxies = new Map<string, SocksProxyServer>();
@@ -103,6 +110,8 @@ export class MitmproxyManager {
   /** When each device's tunnel last carried a new connection ("[DarkRide] CLIENT"). */
   private lastClientAt = new Map<string, number>();
   private clientWaiters = new Map<string, Set<() => void>>();
+  /** Per device, whether the phone came back after the last swap (always-on tunnels). */
+  private reconnects = new Map<string, Promise<boolean>>();
   private shuttingDown = false;
 
   constructor(
@@ -126,13 +135,34 @@ export class MitmproxyManager {
     // Always-on tunnel: the recording process takes over the pass-through's port and keys.
     this.cancelPassthroughRetry(deviceId);
     await this.stopPassthrough(deviceId);
+    const swapAt = Date.now();
+    let info: WireGuardTunnelInfo | undefined;
     try {
-      return await this.startRecording(deviceId, { ...options, wgPort: port });
+      info = await this.startRecording(deviceId, { ...options, wgPort: port });
     } catch (err) {
       // The phone must not be left with a tunnel to nothing.
       void this.startPassthrough(deviceId);
       throw err;
     }
+    // The phone only reconnects once it notices its old session is gone.
+    this.reconnects.set(deviceId, this.waitForClient(deviceId, swapAt, TUNNEL_RECONNECT_WAIT_MS).then((ok) => {
+      log(ok
+        ? `${deviceId} reconnected to the recording tunnel ${Date.now() - swapAt} ms after the swap`
+        : `${deviceId} did not reconnect to the recording tunnel within ${TUNNEL_RECONNECT_WAIT_MS / 1000} s of the swap`);
+      return ok;
+    }));
+    return info;
+  }
+
+  /**
+   * Resolves once a device on an always-on tunnel has reconnected after its
+   * last swap to recording (false: not within TUNNEL_RECONNECT_WAIT_MS), so
+   * callers do not send traffic into the gap. True at once for any other
+   * device: there was no swap to wait for.
+   */
+  awaitTunnel(deviceId: string): Promise<boolean> {
+    if (!this.passthroughPorts.has(deviceId)) return Promise.resolve(true);
+    return this.reconnects.get(deviceId) ?? Promise.resolve(true);
   }
 
   private async startRecording(deviceId: string, options?: MitmproxyOptions): Promise<WireGuardTunnelInfo | undefined> {
@@ -273,7 +303,7 @@ export class MitmproxyManager {
     });
 
     // Log all [DarkRide] lines from stdout for observability
-    child.stdout?.on('data', (data: Buffer) => this.onDarkRideOutput(deviceId, data));
+    child.stdout?.on('data', (data: Buffer) => this.onDarkRideOutput(deviceId, data, child));
 
     // Surface all mitmproxy stderr — [DarkRide] lines as errors, rest as info
     child.stderr?.on('data', (data: Buffer) => {
@@ -410,12 +440,7 @@ export class MitmproxyManager {
       });
     });
 
-    child.stdout?.on('data', (data: Buffer) => {
-      for (const line of data.toString().split('\n')) {
-        const trimmed = line.trim();
-        if (trimmed && trimmed.includes('[DarkRide]')) log(`[${deviceId}] ${trimmed}`);
-      }
-    });
+    child.stdout?.on('data', (data: Buffer) => this.onDarkRideOutput(deviceId, data, child));
     child.stderr?.on('data', (data: Buffer) => {
       for (const line of data.toString().split('\n')) {
         const trimmed = line.trim();
@@ -596,6 +621,15 @@ export class MitmproxyManager {
     if (!this.processes.has(deviceId)) await this.startPassthrough(deviceId);
   }
 
+  /**
+   * Register the device's port without starting anything yet, so a capture
+   * that starts at boot, before restore reaches this device, still lands on
+   * the phone's port and not on 51820.
+   */
+  reservePassthrough(deviceId: string, port: number): void {
+    this.passthroughPorts.set(deviceId, port);
+  }
+
   async disablePassthrough(deviceId: string): Promise<void> {
     this.passthroughPorts.delete(deviceId);
     this.cancelPassthroughRetry(deviceId);
@@ -636,11 +670,14 @@ export class MitmproxyManager {
     });
   }
 
-  private onDarkRideOutput(deviceId: string, data: Buffer): void {
+  private onDarkRideOutput(deviceId: string, data: Buffer, from: ChildProcess): void {
     for (const line of data.toString().split('\n')) {
       const trimmed = line.trim();
       if (!trimmed || !trimmed.includes('[DarkRide]')) continue;
       if (trimmed.includes('[DarkRide] CLIENT')) {
+        // Only from the process serving the device now: a line from one being
+        // stopped would make a swap look reconnected before it is.
+        if (this.processes.get(deviceId) !== from && this.passthrough.get(deviceId) !== from) continue;
         this.lastClientAt.set(deviceId, Date.now());
         for (const w of [...(this.clientWaiters.get(deviceId) ?? [])]) w();
         continue; // every few seconds: too noisy to log
@@ -683,7 +720,7 @@ export class MitmproxyManager {
       env: { ...process.env, PYTHONUNBUFFERED: '1' },
     });
     this.passthrough.set(deviceId, child);
-    child.stdout?.on('data', (data: Buffer) => this.onDarkRideOutput(deviceId, data));
+    child.stdout?.on('data', (data: Buffer) => this.onDarkRideOutput(deviceId, data, child));
     child.stderr?.on('data', (data: Buffer) => {
       for (const line of data.toString().split('\n')) if (line.trim()) log(`[passthrough-${deviceId}] ${line.trim()}`);
     });

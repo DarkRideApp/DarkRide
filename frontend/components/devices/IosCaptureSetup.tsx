@@ -15,6 +15,8 @@ export interface IosCaptureStatus {
   passthroughRunning: boolean;
   capturing: boolean;
   lastTrafficAt: string | null;
+  certificateName: string | null;
+  checkedAt: string | null;
 }
 
 type StepState = 'done' | 'todo' | 'unknown';
@@ -68,11 +70,14 @@ export function IosCaptureSetup({ deviceId }: { deviceId: string }) {
   const [notice, setNotice] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [showQr, setShowQr] = useState(false);
+  /** The profile could not be removed, so the tunnel is still up: offer to stop it anyway. */
+  const [offerForce, setOfferForce] = useState(false);
   const base = `/v1/device/ios-capture/${encodeURIComponent(deviceId)}`;
 
-  const refresh = useCallback(async () => {
+  /** `ask`: have the server ask the phone now (two go-ios commands); polls reuse its answer from the last minute. */
+  const refresh = useCallback(async (ask = false) => {
     try {
-      const res = await ws.sendRestApi('GET', base);
+      const res = await ws.sendRestApi('GET', ask ? `${base}?refresh=1` : base);
       if (res.body?.success) {
         setStatus(res.body.data);
         setError(null);
@@ -86,7 +91,7 @@ export function IosCaptureSetup({ deviceId }: { deviceId: string }) {
 
   useEffect(() => {
     if (!ws.connected) return;
-    void refresh();
+    void refresh(true);
     const timer = setInterval(() => void refresh(), POLL_MS);
     return () => clearInterval(timer);
   }, [ws.connected, refresh]);
@@ -99,7 +104,7 @@ export function IosCaptureSetup({ deviceId }: { deviceId: string }) {
       if (!res.body?.success) throw new Error(res.body?.error ?? 'Request failed');
       setNotice(done?.(res.body.data) ?? null);
       setError(null);
-      await refresh();
+      await refresh(true);
     } catch (err: any) {
       setError(err?.message ?? 'Request failed');
     } finally {
@@ -119,7 +124,8 @@ export function IosCaptureSetup({ deviceId }: { deviceId: string }) {
       <h3 style={{ marginBottom: 8, fontSize: 15 }}>HTTPS capture setup (iPhone)</h3>
       <p style={{ fontSize: 13, color: 'var(--text-muted)', marginBottom: 12 }}>
         One-time setup. DarkRide sends the settings over USB; tap through the steps on the phone in the live view.
-        Afterwards every capture starts with nothing to do on the phone.
+        Afterwards every capture starts with nothing to do on the phone. Without WebDriverAgent, type a passcode
+        or a search by tapping the phone&apos;s on-screen keyboard.
       </p>
 
       {error && <div style={{ color: 'var(--color-danger, #ef4444)', fontSize: 13, marginBottom: 8 }} data-testid="ios-capture-error">{error}</div>}
@@ -148,7 +154,7 @@ export function IosCaptureSetup({ deviceId }: { deviceId: string }) {
           </Step>
           <Step n={4} title="Trust the certificate" state={status.profileInstalled ? 'unknown' : 'todo'}
             action={button('Open Settings', () => void open('settings'), 'ios-capture-open-settings-trust')}>
-            Settings → General → About → <strong>Certificate Trust Settings</strong> → turn on <strong>DarkRide capture certificate</strong>.
+            Settings → General → About → <strong>Certificate Trust Settings</strong> → turn on <strong>{status.certificateName ?? 'mitmproxy'}</strong>.
             DarkRide cannot read this setting: if a capture shows HTTPS requests failing, it is still off.
           </Step>
           <Step n={5} title="Open WireGuard once" state={up ? 'done' : 'todo'}
@@ -169,11 +175,21 @@ export function IosCaptureSetup({ deviceId }: { deviceId: string }) {
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 8 }}>
           <a className="btn btn-secondary btn-sm" href={`${base}/profile`} data-testid="ios-capture-download">Download profile</a>
           {button('Turn off', () => {
-            if (!window.confirm('Turn off always-on capture for this iPhone? DarkRide also removes the profile; if it cannot, remove it on the phone or it loses its internet connection.')) return;
-            void call('POST', '/disable', undefined, (d) => (d.profileRemoved
-              ? 'Turned off and the profile removed.'
-              : `Turned off, but the profile could not be removed (${d.detail ?? 'unknown reason'}). Remove it on the phone: Settings → General → VPN & Device Management.`));
+            if (!window.confirm('Turn off always-on capture for this iPhone? DarkRide removes the profile from the phone first.')) return;
+            void call('POST', '/disable', undefined, (d) => {
+              setOfferForce(!d.disabled);
+              return d.disabled
+                ? 'Turned off and the profile removed.'
+                : `The profile could not be removed (${d.detail ?? 'unknown reason'}), so the tunnel stays up: without it the phone would have no internet. Remove the profile on the phone (Settings → General → VPN & Device Management), then turn off again.`;
+            });
           }, 'ios-capture-disable')}
+          {offerForce && button('Turn off anyway', () => {
+            if (!window.confirm('Stop the tunnel with the profile still on the phone? The phone has no internet until the profile is removed.')) return;
+            void call('POST', '/disable', { force: true }, () => {
+              setOfferForce(false);
+              return 'Turned off. Remove the profile on the phone to give it its internet back.';
+            });
+          }, 'ios-capture-disable-force')}
         </div>
       )}
 
