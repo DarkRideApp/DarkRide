@@ -197,6 +197,26 @@ describe('GoIosClient.run', () => {
     expect(killed()).toBe(true);
   });
 
+  describe('mounting a given developer image', () => {
+    it('mounts by path and unmounts', async () => {
+      const { spawn, calls } = fakeSpawn({ stderr: '{"level":"INFO","msg":"success mounting image"}\n', code: 0 });
+      const c = client(spawn);
+      expect(await c.mountDeveloperImageAt('U1', '/imgs/ddi-27B52/Restore')).toBe('mounted');
+      await c.unmountDeveloperImage('U1');
+      expect(calls.map((x) => x.args)).toEqual([
+        ['image', 'mount', '--path=/imgs/ddi-27B52/Restore', '--udid=U1'],
+        ['image', 'unmount', '--udid=U1'],
+      ]);
+    });
+
+    // go-ios v1.3.2 imagemounter.MountImage: exit 0 with this warning when any image is mounted.
+    it('reports that go-ios kept an image already mounted', async () => {
+      const stderr = '{"level":"WARN","msg":"there is already a developer image mounted, reboot the device if you want to remove it. aborting.","module":"imagemounter"}\n';
+      const { spawn } = fakeSpawn({ stderr, code: 0 });
+      expect(await client(spawn).mountDeveloperImageAt('U1', '/imgs')).toBe('already-mounted');
+    });
+  });
+
   describe('pair', () => {
     // Verbatim from go-ios v1.3.2 on Windows against a real iPhone, 2026-12-01:
     // the first `ios pair` fails while the Trust dialog is up, the next one after

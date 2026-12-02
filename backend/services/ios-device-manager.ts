@@ -15,8 +15,11 @@ import { writeAppleRootCaDir } from './ios/apple-root-ca';
 import { GoIosError, describeLog, remedyFor } from './ios/go-ios-errors';
 import { IosTunnelSupervisor } from './ios/ios-tunnel-supervisor';
 import { WdaClient, WdaError } from './ios/wda-client';
-import { HidClient, HidUnavailableError } from './ios/hid-client';
-import { parseTouchMode, type ProbedTouchBackend, type TouchBackend, type TouchMode } from './ios/touch-backend';
+import { HidClient, HidUnavailableError, type HidSessions } from './ios/hid-client';
+import { HidTouch, type ScreenSpace } from './ios/hid-touch';
+import { resolveHidHelper } from './ios/hid-helper-binary';
+import { ensurePinnedImage, usesPinnedImage, PINNED_IMAGE_MIN_IOS } from './ios/developer-image';
+import { parseTouchMode, type TouchBackend, type TouchMode } from './ios/touch-backend';
 import { modelNameForProductType } from './ios/product-names';
 
 const { log, error } = createLoggers('ios-device-manager');
@@ -37,6 +40,8 @@ const WDA_START_TIMEOUT_MS = 60_000;
  * and no runner is found among the installed apps.
  */
 const DEFAULT_WDA_BUNDLE_ID = 'com.deviceboxhq.goios.WebDriverAgentRunner.xctrunner';
+/** How long a failed HID start is remembered, so every tap does not respawn the helper. */
+const HID_RETRY_MS = 30_000;
 
 /**
  * Pick the WebDriverAgent runner from the installed apps. A free Apple ID
@@ -97,7 +102,11 @@ export interface IosDeviceManagerDeps {
   imageDir?: string;
   wdaClientFactory?: (baseUrl: string) => WdaClient;
   /** Touch over HID, used when `ios_touch_backend` is `hid` or `auto`. */
-  hidClient?: ProbedTouchBackend;
+  hidClient?: HidSessions;
+  /** Where the pinned Xcode 27 developer image is kept, apart from imageDir (see developer-image.ts). */
+  pinnedImageDir?: string;
+  /** Downloads the pinned developer image (tests). */
+  ensurePinnedImage?: (dir: string) => Promise<string>;
   /** Reads the screen stream's HTTP body (tests). */
   fetchFn?: typeof fetch;
 }
@@ -203,7 +212,17 @@ export class IosDeviceManager {
   private readonly tunnel: IosTunnelSupervisor;
   private readonly imageDir: string;
   private readonly wdaClientFactory: (baseUrl: string) => WdaClient;
-  private readonly hid: ProbedTouchBackend;
+  private readonly hid: HidSessions;
+  private readonly pinnedImageDir: string;
+  private readonly ensurePinned: (dir: string) => Promise<string>;
+  /** The screen size last handed to a caller, per device: what its touch coordinates are measured in. */
+  private touchSpace = new Map<string, ScreenSpace>();
+  /** Screenshot pixel size per device, the touch space when WebDriverAgent is not up. */
+  private nativeSize = new Map<string, ScreenSpace>();
+  /** Why HID last failed per device, and when, so a broken device is not retried on every tap. */
+  private hidFailed = new Map<string, { at: number; err: HidUnavailableError }>();
+  /** Devices whose developer image was already swapped for the pinned one this run. */
+  private hidImageSwapped = new Set<string>();
 
   private infoCache = new Map<string, { info: IosDeviceInfo; at: number }>();
   private pairedState = new Map<string, boolean>();
@@ -232,6 +251,7 @@ export class IosDeviceManager {
   private domCache = new Map<string, { dom: DOMNode; fetchedAt: number }>();
 
   constructor(private db: AppDatabase, deps: IosDeviceManagerDeps = {}) {
+    this.fetchFn = deps.fetchFn ?? fetch;
     this.client = deps.client ?? new GoIosClient({
       binary: () => resolveGoIosBinary(),
       appleCertDir: writeAppleRootCaDir(path.join(getDataRoot(), 'go-ios', 'trust')),
@@ -242,8 +262,12 @@ export class IosDeviceManager {
     this.tunnel = deps.tunnel ?? new IosTunnelSupervisor(this.client, { dir: path.join(iosDir, 'tunnel') });
     this.imageDir = deps.imageDir ?? path.join(iosDir, 'devimages');
     this.wdaClientFactory = deps.wdaClientFactory ?? ((url) => new WdaClient(url));
-    this.hid = deps.hidClient ?? new HidClient();
-    this.fetchFn = deps.fetchFn ?? fetch;
+    this.hid = deps.hidClient ?? new HidClient({
+      helper: () => resolveHidHelper(),
+      env: () => ({ ...process.env, GO_IOS_AGENT_HOST: this.client.agentHost, GO_IOS_AGENT_PORT: String(this.client.agentPort) }),
+    });
+    this.pinnedImageDir = deps.pinnedImageDir ?? path.join(iosDir, 'devimages-pinned');
+    this.ensurePinned = deps.ensurePinnedImage ?? ((dir) => ensurePinnedImage(dir, this.fetchFn));
   }
 
   start(): void {
@@ -263,6 +287,7 @@ export class IosDeviceManager {
     for (const udid of [...this.wda.keys()]) this.killWda(udid);
     for (const udid of [...this.syslogStreams.keys()]) void this.stopSyslog(udid);
     for (const stream of [...this.screenStreams.values()]) stream.stop();
+    this.hid.closeAll();
     this.lifetime.abort();
     void this.tunnel.stop();
     log('iOS device manager stopped');
@@ -492,7 +517,14 @@ export class IosDeviceManager {
         throw new GoIosError('Developer Mode is off on the device', 'DEVELOPER_MODE_OFF');
       }
       log(`Mounting the developer disk image on ${udid} (the first mount downloads it)`);
-      await this.client.mountDeveloperImage(udid, this.imageDir, this.lifetime.signal);
+      const version = await this.getDeviceInfo(udid).then((i) => i.ios_version, () => null);
+      if (usesPinnedImage(version)) {
+        // go-ios would pick an image without the iOS 27 HID services (developer-image.ts).
+        const restore = await this.ensurePinned(this.pinnedImageDir);
+        await this.client.mountDeveloperImageAt(udid, restore, this.lifetime.signal);
+      } else {
+        await this.client.mountDeveloperImage(udid, this.imageDir, this.lifetime.signal);
+      }
       // A fresh image adds services the tunnel agent only learns about on reconnect.
       await this.tunnel.refresh(udid);
     })().finally(() => this.imageMounting.delete(udid));
@@ -809,13 +841,82 @@ export class IosDeviceManager {
     return parseTouchMode(row?.value || process.env.IOS_TOUCH_BACKEND);
   }
 
-  /** Who sends taps, swipes and button presses for this device. `hid` and `auto` use HID only when it is available. */
+  /** Who sends taps, swipes and button presses for this device. `hid` and `auto` use HID only when it works. */
   private async touchFor(udid: string): Promise<TouchBackend> {
     const mode = this.touchMode();
     if (mode === 'wda') return this.wdaReady(udid);
-    if (await this.hid.isAvailable(udid)) return this.hid;
-    if (mode === 'hid') throw new HidUnavailableError();
-    return this.wdaReady(udid);
+    try {
+      return await this.hidTouch(udid);
+    } catch (err) {
+      if (mode === 'hid' || !(err instanceof HidUnavailableError)) throw err;
+      return this.wdaReady(udid);
+    }
+  }
+
+  /**
+   * Touch over HID for this device, or HidUnavailableError saying why not.
+   * Needs iOS 27+. When the helper reports the digitizer service missing, the
+   * mounted developer image is the wrong one (go-ios `image auto` picks one
+   * without it): swap it for the pinned Xcode 27 image once, then retry.
+   */
+  private async hidTouch(udid: string): Promise<TouchBackend> {
+    const failed = this.hidFailed.get(udid);
+    if (failed && Date.now() - failed.at < HID_RETRY_MS) throw failed.err;
+    try {
+      const version = (await this.getDeviceInfo(udid)).ios_version;
+      if (!usesPinnedImage(version)) {
+        throw new HidUnavailableError(`Touch over HID needs iOS ${PINNED_IMAGE_MIN_IOS} or later; this device runs iOS ${version ?? 'unknown'}.`);
+      }
+      let session;
+      try {
+        session = await this.hid.session(udid);
+      } catch (err) {
+        if (!(err instanceof HidUnavailableError) || err.code !== 'SERVICE_MISSING' || this.hidImageSwapped.has(udid)) throw err;
+        this.hidImageSwapped.add(udid);
+        await this.mountPinnedImage(udid);
+        session = await this.hid.session(udid);
+      }
+      this.hidFailed.delete(udid);
+      return new HidTouch(session, () => this.touchSpaceFor(udid));
+    } catch (err) {
+      const unavailable = err instanceof HidUnavailableError
+        ? err
+        : new HidUnavailableError(`Touch over HID failed to start: ${(err as Error)?.message ?? err}`);
+      this.hidFailed.set(udid, { at: Date.now(), err: unavailable });
+      throw unavailable;
+    }
+  }
+
+  /** Replace whatever developer image is mounted with the pinned Xcode 27 one. Stops a running WebDriverAgent's tests. */
+  private async mountPinnedImage(udid: string): Promise<void> {
+    const restore = await this.ensurePinned(this.pinnedImageDir);
+    log(`Replacing the developer image on ${udid} with the Xcode 27 image, which provides touch over HID`);
+    try {
+      await this.client.unmountDeveloperImage(udid);
+    } catch (err: any) {
+      log(`Unmounting the developer image on ${udid} failed (mounting anyway): ${err?.message ?? err}`);
+    }
+    const result = await this.client.mountDeveloperImageAt(udid, restore, this.lifetime.signal);
+    if (result === 'already-mounted') {
+      throw new HidUnavailableError('The developer image could not be replaced (go-ios kept the mounted one). Restart the phone and try again.', 'SERVICE_MISSING');
+    }
+    await this.tunnel.refresh(udid);
+  }
+
+  /** The size the caller's coordinates are in: the last one handed out, else the current one. */
+  private async touchSpaceFor(udid: string): Promise<ScreenSpace> {
+    return this.touchSpace.get(udid) ?? this.wdaWindowSize(udid);
+  }
+
+  /** The screenshot's pixel size, read from the PNG header once per device. */
+  private async nativeScreenSize(udid: string): Promise<ScreenSpace> {
+    const cached = this.nativeSize.get(udid);
+    if (cached) return cached;
+    const png = await this.withDeveloperServices(udid, () => this.client.screenshot(udid));
+    const size = pngSize(png);
+    if (!size) throw new Error('Could not read the screen size from a screenshot');
+    this.nativeSize.set(udid, size);
+    return size;
   }
 
   async wdaTap(udid: string, x: number, y: number): Promise<{ success: boolean }> {
@@ -839,8 +940,37 @@ export class IosDeviceManager {
     return { success: true };
   }
 
+  /**
+   * The screen size touch coordinates are measured in: WebDriverAgent's
+   * points when it is up, otherwise, when touch goes over HID, the
+   * screenshot's pixels. Throws when neither can take touches.
+   */
   async wdaWindowSize(udid: string): Promise<{ width: number; height: number }> {
-    return this.requireWda(udid).windowSize();
+    let size: ScreenSpace;
+    try {
+      size = await this.requireWda(udid).windowSize();
+    } catch (wdaErr) {
+      if (this.touchMode() === 'wda') throw wdaErr;
+      try {
+        await this.hidTouch(udid);
+      } catch {
+        throw wdaErr;
+      }
+      size = await this.nativeScreenSize(udid);
+    }
+    this.touchSpace.set(udid, size);
+    return size;
+  }
+
+  /** Whether touch for this device goes over HID right now (so the live view need not wait for WebDriverAgent). */
+  async hidTouchReady(udid: string): Promise<boolean> {
+    if (this.touchMode() === 'wda') return false;
+    try {
+      await this.hidTouch(udid);
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   async wdaPressButton(udid: string, button: string): Promise<{ success: boolean }> {
@@ -1336,4 +1466,12 @@ export class IosDeviceManager {
 
     return statuses;
   }
+}
+
+/** Width and height from a PNG's IHDR chunk, or null when it is not a PNG. */
+export function pngSize(png: Buffer): { width: number; height: number } | null {
+  if (png.length < 24 || png.readUInt32BE(0) !== 0x89504e47 || png.toString('latin1', 12, 16) !== 'IHDR') return null;
+  const width = png.readUInt32BE(16);
+  const height = png.readUInt32BE(20);
+  return width > 0 && height > 0 ? { width, height } : null;
 }

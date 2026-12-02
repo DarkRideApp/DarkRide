@@ -49,6 +49,7 @@
     "test:e2e:adb-proxy": "playwright test --config playwright.adb-proxy.config.ts",
     "lint": "eslint backend/ shared/ plugins/ --ext .ts,.js",
     "lint:rules": "node eslint-rules/no-direct-handle-message.test.js",
+    "ios:hid:build": "tsx scripts/build-ios-hid.ts",
     "db:generate": "drizzle-kit generate",
     "db:push": "drizzle-kit push",
     "db:studio": "drizzle-kit studio",

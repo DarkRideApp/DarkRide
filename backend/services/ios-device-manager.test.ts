@@ -9,6 +9,7 @@ import type { IosTunnelSupervisor } from './ios/ios-tunnel-supervisor';
 import type { WdaClient } from './ios/wda-client';
 import { WdaError } from './ios/wda-client';
 import { GoIosError } from './ios/go-ios-errors';
+import { HidSetupError } from './ios/hid-client';
 
 const broadcast = vi.hoisted(() => vi.fn());
 vi.mock('../websocket/index', () => ({ broadcastToAll: broadcast }));
@@ -733,83 +734,183 @@ describe('IosDeviceManager', () => {
     });
 
     describe('touch backend selection', () => {
-      const makeHid = (available: boolean) => ({
-        isAvailable: vi.fn().mockResolvedValue(available),
+      const LOCKDOWN_27 = { ...LOCKDOWN_17, ProductVersion: '27.2.1' };
+      /** A PNG header saying width x height, which is all the size probe reads. */
+      const pngOf = (width: number, height: number) => {
+        const b = Buffer.alloc(24);
+        Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(b, 0);
+        b.writeUInt32BE(13, 8);
+        b.write('IHDR', 12, 'latin1');
+        b.writeUInt32BE(width, 16);
+        b.writeUInt32BE(height, 20);
+        return b;
+      };
+      const makeSession = () => ({
         tap: vi.fn().mockResolvedValue(undefined),
         swipe: vi.fn().mockResolvedValue(undefined),
-        longPress: vi.fn().mockResolvedValue(undefined),
-        pressButton: vi.fn().mockResolvedValue(undefined),
+        press: vi.fn().mockResolvedValue(undefined),
+        button: vi.fn().mockResolvedValue(undefined),
+      });
+      const makeHid = (result: ReturnType<typeof makeSession> | Error) => ({
+        session: result instanceof Error ? vi.fn().mockRejectedValue(result) : vi.fn().mockResolvedValue(result),
+        close: vi.fn(),
+        closeAll: vi.fn(),
       });
       const setMode = (value: string) => db.insert(schema.settings).values({ key: 'ios_touch_backend', value }).run();
+      const ensurePinned = vi.fn();
       const managerWith = (hid: ReturnType<typeof makeHid>) =>
-        new IosDeviceManager(db, { client, tunnel, imageDir: '/tmp/imgs', wdaClientFactory: () => wda, hidClient: hid });
+        new IosDeviceManager(db, {
+          client, tunnel, imageDir: '/tmp/imgs', wdaClientFactory: () => wda, hidClient: hid,
+          pinnedImageDir: '/tmp/pinned', ensurePinnedImage: ensurePinned,
+        });
 
       beforeEach(() => {
         client.start.mockResolvedValue(deferredProcess().proc);
+        client.lockdownValues.mockResolvedValue(LOCKDOWN_27);
+        client.mountDeveloperImageAt = vi.fn().mockResolvedValue('mounted');
+        client.unmountDeveloperImage = vi.fn().mockResolvedValue(undefined);
+        ensurePinned.mockReset().mockResolvedValue('/tmp/pinned/ddi-27B52/Restore');
+        wda.windowSize = vi.fn().mockResolvedValue({ width: 375, height: 812 });
       });
 
       it('uses WebDriverAgent by default and never asks HID', async () => {
-        const hid = makeHid(true);
+        const hid = makeHid(makeSession());
         const m = managerWith(hid);
         await m.launchWda(UDID);
         await m.wdaTap(UDID, 5, 6);
         expect(wda.tap).toHaveBeenCalledWith(5, 6);
-        expect(hid.isAvailable).not.toHaveBeenCalled();
-        expect(hid.tap).not.toHaveBeenCalled();
+        expect(hid.session).not.toHaveBeenCalled();
         m.stop();
       });
 
-      it('auto sends input over HID when it is available, without needing WebDriverAgent', async () => {
+      it('auto drives an iOS 27 phone over HID with no WebDriverAgent, in screenshot pixels', async () => {
         await setMode('auto');
-        const hid = makeHid(true);
-        const m = managerWith(hid);
-        await m.wdaTap(UDID, 5, 6);
-        await m.wdaLongPress(UDID, 1, 2, 2);
-        await m.wdaSwipe(UDID, 1, 2, 3, 4);
-        await m.wdaPressButton(UDID, 'home');
-        expect(hid.tap).toHaveBeenCalledWith(5, 6);
-        expect(hid.longPress).toHaveBeenCalledWith(1, 2, 2);
-        expect(hid.swipe).toHaveBeenCalledWith(1, 2, 3, 4, 0.3);
-        expect(hid.pressButton).toHaveBeenCalledWith('home');
+        client.screenshot.mockResolvedValue(pngOf(1125, 2436));
+        const s = makeSession();
+        const m = managerWith(makeHid(s));
+        expect(await m.wdaWindowSize(UDID)).toEqual({ width: 1125, height: 2436 });
+        expect(await m.hidTouchReady(UDID)).toBe(true);
+        await m.wdaTap(UDID, 562.5, 609);
+        await m.wdaLongPress(UDID, 0, 0, 2);
+        await m.wdaSwipe(UDID, 562.5, 2435, 562.5, 1218, 0.3);
+        await m.wdaPressButton(UDID, 'volumeUp');
+        expect(s.tap).toHaveBeenCalledWith(0.5, 0.25);
+        expect(s.press).toHaveBeenCalledWith(0, 0, 2000);
+        expect(s.swipe.mock.calls[0][5]).toBe('bottom');
+        expect(s.button).toHaveBeenCalledWith('volumeup');
         expect(wda.tap).not.toHaveBeenCalled();
         m.stop();
       });
 
-      it('auto falls back to WebDriverAgent when HID is not available', async () => {
+      it('auto with WebDriverAgent up keeps its points as the touch space', async () => {
         await setMode('auto');
-        const hid = makeHid(false);
-        const m = managerWith(hid);
+        const s = makeSession();
+        const m = managerWith(makeHid(s));
         await m.launchWda(UDID);
-        await m.wdaTap(UDID, 5, 6);
-        expect(wda.tap).toHaveBeenCalledWith(5, 6);
-        expect(hid.tap).not.toHaveBeenCalled();
+        expect(await m.wdaWindowSize(UDID)).toEqual({ width: 375, height: 812 });
+        await m.wdaTap(UDID, 187.5, 203);
+        expect(s.tap).toHaveBeenCalledWith(0.5, 0.25);
+        expect(client.screenshot).not.toHaveBeenCalled();
         m.stop();
       });
 
-      it('hid fails with a clear error instead of falling back', async () => {
+      it('auto falls back to WebDriverAgent when HID cannot start', async () => {
+        await setMode('auto');
+        const m = managerWith(makeHid(new HidSetupError('no tunnel', 'NO_TUNNEL')));
+        await m.launchWda(UDID);
+        await m.wdaTap(UDID, 5, 6);
+        expect(wda.tap).toHaveBeenCalledWith(5, 6);
+        m.stop();
+      });
+
+      it('hid fails with the reason instead of falling back', async () => {
         await setMode('hid');
-        const m = managerWith(makeHid(false));
+        const m = managerWith(makeHid(new HidSetupError('The touch-over-HID helper is not built', 'HELPER_MISSING')));
         await m.launchWda(UDID);
-        await expect(m.wdaTap(UDID, 5, 6)).rejects.toThrow(/HID is not available/);
+        await expect(m.wdaTap(UDID, 5, 6)).rejects.toThrow(/helper is not built/);
         expect(wda.tap).not.toHaveBeenCalled();
+        m.stop();
+      });
+
+      it('never tries HID below iOS 27', async () => {
+        await setMode('hid');
+        client.lockdownValues.mockResolvedValue(LOCKDOWN_17);
+        const hid = makeHid(makeSession());
+        const m = managerWith(hid);
+        await expect(m.wdaTap(UDID, 5, 6)).rejects.toThrow(/iOS 27 or later/);
+        expect(hid.session).not.toHaveBeenCalled();
+        m.stop();
+      });
+
+      it('without WebDriverAgent or HID the screen size is unknown, as before', async () => {
+        await setMode('auto');
+        const m = managerWith(makeHid(new HidSetupError('no tunnel', 'NO_TUNNEL')));
+        await expect(m.wdaWindowSize(UDID)).rejects.toThrow(/not running/);
+        expect(await m.hidTouchReady(UDID)).toBe(false);
+        m.stop();
+      });
+
+      it('swaps in the pinned Xcode 27 image once when the digitizer service is missing', async () => {
+        await setMode('hid');
+        const s = makeSession();
+        const hid = makeHid(s);
+        hid.session
+          .mockRejectedValueOnce(new HidSetupError('the device does not offer com.apple.coredevice.hid.indigo', 'SERVICE_MISSING'))
+          .mockResolvedValueOnce(s);
+        const m = managerWith(hid);
+        await m.launchWda(UDID);
+        await m.wdaTap(UDID, 187.5, 406);
+        expect(client.unmountDeveloperImage).toHaveBeenCalledWith(UDID);
+        expect(client.mountDeveloperImageAt).toHaveBeenCalledWith(UDID, '/tmp/pinned/ddi-27B52/Restore', expect.anything());
+        expect(tunnel.refresh).toHaveBeenCalledWith(UDID);
+        expect(s.tap).toHaveBeenCalledWith(0.5, 0.5);
+        m.stop();
+      });
+
+      it('does not loop swapping images, and remembers a failure for a while', async () => {
+        await setMode('hid');
+        const hid = makeHid(new HidSetupError('the device does not offer com.apple.coredevice.hid.indigo', 'SERVICE_MISSING'));
+        const m = managerWith(hid);
+        await expect(m.wdaTap(UDID, 1, 1)).rejects.toThrow(/hid\.indigo/);
+        expect(client.mountDeveloperImageAt).toHaveBeenCalledTimes(1);
+        expect(hid.session).toHaveBeenCalledTimes(2);
+        await expect(m.wdaTap(UDID, 1, 1)).rejects.toThrow(/hid\.indigo/);
+        expect(hid.session).toHaveBeenCalledTimes(2);
+        expect(client.mountDeveloperImageAt).toHaveBeenCalledTimes(1);
+        m.stop();
+      });
+
+      it('says so when go-ios keeps the old image mounted', async () => {
+        await setMode('hid');
+        client.mountDeveloperImageAt.mockResolvedValue('already-mounted');
+        const m = managerWith(makeHid(new HidSetupError('missing', 'SERVICE_MISSING')));
+        await expect(m.wdaTap(UDID, 1, 1)).rejects.toThrow(/could not be replaced/);
         m.stop();
       });
 
       it('keeps typing on WebDriverAgent whatever the mode', async () => {
         await setMode('auto');
         wda.typeText = vi.fn().mockResolvedValue(undefined);
-        const m = managerWith(makeHid(true));
+        const m = managerWith(makeHid(makeSession()));
         await m.launchWda(UDID);
         await m.wdaTypeText(UDID, 'hi');
         expect(wda.typeText).toHaveBeenCalledWith('hi');
         m.stop();
       });
 
-      it('the shipped placeholder keeps auto on WebDriverAgent', async () => {
-        await setMode('auto');
-        await mgr.launchWda(UDID);
-        await mgr.wdaTap(UDID, 5, 6);
-        expect(wda.tap).toHaveBeenCalledWith(5, 6);
+      it('closes the HID helpers on stop', () => {
+        const hid = makeHid(makeSession());
+        managerWith(hid).stop();
+        expect(hid.closeAll).toHaveBeenCalled();
+      });
+
+      it('mounts the pinned image, not go-ios\'s pick, on a fresh iOS 27 phone', async () => {
+        const m = managerWith(makeHid(makeSession()));
+        await m.prepareDevice(UDID);
+        expect(ensurePinned).toHaveBeenCalledWith('/tmp/pinned');
+        expect(client.mountDeveloperImageAt).toHaveBeenCalledWith(UDID, '/tmp/pinned/ddi-27B52/Restore', expect.anything());
+        expect(client.mountDeveloperImage).not.toHaveBeenCalled();
+        m.stop();
       });
     });
 

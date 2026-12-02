@@ -366,6 +366,21 @@ export class GoIosClient {
   }
 
   /**
+   * Mount the personalized developer image whose `Restore` directory is at
+   * `restoreDir`. go-ios v1.3.2 does nothing (exit 0, one warning) when any
+   * image is mounted already (imagemounter.MountImage), so that comes back as
+   * `already-mounted`: unmount first to replace an image.
+   */
+  async mountDeveloperImageAt(udid: string, restoreDir: string, signal?: AbortSignal): Promise<'mounted' | 'already-mounted'> {
+    const result = await this.run(['image', 'mount', `--path=${restoreDir}`], { udid, timeoutMs: 5 * 60_000, signal });
+    return result.logs.some((l) => /already a developer image mounted/i.test(l.msg)) ? 'already-mounted' : 'mounted';
+  }
+
+  async unmountDeveloperImage(udid: string): Promise<void> {
+    await this.run(['image', 'unmount'], { udid, timeoutMs: 60_000 });
+  }
+
+  /**
    * Signatures (hex) of the mounted developer images; empty when none is.
    * go-ios v1.3.2 prints nothing on stdout for `image list`: the result is
    * only in its log lines, `"msg":"none"` or one `"msg":"image signature"`

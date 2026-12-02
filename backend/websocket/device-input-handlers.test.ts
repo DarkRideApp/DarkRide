@@ -226,6 +226,7 @@ describe('device-stream-started', () => {
     const ios: any = {
       isOnline: () => true, fastStreamEnabled: () => false,
       wdaStatus: async () => ({ running: true }),
+      hidTouchReady: async () => false,
       launchWda: async () => {},
       wdaScreenshot: async () => ({ image: null }),
       screenshotWithFallback: async () => ({ image: null }),
@@ -259,6 +260,7 @@ describe('device-stream-started', () => {
     const ios: any = {
       isOnline: () => true, fastStreamEnabled: () => false,
       wdaStatus: async () => ({ running: false }),
+      hidTouchReady: async () => false,
       launchWda: vi.fn(async () => ({ success: true })),
       wdaWindowSize: vi.fn(async () => ({ width: 393, height: 852 })),
       wdaTap: vi.fn(async () => ({ success: true })),
@@ -296,6 +298,7 @@ describe('device-stream-started', () => {
     const ios: any = {
       isOnline: () => true, fastStreamEnabled: () => false,
       wdaStatus: async () => ({ running: false }),
+      hidTouchReady: async () => false,
       launchWda: async () => { throw new Error('still starting'); },
       wdaWindowSize: vi.fn(async () => { if (!up) throw new Error('not running'); return { width: 393, height: 852 }; }),
       wdaTap: vi.fn(async () => ({ success: true })),
@@ -338,6 +341,7 @@ describe('device-stream-started', () => {
     const ios: any = {
       isOnline: () => true, fastStreamEnabled: () => false,
       wdaStatus: async () => ({ running: false }),
+      hidTouchReady: async () => false,
       launchWda: async () => { throw new Error('not installed'); },
       wdaWindowSize: async () => { throw new Error('not running'); },
       screenshotWithFallback: vi.fn(async () => { throw new Error('Developer Mode is off'); }),
@@ -370,6 +374,7 @@ describe('device-stream-started', () => {
     const ios: any = {
       isOnline: () => true, fastStreamEnabled: () => false,
       wdaStatus: async () => ({ running: false }),
+      hidTouchReady: async () => false,
       launchWda: async () => { throw new Error('not installed'); },
       wdaWindowSize: async () => { throw new Error('not running'); },
       // fail 9 times, succeed once, repeat
@@ -397,6 +402,7 @@ describe('device-stream-started', () => {
       const ios: any = {
         isOnline: () => true,
         wdaStatus: async () => ({ running: false }),
+        hidTouchReady: async () => false,
         launchWda: async () => { throw new Error('not installed'); },
         wdaWindowSize: async () => { throw new Error('not running'); },
         screenshotWithFallback: vi.fn(async () => ({ image: 'UE9MTA==', format: 'png' })),
@@ -489,12 +495,35 @@ describe('device-stream-started', () => {
     });
   });
 
+  it('iOS live view with touch over HID skips the WebDriverAgent wait and reports the HID touch size', async () => {
+    vi.useFakeTimers();
+    clearWebsocketHandlers();
+    const ios: any = {
+      isOnline: () => true, fastStreamEnabled: () => false,
+      wdaStatus: async () => ({ running: false }),
+      hidTouchReady: vi.fn(async () => true),
+      launchWda: vi.fn(async () => { throw new Error('not installed'); }),
+      // With HID and no WebDriverAgent the manager reports screenshot pixels.
+      wdaWindowSize: vi.fn(async () => ({ width: 1125, height: 2436 })),
+      screenshotWithFallback: async () => ({ image: null }),
+    };
+    fakeDm.getDeviceStatus = async () => ({ platform: 'ios' });
+    registerLiveStreamEndpoints(fakeDm, ios);
+    const ws = fakeWs();
+    await handler('device-stream-start')({ deviceId: 'ios-hid', viewerId: 'v1' }, ws);
+    expect(ios.launchWda).not.toHaveBeenCalled();
+    expect(ws.ofType('device-stream-started')[0]).toMatchObject({ screenWidth: 1125, screenHeight: 2436 });
+    ws.emit('close');
+    vi.clearAllTimers();
+  });
+
   it('iOS streams report no screen size when WebDriverAgent is not running (read-only view)', async () => {
     vi.useFakeTimers();
     clearWebsocketHandlers();
     const ios: any = {
       isOnline: () => true, fastStreamEnabled: () => false,
       wdaStatus: async () => ({ running: false }),
+      hidTouchReady: async () => false,
       launchWda: async () => { throw new Error('not installed'); },
       wdaWindowSize: vi.fn(async () => { throw new Error('WebDriverAgent is not running'); }),
       screenshotWithFallback: async () => ({ image: null }),

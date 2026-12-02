@@ -7,14 +7,11 @@ export interface TouchBackend {
   pressButton(name: string): Promise<void>;
 }
 
-/** A touch backend that can say whether it can drive a given device right now. */
-export interface ProbedTouchBackend extends TouchBackend {
-  isAvailable(udid: string): Promise<boolean>;
-}
-
 /**
- * `wda`: always WebDriverAgent (today's behaviour). `hid`: only the HID backend, failing when it
- * cannot run. `auto`: HID when it is available for the device, otherwise WebDriverAgent.
+ * The `ios_touch_backend` setting. `wda`: always WebDriverAgent (the default). `hid`: only touch
+ * over HID (iOS 27+, see hid-client.ts), failing with the reason when it cannot run. `auto`: HID
+ * when it works for the device, otherwise WebDriverAgent. Typing and the UI tree always need
+ * WebDriverAgent.
  */
 export type TouchMode = 'wda' | 'hid' | 'auto';
 

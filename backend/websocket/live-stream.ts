@@ -2126,7 +2126,9 @@ export function registerLiveStreamEndpoints(deviceManager: DeviceManager, iosDev
    * The screen size, in points, that iOS viewers should scale their clicks
    * into. WebDriverAgent taps in points while frames are pixel screenshots
    * (2x or 3x on Retina), so reporting the pixel size would make every tap
-   * miss. 0x0 when WebDriverAgent is not up: the view is read-only then.
+   * miss. With touch over HID and no WebDriverAgent it is the screenshot's
+   * pixel size, which is what HID taps are then normalized by. 0x0 when
+   * neither can take touches: the view is read-only then.
    */
   const iosPointSize = async (deviceId: string): Promise<{ width: number; height: number }> => {
     try {
@@ -2163,7 +2165,8 @@ export function registerLiveStreamEndpoints(deviceManager: DeviceManager, iosDev
       // a signing identity to install) the view still works read-only from the
       // native screenshot service, so a failed launch is not fatal.
       const wdaStatus = await iosDeviceManager.wdaStatus(deviceId);
-      if (!wdaStatus.running) {
+      // With touch over HID (iOS 27+) the view needs no WebDriverAgent at all.
+      if (!wdaStatus.running && !(await iosDeviceManager.hidTouchReady(deviceId))) {
         try {
           await iosDeviceManager.launchWda(deviceId, { waitMs: IOS_VIEW_WDA_WAIT_MS });
         } catch (err: any) {
@@ -2330,7 +2333,9 @@ export function registerLiveStreamEndpoints(deviceManager: DeviceManager, iosDev
       stopIosStream(deviceId);
       if (iosDeviceManager) {
         try {
-          await iosDeviceManager.launchWda(deviceId, { waitMs: IOS_VIEW_WDA_WAIT_MS });
+          if (!(await iosDeviceManager.hidTouchReady(deviceId))) {
+            await iosDeviceManager.launchWda(deviceId, { waitMs: IOS_VIEW_WDA_WAIT_MS });
+          }
         } catch (err: any) {
           // Not fatal: the view carries on read-only from native screenshots.
           log(`WebDriverAgent unavailable on restart for ${deviceId}: ${err.message}`);

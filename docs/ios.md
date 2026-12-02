@@ -10,17 +10,20 @@ Mac, no Xcode and no Apple Developer account for everything in the **Works witho
 |---|---|---|
 | Discovery, pairing, device details, battery | yes | yes |
 | Screenshots | yes (developer image mounted) | yes, faster |
-| Live view (read-only) | yes | yes, with touch input |
+| Live view | read-only; with touch on iOS 27+ ([touch over HID](#touch-without-webdriveragent-ios-27)) | yes, with touch input |
 | Launch / stop apps, app list, app info | yes (developer image mounted) | yes |
 | Process list, crash reports | yes | yes |
 | Device log (syslog panel) | yes | yes |
 | Reboot / shut down | yes | yes |
 | HTTPS capture (WireGuard + mitmproxy) | yes, manual QR setup | yes |
-| Tap, swipe, type, long-press, UI tree, selectors, `device.click(...)` | no | yes |
+| Tap, swipe, long-press, hardware buttons | iOS 27+ only, with [touch over HID](#touch-without-webdriveragent-ios-27) | yes |
+| Typing, UI tree, selectors, `device.click(...)` | no | yes |
 | Frida, shell, root | no | no |
 
 `device.startApp`, `stopApp`, `getAppInfo`, `screenshot` and `deviceInfo` work in automations without
-WebDriverAgent. Anything that reads or touches the screen (`click`, `setText`, `getDOM`, `exists`, …) needs it.
+WebDriverAgent. Anything that reads the screen's UI tree or types (`click`, `setText`, `getDOM`, `exists`, …)
+needs it. On iOS 27 and later, coordinate touches (`tapAt`, `swipe`, `scroll`, `pressKey`) can go over HID
+instead.
 
 ## Compared with Android
 
@@ -35,9 +38,9 @@ and running on the device (see [WebDriverAgent](#webdriveragent-ui-automation)).
 | | Emulators | ✅ | ❌ | ❌ |
 | | Root | ✅ on rooted devices | ❌ | ❌ |
 | **Live view** | Screen | ✅ H.264 video (scrcpy), up to 30 fps | ⚠️ ~1 fps from screenshots; ~2 fps with the [opt-in stream](#faster-live-view-opt-in) | ⚠️ screenshot polling, up to ~5 fps, or the opt-in stream |
-| | Touch, swipe, long-press | ✅ multi-touch | ❌ view only | ✅ single touch |
+| | Touch, swipe, long-press | ✅ multi-touch | ⚠️ iOS 27+: single touch over HID, opt-in; older: view only | ✅ single touch |
 | | Keyboard and text | ✅ | ❌ | ✅ typing |
-| | Hardware buttons | ✅ back, home, recents, power, volume | ❌ | ⚠️ home and volume |
+| | Hardware buttons | ✅ back, home, recents, power, volume | ⚠️ iOS 27+ over HID: home, volume, lock (sleep/wake) | ⚠️ home and volume |
 | | Clipboard sync, scroll wheel | ✅ | ❌ | ❌ |
 | **Device** | Reboot, shut down | ✅ | ✅ | ✅ |
 | | Sleep / lock | ✅ | ❌ | ✅ locks the screen |
@@ -50,9 +53,10 @@ and running on the device (see [WebDriverAgent](#webdriveragent-ui-automation)).
 | | Process list, crash reports | ✅ | ✅ | ✅ |
 | | Device log | ✅ logcat | ✅ os_trace | ✅ |
 | **Automation** | `startApp`, `stopApp`, `getAppInfo`, `deviceInfo`, `screenshot` | ✅ | ✅ | ✅ |
-| | `click`, `longClick`, `setText`, `tapAt`, `swipe`, `scroll` | ✅ | ❌ | ✅ |
+| | `tapAt`, `swipe`, `scroll` | ✅ | ⚠️ iOS 27+ over HID | ✅ |
+| | `click`, `longClick`, `setText` (by selector) | ✅ | ❌ | ✅ |
 | | `getDOM`, `exists`, `waitFor`, `getText`, selectors | ✅ uiautomator2, fast | ❌ | ⚠️ accessibility tree; a read takes 1–10 s, longer right after an app changes |
-| | `pressKey` | ✅ any key | ❌ | ⚠️ home, volumeup, volumedown |
+| | `pressKey` | ✅ any key | ⚠️ iOS 27+ over HID: home, volumeup, volumedown, lock | ⚠️ home, volumeup, volumedown |
 | | `setText` | ✅ replaces the text | ❌ | ⚠️ appends to the field |
 | | `getWebViewInfo` | ✅ | ❌ | ❌ |
 | | Popup rules | ✅ | ❌ | ✅ |
@@ -184,6 +188,40 @@ background: the live view is read-only until then, and UI calls in a script fail
 use `POST /v1/device/wda/launch/:udid`, `…/wda/stop/:udid` and `GET …/wda/status/:udid`. WebDriverAgent listens
 on a local port in `9400–9499`.
 
+## Touch without WebDriverAgent (iOS 27+)
+
+From iOS 27, the developer services include CoreDevice's HID services, which Xcode's device remote control
+uses. DarkRide can send taps, swipes, long presses and hardware buttons through them, with **no
+WebDriverAgent and no Apple account**. It needs:
+
+- **iOS 27 or later.** Older versions do not offer the service.
+- **Xcode 27's developer disk image.** go-ios mounts an older image that lacks the HID services. On iOS 27
+  and later DarkRide mounts Xcode 27's image instead (build 27B52). It downloads the image from a public
+  mirror, pinned by commit, and checks each file's sha256. If a device already has the old image mounted,
+  DarkRide unmounts it and mounts the new one the first time touch is needed. That stops a running
+  WebDriverAgent's session.
+- **The helper, `darkride-ios-hid`.** This is a small Go program in `tools/ios-hid` that holds the touch
+  session open. A session takes about 45 ms to open, and each touch after that is sent at once. Build it
+  with `npm run ios:hid:build` (needs Go; Go 1.26 is fetched automatically). Or point `IOS_HID_HELPER_PATH`
+  at a build. Once a helper release is published, DarkRide downloads it, checksum-verified, like go-ios.
+- **The `ios_touch_backend` setting** (or `IOS_TOUCH_BACKEND`):
+  - `auto` uses HID when it works for the device and WebDriverAgent otherwise.
+  - `hid` uses HID only, and reports why when it cannot.
+  - `wda`, the default, never uses HID.
+
+Typing and the UI tree still need WebDriverAgent. Without WebDriverAgent, the live view and scripts work in
+the screenshot's pixel size instead of points. Two limits:
+
+- **Portrait only.** The digitizer takes the screen's native portrait axes.
+- **The display must be awake.** While it is asleep, touches are accepted and dropped. Press `lock` (it
+  toggles sleep and wake), then swipe up from the bottom edge. A phone with no passcode unlocks that way.
+
+A swipe that starts at a screen edge counts as coming in over it. A swipe up from the bottom row goes home,
+and one down from the top opens Notification Center.
+
+Tested on an iPhone 13 mini on iOS 27.2.1 with Xcode 27's image mounted, using the go-ios library this helper
+is built on: tap, edge swipe, long press, the home and lock buttons, and touch on the lock screen.
+
 ## Faster live view (opt-in)
 
 By default the live view takes one screenshot at a time. Setting `ios_fast_stream` to `true` (or
@@ -213,8 +251,12 @@ leave the phone's tunnel and certificate to you.
 | `USBMUXD_SOCKET_ADDRESS` | Reach a usbmuxd on another host. |
 | `ios_fast_stream` setting / `IOS_FAST_STREAM` | `true` for the faster live view. Off by default: see the warning under [Faster live view](#faster-live-view-opt-in). |
 | `ios_wda_bundle_id` setting / `IOS_WDA_BUNDLE_ID` | Bundle id of the installed WebDriverAgent runner, when DarkRide cannot find it by name. |
+| `ios_touch_backend` setting / `IOS_TOUCH_BACKEND` | `wda` (default), `auto` or `hid`: see [Touch without WebDriverAgent](#touch-without-webdriveragent-ios-27). |
+| `IOS_HID_HELPER_PATH` | Use this `darkride-ios-hid` build instead of the local build or download. |
 
-The go-ios release is pinned in `backend/services/ios/go-ios-binary.ts`, with its sha256.
+The go-ios release is pinned in `backend/services/ios/go-ios-binary.ts`, with its sha256. The Xcode 27
+developer image is pinned in `backend/services/ios/developer-image.ts`, and the HID helper's version in
+`backend/services/ios/hid-helper-binary.ts`.
 
 ## Troubleshooting
 
@@ -229,6 +271,9 @@ The go-ios release is pinned in `backend/services/ios/go-ios-binary.ts`, with it
 | Screenshots, launch or process list fail on iOS 17.x | The userspace tunnel needs iOS 17.4 or later. |
 | "Could not start WebDriverAgent" | It is not installed, its signature expired (free accounts: 7 days), the developer is not trusted, or the bundle id setting is wrong. |
 | "Trust the app's developer on the device" | WebDriverAgent was signed with an account the phone does not trust yet: Settings → General → VPN & Device Management. |
+| "service 'com.apple.coredevice.hid.indigo' is not available in RSD" | The mounted developer image is too old for touch over HID. DarkRide replaces it once on its own. If go-ios keeps the old one, restart the phone so nothing is mounted, then try again. |
+| "The touch-over-HID helper is not built" | Run `npm run ios:hid:build`, or set `IOS_HID_HELPER_PATH`. |
+| Taps over HID do nothing, with no error | The display is asleep. Press `lock` to wake it. |
 | Device has a passcode and UI automation stops after a day | Apple re-prompts for the passcode to keep "Enable UI Automation" on; there is no supported way to automate it. |
 
 ## Limits
