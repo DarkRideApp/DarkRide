@@ -204,9 +204,11 @@ WebDriverAgent and no Apple account**. It needs:
   DarkRide unmounts it and mounts the new one the first time touch is needed. That stops a running
   WebDriverAgent's session.
 - **The helper, `darkride-ios-hid`.** This is a small Go program in `tools/ios-hid` that holds the touch
-  session open. A session takes about 45 ms to open, and each touch after that is sent at once. Build it
-  with `npm run ios:hid:build` (needs Go; Go 1.26 is fetched automatically). Or point `IOS_HID_HELPER_PATH`
-  at a build. Once a helper release is published, DarkRide downloads it, checksum-verified, like go-ios.
+  session open. A session takes about 0.1 to 0.7 s to open, and each touch after that is sent at once.
+  DarkRide downloads it the first time it is needed from the `ios-hid-v<version>` GitHub release, and checks
+  it against the sha256 pinned in `backend/services/ios/hid-helper-binary.ts`, as it does for go-ios. No Go
+  is needed. The build is reproducible, so `npm run ios:hid:build` (needs Go) gives the same file as the
+  release. A local build, or `IOS_HID_HELPER_PATH`, takes precedence over the download.
 - **The `ios_touch_backend` setting** (or `IOS_TOUCH_BACKEND`):
   - `auto` uses HID when it works for the device and WebDriverAgent otherwise.
   - `hid` uses HID only, and reports why when it cannot.
@@ -224,11 +226,9 @@ and one down from the top opens Notification Center.
 
 Tested on an iPhone 13 mini on iOS 27.2.1 with Xcode 27's image mounted, using the go-ios library this helper
 is built on: tap, edge swipe, long press, the home and lock buttons, and touch on the lock screen. DarkRide's
-own path has not run on a device yet: the go-ios 1.3.2 CLI mounting the image, its tunnel agent and this helper.
-`scripts/ios-device-check.ts --remount --hid` checks it.
-
-Until a helper release is published, each host that should drive touch over HID needs Go to run
-`npm run ios:hid:build` once, Linux servers included.
+own path also passed on that phone from Windows: go-ios 1.3.2 swapped in the image, then the helper drove the
+phone through go-ios's userspace tunnel. The session was ready in 0.3 s, a swipe home took 315 ms, a tap 41 ms
+and the home button 326 ms. `scripts/ios-device-check.ts --remount --hid` repeats that check.
 
 ## Faster live view (opt-in)
 
@@ -280,7 +280,7 @@ developer image is pinned in `backend/services/ios/developer-image.ts`, and the 
 | "Could not start WebDriverAgent" | It is not installed, its signature expired (free accounts: 7 days), the developer is not trusted, or the bundle id setting is wrong. |
 | "Trust the app's developer on the device" | WebDriverAgent was signed with an account the phone does not trust yet: Settings → General → VPN & Device Management. |
 | "service 'com.apple.coredevice.hid.indigo' is not available in RSD" | The mounted developer image is too old for touch over HID. DarkRide replaces it once on its own. If go-ios keeps the old one, restart the phone so nothing is mounted, then try again. |
-| "The touch-over-HID helper is not built" | Run `npm run ios:hid:build`, or set `IOS_HID_HELPER_PATH`. |
+| "No darkride-ios-hid release for …" | The host's platform has no release build, or the download failed. Run `npm run ios:hid:build`, or set `IOS_HID_HELPER_PATH`. |
 | Taps over HID do nothing, with no error | The display is asleep. Press `lock` to wake it. |
 | Device has a passcode and UI automation stops after a day | Apple re-prompts for the passcode to keep "Enable UI Automation" on; there is no supported way to automate it. |
 

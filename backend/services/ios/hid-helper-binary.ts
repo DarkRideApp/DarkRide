@@ -15,7 +15,7 @@ const { log } = createLoggers('ios-hid-binary');
 export const HID_HELPER_VERSION = '0.1.0';
 
 /** Node's platform/arch to Go's GOOS/GOARCH, for the builds the release workflow makes. */
-const GO_TARGETS: Record<string, Record<string, string>> = {
+export const GO_TARGETS: Record<string, Record<string, string>> = {
   win32: { x64: 'windows-amd64' },
   linux: { x64: 'linux-amd64', arm64: 'linux-arm64' },
   darwin: { arm64: 'darwin-arm64', x64: 'darwin-amd64' },
@@ -31,11 +31,18 @@ export function helperFileName(platform: string): string {
 
 /**
  * Release assets: `darkride-ios-hid-<goos>-<goarch>[.exe]` on the DarkRide
- * release `ios-hid-v<version>`, built by .github/workflows/ios-hid-release.yml.
- * Empty until the first release is cut; until then the helper comes from a
- * local build (`npm run ios:hid:build`) or IOS_HID_HELPER_PATH.
+ * release `ios-hid-v<version>`, built by .github/workflows/ios-hid-release.yml,
+ * with the sums from that release's SHA256SUMS. The builds are reproducible:
+ * `npm run ios:hid:build` on linux-amd64 gives the same file, byte for byte.
+ * A local build or IOS_HID_HELPER_PATH takes precedence over the download.
  */
-export const HID_HELPER_RELEASE_SHA256: Record<string, string> = {};
+export const HID_HELPER_RELEASE_SHA256: Record<string, string> = {
+  'windows-amd64': 'a68bdd68c2da559de5716dd149cfaac06b424b118a2dd56c3802368e0b370a17',
+  'linux-amd64': '3ff9e395d2e14fdd903f0355dcd372291bda1e9b9d733924f21bf82f333f7830',
+  'linux-arm64': '21d85c25825556245b6e9ab74785e04b4cfbb2a2bf1eb57e7b4ccff6165416ac',
+  'darwin-arm64': '342a04df16f0a0b4efade2c25b4d76d36cf3a37e7fb3d95c5be9f60141e722cf',
+  'darwin-amd64': 'b8b80bd6e67270d56c549bf2759dc7d3365086dadd5ea70be98ce56431c8eeda',
+};
 
 export function helperReleaseUrl(version: string, target: string, platform: string): string {
   const ext = platform === 'win32' ? '.exe' : '';
@@ -84,7 +91,7 @@ export async function resolveHidHelper(opts: HidHelperOptions = {}): Promise<str
   const expected = (opts.sha256 ?? HID_HELPER_RELEASE_SHA256)[target];
   if (!expected) {
     throw new HidSetupError(
-      `The touch-over-HID helper is not built. Run \`npm run ios:hid:build\` (needs Go), or set IOS_HID_HELPER_PATH. Expected at ${installed}.`,
+      `No darkride-ios-hid ${version} release for ${target}. Run \`npm run ios:hid:build\` (needs Go), or set IOS_HID_HELPER_PATH. Expected at ${installed}.`,
       'HELPER_MISSING',
     );
   }

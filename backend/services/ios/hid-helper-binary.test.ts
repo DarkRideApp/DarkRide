@@ -3,7 +3,7 @@ import { createHash } from 'crypto';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
-import { goTarget, helperFileName, helperInstallPath, helperReleaseUrl, resolveHidHelper, HID_HELPER_VERSION } from './hid-helper-binary';
+import { GO_TARGETS, HID_HELPER_RELEASE_SHA256, goTarget, helperFileName, helperInstallPath, helperReleaseUrl, resolveHidHelper, HID_HELPER_VERSION } from './hid-helper-binary';
 
 describe('resolveHidHelper', () => {
   let root: string;
@@ -52,5 +52,11 @@ describe('resolveHidHelper', () => {
     await expect(resolveHidHelper({ env: {}, dataRoot: root, platform: 'linux', arch: 'x64', sha256: { 'linux-amd64': sha }, fetchFn: bad as any }))
       .rejects.toThrow(/integrity check/);
     expect(fs.existsSync(out)).toBe(false);
+  });
+
+  it('pins a release hash for every build the server can download', () => {
+    const targets = Object.values(GO_TARGETS).flatMap((byArch) => Object.values(byArch)).sort();
+    expect(Object.keys(HID_HELPER_RELEASE_SHA256).sort()).toEqual(targets);
+    for (const sha of Object.values(HID_HELPER_RELEASE_SHA256)) expect(sha).toMatch(/^[0-9a-f]{64}$/);
   });
 });
