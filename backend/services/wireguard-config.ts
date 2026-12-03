@@ -290,6 +290,8 @@ export function ensureConfigs(
 
   // Check if config already exists
   if (fs.existsSync(configPath)) {
+    // Files written before 0600 was set.
+    try { fs.chmodSync(configPath, 0o600); } catch { /* not ours to change */ }
     const existing = JSON.parse(fs.readFileSync(configPath, 'utf-8'));
     const serverPublicKey = derivePublicKey(existing.server_key);
     return {
@@ -311,7 +313,8 @@ export function ensureConfigs(
     serverKeyPair.privateKey,
     clientKeyPair.privateKey,
   );
-  fs.writeFileSync(configPath, serverConfig, 'utf-8');
+  // Holds both private keys: readable by this user only (ignored on Windows).
+  fs.writeFileSync(configPath, serverConfig, { encoding: 'utf-8', mode: 0o600 });
 
   log(`Generated WireGuard config for device ${deviceId} at ${configPath}`);
 

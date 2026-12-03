@@ -880,7 +880,7 @@ export function DeviceView() {
             {isIos && tab === 'details' && sidebarCard}
             {isIos && tab !== 'capture' && (
               <div style={{ marginTop: 4 }}>
-                <IosCaptureSetup deviceId={device.id} />
+                <IosCaptureSetup key={device.id} deviceId={device.id} />
               </div>
             )}
             {isIos && tab !== 'capture' && syslogPanel}

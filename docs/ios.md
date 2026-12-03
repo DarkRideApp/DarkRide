@@ -294,22 +294,28 @@ Requirements and limits:
 - The address is this machine's LAN address. Set `ios_capture_host` to use another. If it changes, the card
   says so: send the profile again.
 - While set up, the phone's internet goes through DarkRide all the time. If DarkRide is down, the phone is
-  offline until it is back. **Turn off** on the card stops the tunnel and removes the profile; if iOS
-  refuses, remove it by hand under Settings → General → VPN & Device Management.
+  offline until it is back. **Turn off** on the card removes the profile, then stops the tunnel. A
+  profile that was sent but never installed has nothing to remove. If iOS refuses the removal, the tunnel
+  stays up: remove the profile by hand under Settings → General → VPN & Device Management, or use
+  **Turn off anyway**, which leaves the phone with no internet until the profile is gone.
 - DarkRide cannot read whether the certificate is trusted. If a capture shows HTTPS requests failing their
   TLS handshake, it is still off.
 - The tunnel carries IPv4 only (`AllowedIPs = 0.0.0.0/0`, as with the QR code). On a network with IPv6, an app
   that connects over IPv6 bypasses the capture.
 - The card shows what the phone reported up to a minute ago, and asks it again after each button.
 - Apps that pin their certificates still cannot be decrypted (no Frida on iOS).
-- The profile contains the tunnel's private key. Sending and downloading it need the `core.traffic:manage`
-  permission, and the file DarkRide writes for the push is deleted straight after.
+- The profile contains the tunnel's private key, as does the QR code. Sending or downloading the profile
+  and showing the QR code all need the `core.traffic:manage` permission. The key is kept in
+  `data/wireguard/<device>.json`, readable by DarkRide's user only on Linux and macOS. The file written
+  for the push is deleted straight after, and any left by a crash are deleted when the server starts.
+- Two phones can be set up at once; each push waits for the one before it.
 
 ### By QR code
 
 The card's **Set up with a QR code instead** keeps the old route: scan the WireGuard QR code in the
 WireGuard app, then install and trust the mitmproxy certificate from mitm.it. That tunnel is not on
-demand: switch it on for each capture.
+demand: switch it on for each capture. It points at the shared port, so it works only while always-on
+capture is off for the phone; the card hides it once the profile has been sent.
 
 ## Configuration
 

@@ -5,7 +5,7 @@ import { IosCaptureSetup, tunnelUp, type IosCaptureStatus } from './IosCaptureSe
 
 const status = (over: Partial<IosCaptureStatus> = {}): IosCaptureStatus => ({
   enabled: false, port: null, endpoint: null, currentEndpoint: '192.168.1.10:51821', endpointChanged: false,
-  pushedAt: null, profileInstalled: false, wireguardAppInstalled: false, passthroughRunning: false,
+  pushedAt: null, connectedAt: null, profileInstalled: false, wireguardAppInstalled: false, passthroughRunning: false,
   capturing: false, lastTrafficAt: null, certificateName: 'mitmproxy', checkedAt: null, ...over,
 });
 
@@ -106,6 +106,40 @@ describe('IosCaptureSetup', () => {
     await waitFor(() => screen.getByTestId('ios-capture-qr-toggle'));
     fireEvent.click(screen.getByTestId('ios-capture-qr-toggle'));
     expect(screen.getByTestId('wireguard-setup')).toBeInTheDocument();
+  });
+  // Review: step 5 is one-time but un-ticked when the phone went quiet; a QR-code capture ticked 5 and 6 on a phone not set up.
+  it('keeps "Open WireGuard once" done after traffic goes quiet, and ignores traffic before setup', async () => {
+    renderWith({ 'GET ': status({ enabled: true, port: 51821, endpoint: 'h:51821', profileInstalled: true, connectedAt: '2026-12-01T10:00:00Z', lastTrafficAt: '2026-12-01T10:00:00Z' }) });
+    await waitFor(() => expect(stepState(5)).toBe('done'));
+    expect(stepState(6)).toBe('todo');
+  });
+
+  it('does not tick the tunnel for a phone that is not set up', async () => {
+    renderWith({ 'GET ': status({ lastTrafficAt: new Date().toISOString() }) });
+    await waitFor(() => screen.getByTestId('ios-capture-step-6'));
+    expect(stepState(5)).toBe('todo');
+    expect(stepState(6)).toBe('todo');
+  });
+
+  // Review: the QR tunnel points at the shared port, which a set-up phone's captures no longer use.
+  it('hides the QR code route once always-on capture is set up', async () => {
+    renderWith({ 'GET ': status({ enabled: true, port: 51821, endpoint: 'h:51821' }) });
+    await waitFor(() => screen.getByTestId('ios-capture-qr-off'));
+    expect(screen.queryByTestId('ios-capture-qr-toggle')).toBeNull();
+  });
+
+  // Review: a slow phone check made every 5 s poll start another request.
+  it('skips a poll while the previous request is still waiting', async () => {
+    vi.useFakeTimers();
+    try {
+      const send = vi.fn(() => new Promise(() => {})); // the server never answers
+      const ws = { connected: true, serverReady: true, startupMessage: '', sendMessage: vi.fn(), sendRestApi: send, subscribe: vi.fn(() => () => {}) } as any;
+      render(<WebSocketContext.Provider value={ws}><IosCaptureSetup deviceId="IPHONE1" /></WebSocketContext.Provider>);
+      await vi.advanceTimersByTimeAsync(16_000);
+      expect(send).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 

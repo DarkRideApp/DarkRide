@@ -316,6 +316,36 @@ describe('MitmproxyManager', () => {
       expect(manager.isPassthroughRunning('iphone')).toBe(true);
     });
 
+    // Review: stopCapture waited for the new pass-through's READY (up to 30 s), holding the session busy.
+    it('finishes stopping a capture without waiting for the pass-through to be ready', async () => {
+      await manager.enablePassthrough('iphone', 51821);
+      await manager.startCapture('iphone');
+      spawnMock.mockImplementationOnce(() => {
+        const c = createMockChild() as any;
+        c.stdout.emit = vi.fn(); // never READY
+        return c;
+      });
+      const stopped = manager.stopCapture('iphone').then(() => 'stopped');
+      const late = new Promise((r) => setTimeout(() => r('still waiting'), 200));
+      expect(await Promise.race([stopped, late])).toBe('stopped');
+      expect(manager.isPassthroughRunning('iphone')).toBe(true);
+    });
+
+    // Review: after SIGKILL the next mitmdump was spawned at once, before the old one had freed the UDP port.
+    it('waits for a killed pass-through to exit before recording binds its port', async () => {
+      await manager.enablePassthrough('iphone', 51821);
+      const old = mockChildren[0] as any;
+      old.kill = vi.fn((sig: string) => {
+        if (sig === 'SIGKILL') setTimeout(() => old.emit('exit', null, 'SIGKILL'), 300);
+      });
+      const started = Date.now();
+      await manager.startCapture('iphone');
+      const exitedAt = Date.now() - started;
+      expect(old.kill).toHaveBeenCalledWith('SIGKILL');
+      expect(exitedAt).toBeGreaterThanOrEqual(3250);
+      expect(spawnMock).toHaveBeenCalledTimes(2);
+    }, 10_000);
+
     it('goes back to pass-through when recording fails to start', async () => {
       await manager.enablePassthrough('iphone', 51821);
       mockEnsureConfigs.mockImplementationOnce(() => { throw new Error('config broke'); });

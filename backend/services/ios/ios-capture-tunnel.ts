@@ -48,6 +48,8 @@ interface TunnelRecord {
   /** host:port baked into the pushed profile. */
   endpoint: string;
   pushedAt: string;
+  /** When the phone's tunnel first carried traffic after the push: WireGuard has taken it over. */
+  connectedAt?: string;
 }
 
 /** What the service needs from the phone (IosDeviceManager provides it). */
@@ -90,6 +92,8 @@ export interface CaptureTunnelStatus {
   /** The machine's address changed since the push: the phone's tunnel points at the old one. Push again. */
   endpointChanged: boolean;
   pushedAt: string | null;
+  /** When the tunnel first carried traffic after the push (ISO), or null: the one-time "open WireGuard" step is done. */
+  connectedAt: string | null;
   /** The profile is installed on the phone (null: could not ask the phone). */
   profileInstalled: boolean | null;
   /** The WireGuard app is installed (null: could not ask the phone). */
@@ -134,9 +138,15 @@ export function tunnelWgQuickConfig(k: { clientPrivateKey: string; serverPublicK
   ].join('\n');
 }
 
+interface PhoneCheck { at: number; profileInstalled: boolean | null; wireguardAppInstalled: boolean | null }
+
 export class IosCaptureTunnel {
   private readonly now: () => Date;
-  private phoneChecks = new Map<string, { at: number; profileInstalled: boolean | null; wireguardAppInstalled: boolean | null }>();
+  private phoneChecks = new Map<string, PhoneCheck>();
+  /** Checks still running, shared by every caller: a hung go-ios is never started twice for one phone. */
+  private pendingChecks = new Map<string, Promise<PhoneCheck>>();
+  /** enable/disable run one at a time: each reads the records, awaits the phone, then writes them. */
+  private queue: Promise<unknown> = Promise.resolve();
 
   constructor(
     private readonly db: AppDatabase,
@@ -145,6 +155,30 @@ export class IosCaptureTunnel {
     private readonly deps: CaptureTunnelDeps,
   ) {
     this.now = deps.now ?? (() => new Date());
+  }
+
+  /** Bumped whenever the phone changes, so a check already running does not cache a stale answer. */
+  private checkGen = 0;
+
+  private forgetPhone(udid: string): void {
+    this.checkGen++;
+    this.phoneChecks.delete(udid);
+    this.pendingChecks.delete(udid);
+  }
+
+  private serial<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.queue.then(fn, fn);
+    this.queue = run.catch(() => {});
+    return run;
+  }
+
+  /** Delete a profile file; a failure is logged, never thrown (the push already happened or already failed). */
+  private removeFile(file: string): void {
+    try {
+      fs.rmSync(file, { force: true });
+    } catch (err: any) {
+      error(`Could not delete the pushed profile ${file}: ${err?.message ?? err}`);
+    }
   }
 
   private records(): Record<string, TunnelRecord> {
@@ -183,6 +217,12 @@ export class IosCaptureTunnel {
 
   /** Start the pass-through for every phone set up before the server restarted. */
   async restore(): Promise<void> {
+    // A push cut short by a crash can leave a profile (and its private key) behind.
+    try {
+      for (const f of fs.readdirSync(this.deps.scratchDir)) {
+        if (f.endsWith('.mobileconfig')) this.removeFile(path.join(this.deps.scratchDir, f));
+      }
+    } catch { /* no scratch dir yet */ }
     const records = Object.entries(this.records());
     // Every port first: a capture that starts while an earlier phone is still
     // coming up must already land on its own phone's port.
@@ -215,15 +255,19 @@ export class IosCaptureTunnel {
    * Set the phone up (or push again): its port, the pass-through, and the
    * profile sent to the phone, waiting in Settings for Install.
    */
-  async enable(udid: string): Promise<{ port: number; endpoint: string; profileIdentifier: string }> {
+  enable(udid: string): Promise<{ port: number; endpoint: string; profileIdentifier: string }> {
+    return this.serial(() => this.enableNow(udid));
+  }
+
+  private async enableNow(udid: string): Promise<{ port: number; endpoint: string; profileIdentifier: string }> {
     const records = this.records();
     const wasEnabled = !!records[udid];
     const port = this.portFor(udid, records);
     const endpoint = `${this.host()}:${port}`;
-    // The pass-through first: it is also what creates mitmproxy's CA on a fresh install.
-    await this.proxy.enablePassthrough(udid, port);
     const file = path.join(this.deps.scratchDir, `${captureProfileIdentifier(udid)}.mobileconfig`);
     try {
+      // The pass-through first: it is also what creates mitmproxy's CA on a fresh install.
+      await this.proxy.enablePassthrough(udid, port);
       const xml = this.build(udid, port, endpoint);
       fs.mkdirSync(this.deps.scratchDir, { recursive: true, mode: 0o700 });
       fs.writeFileSync(file, xml, { mode: 0o600 });
@@ -233,9 +277,9 @@ export class IosCaptureTunnel {
       if (!wasEnabled) await this.proxy.disablePassthrough(udid).catch(() => {});
       throw err;
     } finally {
-      fs.rmSync(file, { force: true });
+      this.removeFile(file);
     }
-    this.phoneChecks.delete(udid);
+    this.forgetPhone(udid);
     records[udid] = { port, endpoint, pushedAt: this.now().toISOString() };
     this.save(records);
     log(`Capture profile sent to ${udid} (tunnel to ${endpoint}); waiting for Install on the phone`);
@@ -249,11 +293,19 @@ export class IosCaptureTunnel {
    * internet. Remove the profile by hand (Settings > General > VPN & Device
    * Management) and call again, or pass `force`.
    */
-  async disable(udid: string, opts: { force?: boolean } = {}): Promise<{ disabled: boolean; profileRemoved: boolean; detail?: string }> {
+  disable(udid: string, opts: { force?: boolean } = {}): Promise<{ disabled: boolean; profileRemoved: boolean; detail?: string }> {
+    return this.serial(() => this.disableNow(udid, opts));
+  }
+
+  private async disableNow(udid: string, opts: { force?: boolean }): Promise<{ disabled: boolean; profileRemoved: boolean; detail?: string }> {
     let profileRemoved = false;
     let detail: string | undefined;
+    const id = captureProfileIdentifier(udid);
     try {
-      await this.device.removeProfile(udid, captureProfileIdentifier(udid));
+      // Sent but never installed (or removed by hand): nothing to take off, and
+      // RemoveProfile would fail on it. If the phone cannot be asked, try anyway.
+      const installed = await this.device.listProfiles(udid).then((ps) => ps.some((p) => p.Identifier === id), () => true);
+      if (installed) await this.device.removeProfile(udid, id);
       profileRemoved = true;
     } catch (err: any) {
       detail = String(err?.message ?? err);
@@ -263,15 +315,26 @@ export class IosCaptureTunnel {
     const records = this.records();
     delete records[udid];
     this.save(records);
-    this.phoneChecks.delete(udid);
+    this.forgetPhone(udid);
     return { disabled: true, profileRemoved, ...(detail ? { detail } : {}) };
   }
 
   /** Ask the phone which steps are done, or reuse the last answer for PHONE_CHECK_TTL_MS. */
-  private async phoneCheck(udid: string, force: boolean) {
+  private phoneCheck(udid: string, force: boolean): Promise<PhoneCheck> {
     const cached = this.phoneChecks.get(udid);
-    if (!force && cached && this.now().getTime() - cached.at < PHONE_CHECK_TTL_MS) return cached;
+    if (!force && cached && this.now().getTime() - cached.at < PHONE_CHECK_TTL_MS) return Promise.resolve(cached);
+    const pending = this.pendingChecks.get(udid);
+    if (pending) return pending;
+    const run: Promise<PhoneCheck> = this.askPhone(udid).finally(() => {
+      if (this.pendingChecks.get(udid) === run) this.pendingChecks.delete(udid);
+    });
+    this.pendingChecks.set(udid, run);
+    return run;
+  }
+
+  private async askPhone(udid: string): Promise<PhoneCheck> {
     const id = captureProfileIdentifier(udid);
+    const gen = this.checkGen;
     const [profiles, apps] = await Promise.all([
       this.device.listProfiles(udid).catch(() => null),
       this.device.userAppIds(udid).catch(() => null),
@@ -281,17 +344,22 @@ export class IosCaptureTunnel {
       profileInstalled: profiles ? profiles.some((p) => p.Identifier === id) : null,
       wireguardAppInstalled: apps ? apps.includes(WIREGUARD_APP_ID) : null,
     };
-    this.phoneChecks.set(udid, check);
+    if (gen === this.checkGen) this.phoneChecks.set(udid, check);
     return check;
   }
 
   /** Setup state. `refresh` asks the phone now instead of reusing an answer under a minute old. */
   async status(udid: string, opts: { refresh?: boolean } = {}): Promise<CaptureTunnelStatus> {
-    const r = this.records()[udid];
-    const currentEndpoint = `${this.host()}:${r?.port ?? this.portFor(udid, this.records())}`;
+    const records = this.records();
+    const r = records[udid];
+    let nextPort: number | null = null;
+    try { nextPort = this.portFor(udid, records); } catch { /* every port taken: enable says so */ }
+    const currentEndpoint = `${this.host()}:${r?.port ?? nextPort ?? '-'}`;
     const check = await this.phoneCheck(udid, !!opts.refresh);
     const caPem = this.deps.caPem();
-    const last = this.proxy.lastClientActivity(udid);
+    // Traffic only counts for a set-up phone (a QR-code capture also reports connections).
+    const last = r ? this.proxy.lastClientActivity(udid) : undefined;
+    if (r && last && !r.connectedAt && last >= Date.parse(r.pushedAt)) this.markConnected(udid, last);
     return {
       enabled: !!r,
       port: r?.port ?? null,
@@ -299,6 +367,7 @@ export class IosCaptureTunnel {
       currentEndpoint,
       endpointChanged: !!r && r.endpoint !== currentEndpoint,
       pushedAt: r?.pushedAt ?? null,
+      connectedAt: r?.connectedAt ?? (r && last && last >= Date.parse(r.pushedAt) ? new Date(last).toISOString() : null),
       profileInstalled: check.profileInstalled,
       wireguardAppInstalled: check.wireguardAppInstalled,
       passthroughRunning: this.proxy.isPassthroughRunning(udid),
@@ -307,5 +376,15 @@ export class IosCaptureTunnel {
       certificateName: caPem ? certificateCommonName(caPem) : null,
       checkedAt: new Date(check.at).toISOString(),
     };
+  }
+
+  /** Record the first traffic after a push, unless a push or removal is running (it rewrites the records). */
+  private markConnected(udid: string, at: number): void {
+    void this.serial(async () => {
+      const records = this.records();
+      if (!records[udid] || records[udid].connectedAt) return;
+      records[udid].connectedAt = new Date(at).toISOString();
+      this.save(records);
+    });
   }
 }

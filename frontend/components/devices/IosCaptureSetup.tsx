@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { useWebSocket } from '@darkrideapp/plugin-sdk/react';
 import { WireGuardSetup } from './WireGuardSetup';
 
@@ -10,6 +10,7 @@ export interface IosCaptureStatus {
   currentEndpoint: string;
   endpointChanged: boolean;
   pushedAt: string | null;
+  connectedAt: string | null;
   profileInstalled: boolean | null;
   wireguardAppInstalled: boolean | null;
   passthroughRunning: boolean;
@@ -73,9 +74,13 @@ export function IosCaptureSetup({ deviceId }: { deviceId: string }) {
   /** The profile could not be removed, so the tunnel is still up: offer to stop it anyway. */
   const [offerForce, setOfferForce] = useState(false);
   const base = `/v1/device/ios-capture/${encodeURIComponent(deviceId)}`;
+  /** A poll still waiting on the server: the next one is skipped, so a slow phone never stacks requests. */
+  const inFlight = useRef(false);
 
   /** `ask`: have the server ask the phone now (two go-ios commands); polls reuse its answer from the last minute. */
   const refresh = useCallback(async (ask = false) => {
+    if (inFlight.current && !ask) return;
+    inFlight.current = true;
     try {
       const res = await ws.sendRestApi('GET', ask ? `${base}?refresh=1` : base);
       if (res.body?.success) {
@@ -86,6 +91,8 @@ export function IosCaptureSetup({ deviceId }: { deviceId: string }) {
       }
     } catch (err: any) {
       setError(err?.message ?? 'Could not read the capture setup');
+    } finally {
+      inFlight.current = false;
     }
   }, [ws, base]);
 
@@ -117,7 +124,7 @@ export function IosCaptureSetup({ deviceId }: { deviceId: string }) {
     <button type="button" className="btn btn-secondary btn-sm" disabled={busy} onClick={onClick} data-testid={testId}>{label}</button>
   );
 
-  const up = status ? tunnelUp(status) : false;
+  const up = status ? status.enabled && tunnelUp(status) : false;
 
   return (
     <div className="card" data-testid="ios-capture-setup">
@@ -157,7 +164,7 @@ export function IosCaptureSetup({ deviceId }: { deviceId: string }) {
             Settings → General → About → <strong>Certificate Trust Settings</strong> → turn on <strong>{status.certificateName ?? 'mitmproxy'}</strong>.
             DarkRide cannot read this setting: if a capture shows HTTPS requests failing, it is still off.
           </Step>
-          <Step n={5} title="Open WireGuard once" state={up ? 'done' : 'todo'}
+          <Step n={5} title="Open WireGuard once" state={status.connectedAt ? 'done' : 'todo'}
             action={button('Open WireGuard', () => void open('wireguard'), 'ios-capture-open-wireguard')}>
             WireGuard takes over the tunnel the first time it opens. It connects by itself from then on.
           </Step>
@@ -194,10 +201,19 @@ export function IosCaptureSetup({ deviceId }: { deviceId: string }) {
       )}
 
       <div style={{ marginTop: 12, fontSize: 13 }}>
-        <button type="button" className="btn btn-secondary btn-sm" onClick={() => setShowQr((v) => !v)} data-testid="ios-capture-qr-toggle">
-          {showQr ? 'Hide' : 'Set up with a QR code instead'}
-        </button>
-        {showQr && <div style={{ marginTop: 8 }}><WireGuardSetup deviceId={deviceId} /></div>}
+        {status?.enabled ? (
+          // Captures use this phone's own port now; the QR tunnel points at the shared one.
+          <span style={{ color: 'var(--text-muted)' }} data-testid="ios-capture-qr-off">
+            The QR code setup works only while always-on capture is off.
+          </span>
+        ) : (
+          <>
+            <button type="button" className="btn btn-secondary btn-sm" onClick={() => setShowQr((v) => !v)} data-testid="ios-capture-qr-toggle">
+              {showQr ? 'Hide' : 'Set up with a QR code instead'}
+            </button>
+            {showQr && <div style={{ marginTop: 8 }}><WireGuardSetup deviceId={deviceId} /></div>}
+          </>
+        )}
       </div>
     </div>
   );

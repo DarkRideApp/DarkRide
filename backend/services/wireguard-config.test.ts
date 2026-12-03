@@ -320,6 +320,15 @@ describe('wireguard-config', () => {
       expect(result.serverEndpoint).toContain(':51820');
     });
 
+    // It holds the server and client private keys.
+    it.skipIf(process.platform === 'win32')('writes the config readable by this user only, and tightens an older one', () => {
+      ensureConfigs('test-device-wg', 51820);
+      expect(fs.statSync(testConfigPath).mode & 0o777).toBe(0o600);
+      fs.chmodSync(testConfigPath, 0o644);
+      ensureConfigs('test-device-wg', 51820);
+      expect(fs.statSync(testConfigPath).mode & 0o777).toBe(0o600);
+    });
+
     it('reuses existing config file', () => {
       const result1 = ensureConfigs('test-device-wg', 51820);
       const result2 = ensureConfigs('test-device-wg', 51820);

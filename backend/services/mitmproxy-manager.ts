@@ -93,6 +93,8 @@ export interface MitmproxyOptions {
  * keepalive is 25 s).
  */
 export const TUNNEL_RECONNECT_WAIT_MS = 30_000;
+/** How long to wait for a SIGKILLed mitmdump to exit (and free its UDP port) before going on anyway. */
+const KILL_EXIT_WAIT_MS = 1_000;
 
 export class MitmproxyManager {
   private processes = new Map<string, ChildProcess>();
@@ -141,7 +143,7 @@ export class MitmproxyManager {
       info = await this.startRecording(deviceId, { ...options, wgPort: port });
     } catch (err) {
       // The phone must not be left with a tunnel to nothing.
-      void this.startPassthrough(deviceId);
+      this.restorePassthrough(deviceId, 'the capture failed to start');
       throw err;
     }
     // The phone only reconnects once it notices its old session is gone.
@@ -327,7 +329,7 @@ export class MitmproxyManager {
         this.processes.delete(deviceId);
         // Crashed while recording (stopCapture removes it from the map first):
         // an always-on tunnel goes back to pass-through.
-        if (this.passthroughPorts.has(deviceId)) void this.startPassthrough(deviceId);
+        if (this.passthroughPorts.has(deviceId)) this.restorePassthrough(deviceId, 'the capture crashed');
       }
     });
 
@@ -482,9 +484,22 @@ export class MitmproxyManager {
   stopCapture(deviceId: string, opts: { restorePassthrough?: boolean } = {}): Promise<void> {
     const stopped = this.stopRecording(deviceId);
     if (opts.restorePassthrough === false || !this.passthroughPorts.has(deviceId)) return stopped;
-    return stopped.then(() => this.startPassthrough(deviceId).catch((err) => {
-      error(`Pass-through tunnel for ${deviceId} did not come back after the capture: ${err?.message ?? err}`);
-    }));
+    // Resolves once the recording has exited, not when the pass-through is up:
+    // the session is not held busy for the pass-through's start-up.
+    return stopped.then(() => this.restorePassthrough(deviceId, 'the capture stopped'));
+  }
+
+  /** Put the pass-through back in the background; failures are logged and retried by startPassthrough. */
+  private restorePassthrough(deviceId: string, why: string): void {
+    this.startPassthrough(deviceId).catch((err) => {
+      error(`Pass-through tunnel for ${deviceId} did not come back after ${why} (retrying): ${err?.message ?? err}`);
+    });
+  }
+
+  /** After SIGKILL, wait for the exit (which frees the UDP port), but never hang on it. */
+  private static killAndWait(child: ChildProcess, resolve: () => void): void {
+    child.kill('SIGKILL');
+    setTimeout(resolve, KILL_EXIT_WAIT_MS);
   }
 
   private stopRecording(deviceId: string): Promise<void> {
@@ -514,8 +529,7 @@ export class MitmproxyManager {
     return new Promise<void>((resolve) => {
       const timeout = setTimeout(() => {
         log(`mitmdump for ${deviceId} did not exit in time, killing`);
-        child.kill('SIGKILL');
-        resolve();
+        MitmproxyManager.killAndWait(child, resolve);
       }, 3000);
 
       child.once('exit', () => {
@@ -781,10 +795,7 @@ export class MitmproxyManager {
     return new Promise<void>((resolve) => {
       if (child.exitCode !== null || child.signalCode !== null) return resolve();
       // The port must be free before the recording process binds it.
-      const timeout = setTimeout(() => {
-        child.kill('SIGKILL');
-        resolve();
-      }, 3000);
+      const timeout = setTimeout(() => MitmproxyManager.killAndWait(child, resolve), 3000);
       child.once('exit', () => {
         clearTimeout(timeout);
         resolve();

@@ -91,6 +91,7 @@ describe('IosCaptureTunnel', () => {
       currentEndpoint: `192.168.1.10:${TUNNEL_PORT_MIN}`,
       endpointChanged: false,
       pushedAt: '2026-12-02T12:00:00.000Z',
+      connectedAt: '2026-12-02T12:05:00.000Z',
       profileInstalled: true,
       wireguardAppInstalled: true,
       passthroughRunning: true,
@@ -166,6 +167,7 @@ describe('IosCaptureTunnel', () => {
   it('disables: removes the profile first, then stops the pass-through and frees the port', async () => {
     const t = make();
     await t.enable('U1');
+    device.listProfiles.mockResolvedValue([{ Identifier: captureProfileIdentifier('U1') }]);
     expect(await t.disable('U1')).toEqual({ disabled: true, profileRemoved: true });
     expect(device.removeProfile).toHaveBeenCalledWith('U1', captureProfileIdentifier('U1'));
     expect(proxy.disablePassthrough).toHaveBeenCalledWith('U1');
@@ -176,6 +178,7 @@ describe('IosCaptureTunnel', () => {
   it('keeps the tunnel up when the profile cannot be removed, unless forced', async () => {
     const t = make();
     await t.enable('U1');
+    device.listProfiles.mockResolvedValue([{ Identifier: captureProfileIdentifier('U1') }]);
     device.removeProfile.mockRejectedValue(new Error('removal not allowed'));
     expect(await t.disable('U1')).toEqual({ disabled: false, profileRemoved: false, detail: 'removal not allowed' });
     expect(proxy.disablePassthrough).not.toHaveBeenCalled();
@@ -198,5 +201,92 @@ describe('IosCaptureTunnel', () => {
       '[Interface]', 'PrivateKey = Y2xpZW50', 'Address = 10.0.0.2/32', 'DNS = 1.1.1.1, 8.8.8.8', '',
       '[Peer]', 'PublicKey = c2VydmVy', 'Endpoint = h:1', 'AllowedIPs = 0.0.0.0/0', 'PersistentKeepalive = 25',
     ].join('\n'));
+  });
+
+  // Review: two pushes at once both read the records before either saved, got the same port, and one record was lost.
+  it('gives two phones pushed at the same time different ports, and keeps both', async () => {
+    let release!: () => void;
+    device.addProfile.mockImplementationOnce(async () => { await new Promise<void>((r) => { release = r; }); });
+    const t = make();
+    const a = t.enable('U1');
+    const b = t.enable('U2');
+    await new Promise((r) => setTimeout(r, 10));
+    release();
+    expect((await a).port).toBe(TUNNEL_PORT_MIN);
+    expect((await b).port).toBe(TUNNEL_PORT_MIN + 1);
+    expect(t.isEnabled('U1') && t.isEnabled('U2')).toBe(true);
+  });
+
+  // Review: enablePassthrough was outside the rollback, so its port and endless retries outlived a failed first push.
+  it('rolls back a first push whose pass-through does not start', async () => {
+    proxy.enablePassthrough.mockRejectedValueOnce(new Error('no READY in 30 s'));
+    await expect(make().enable('U1')).rejects.toThrow(/no READY/);
+    expect(proxy.disablePassthrough).toHaveBeenCalledWith('U1');
+    expect(device.addProfile).not.toHaveBeenCalled();
+    expect(make().isEnabled('U1')).toBe(false);
+  });
+
+  it('turns off a phone whose profile was sent but never installed, without trying to remove it', async () => {
+    const t = make();
+    await t.enable('U1');
+    device.listProfiles.mockResolvedValue([]);
+    expect(await t.disable('U1')).toEqual({ disabled: true, profileRemoved: true });
+    expect(device.removeProfile).not.toHaveBeenCalled();
+  });
+
+  it('still tries the removal when the phone cannot list its profiles', async () => {
+    const t = make();
+    await t.enable('U1');
+    device.listProfiles.mockRejectedValue(new Error('not paired'));
+    await t.disable('U1');
+    expect(device.removeProfile).toHaveBeenCalled();
+  });
+
+  // Review: a hung go-ios plus polling started a new pair of commands on every poll.
+  it('shares a phone check that is still running instead of starting another', async () => {
+    let release!: (v: unknown[]) => void;
+    device.listProfiles.mockImplementation(() => new Promise((r) => { release = r; }));
+    const t = make();
+    const first = t.status('U1');
+    const second = t.status('U1', { refresh: true });
+    await new Promise((r) => setTimeout(r, 10));
+    expect(device.listProfiles).toHaveBeenCalledTimes(1);
+    release([]);
+    await Promise.all([first, second]);
+  });
+
+  it('still reports status when every port is taken', async () => {
+    const taken: Record<string, unknown> = {};
+    for (let p = TUNNEL_PORT_MIN; p <= 51899; p++) taken[`D${p}`] = { port: p, endpoint: `h:${p}`, pushedAt: '2026-12-01T00:00:00Z' };
+    db.insert(schema.settings).values({ key: 'ios_capture_tunnels', value: JSON.stringify(taken) }).run();
+    expect(await make().status('NEW')).toMatchObject({ enabled: false, port: null });
+    await expect(make().enable('NEW')).rejects.toThrow(/No free port/);
+  });
+
+  it('deletes profile files a crash left behind when it restores', async () => {
+    fs.writeFileSync(path.join(scratch, 'app.darkride.capture.abc.mobileconfig'), 'secret');
+    fs.writeFileSync(path.join(scratch, 'keep.txt'), 'x');
+    await make().restore();
+    expect(fs.readdirSync(scratch)).toEqual(['keep.txt']);
+  });
+
+  // The one-time "open WireGuard" step stays done once the tunnel has carried traffic, after it goes quiet or the server restarts.
+  it('remembers the first traffic after a push', async () => {
+    const t = make();
+    await t.enable('U1');
+    expect((await t.status('U1')).connectedAt).toBeNull();
+    proxy.lastClientActivity.mockReturnValue(Date.parse('2026-12-02T12:05:00Z'));
+    await t.status('U1');
+    await new Promise((r) => setTimeout(r, 0));
+    proxy.lastClientActivity.mockReturnValue(undefined);
+    expect((await make().status('U1')).connectedAt).toBe('2026-12-02T12:05:00.000Z');
+    // A new push starts the step again.
+    await t.enable('U1');
+    expect((await t.status('U1')).connectedAt).toBeNull();
+  });
+
+  it('ignores traffic for a phone that is not set up (a QR-code capture reports it too)', async () => {
+    proxy.lastClientActivity.mockReturnValue(Date.parse('2026-12-02T12:05:00Z'));
+    expect(await make().status('U1')).toMatchObject({ lastTrafficAt: null, connectedAt: null });
   });
 });
