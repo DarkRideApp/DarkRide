@@ -17,6 +17,7 @@ import os
 import queue
 import socket
 import threading
+import time
 import urllib.request
 from urllib.parse import urlparse
 from mitmproxy import http, dns, ctx
@@ -317,8 +318,15 @@ def _truncate_body(body: str | None, content_type: str | None) -> str | None:
     return body
 
 
+# How often, at most, a client connection is reported as "[DarkRide] CLIENT".
+# DarkRide reads it to know a phone's tunnel is carrying traffic (iOS capture
+# waits for it after switching processes). Shared with mitm_passthrough.py.
+CLIENT_REPORT_EVERY_S = 5.0
+
+
 class DarkRideAddon:
     def __init__(self):
+        self._last_client_report: float = float("-inf")
         self._blocklist: set = set()
         self._blocklist_mtime: float = 0.0
         self._blocklist_path: str = ""
@@ -1055,6 +1063,12 @@ class DarkRideAddon:
                 await self._run_hold(flow, "request")
         except Exception as e:
             ctx.log.error(f"[DarkRide] request hook error: {e}")
+
+    def client_connected(self, client):
+        now = time.monotonic()
+        if now - self._last_client_report >= CLIENT_REPORT_EVERY_S:
+            self._last_client_report = now
+            ctx.log.info("[DarkRide] CLIENT")
 
     def running(self):
         ctx.log.info(f"[DarkRide] Addon running, webhook: {ctx.options.node_webhook}")

@@ -17,6 +17,7 @@ import { newAdapterState, onReset, onTick, bitrateForTier, AdapterState } from '
 import { KeyframeCoordinator } from './h264/keyframe-coordinator';
 import { ControlChannel, type HeldPointers, type InputStateReason } from './h264/control-channel';
 import { validateInputEvent, MAX_EVENTS_PER_MESSAGE } from './h264/input-events';
+import { GestureTracker, type LiveGesture } from '../services/ios/live-gesture';
 
 const execAsync = promisify(exec);
 const execFileAsync = promisify(execFile);
@@ -465,6 +466,10 @@ interface IosStream {
   fast: ScreenStreamHandle | null;
   /** When the fast feed last delivered a frame; polling pauses while it is fresh. */
   lastFastFrameAt: number;
+  /** Each viewer socket's drag in progress: iOS gets the whole gesture on release (see live-gesture.ts). */
+  gestures: Map<WebSocket, GestureTracker>;
+  /** Why touch is off while screenWidth is 0, for the viewers. */
+  touchReason: string | null;
 }
 
 /** While the fast feed delivered a frame this recently, screenshot polling stays idle. */
@@ -486,6 +491,8 @@ function startIosStream(deviceId: string): IosStream {
     screenHeight: 0,
     fast: null,
     lastFastFrameAt: 0,
+    gestures: new Map(),
+    touchReason: null,
   };
 
   // Poll screenshots and broadcast to viewers. WebDriverAgent when it is up
@@ -521,8 +528,12 @@ function startIosStream(deviceId: string): IosStream {
         stream.screenWidth = size.width;
         stream.screenHeight = size.height;
         log(`WebDriverAgent is up for ${deviceId}: touch input enabled (${size.width}x${size.height} pt)`);
+        stream.touchReason = null;
         for (const [, ws] of stream.viewers) {
-          if (ws.readyState === 1) sendIosStarted(ws, deviceId, size.width, size.height);
+          if (ws.readyState === 1) {
+            sendIosStarted(ws, deviceId, size.width, size.height);
+            sendIosTouchState(ws, stream);
+          }
         }
       })
       .catch(() => { /* still not running */ })
@@ -1613,6 +1624,13 @@ function sendIosStarted(ws: WebSocket, deviceId: string, screenWidth: number, sc
   sendJson(ws, { type: 'device-input-state', deviceId, state: 'unavailable', reason: 'backend-wda' });
 }
 
+/** Whether the live view can touch this iPhone, and if not, why: shown under the view. */
+function sendIosTouchState(ws: WebSocket, stream: IosStream): void {
+  sendJson(ws, stream.screenWidth > 0
+    ? { type: 'device-touch-state', deviceId: stream.deviceId, available: true }
+    : { type: 'device-touch-state', deviceId: stream.deviceId, available: false, reason: stream.touchReason ?? 'Touch is not available on this iPhone.' });
+}
+
 /** `input-summary` for a viewer that sent input. */
 function logInputSummary(stream: DeviceStream, viewerId: string): void {
   const c = stream.controlChannel.counters(viewerId);
@@ -2074,6 +2092,7 @@ function registerIosSocketClose(deviceId: string, iosStream: IosStream, socket: 
     const s = activeIosStreams.get(deviceId);
     if (!s) return;
     dropIosSocketViewers(s, socket);
+    s.gestures.delete(socket);
     s.registeredSocketHandlers.delete(socket);
     log(`iOS socket closed for device ${deviceId} (${s.viewers.size} viewers)`);
     if (s.viewers.size === 0) scheduleIosIdleStop(deviceId);
@@ -2140,6 +2159,29 @@ export function registerLiveStreamEndpoints(deviceManager: DeviceManager, iosDev
     return { width: 0, height: 0 };
   };
 
+  /** Why touch is off, for the viewer; never throws. */
+  const iosTouchReason = async (deviceId: string): Promise<string> => {
+    try {
+      return await iosDeviceManager!.touchUnavailableReason(deviceId);
+    } catch (err: any) {
+      return `Touch is off: ${err?.message ?? err}`;
+    }
+  };
+
+  /** Send one finished gesture to the iPhone; a failure goes back to the viewer that made it. */
+  const runIosGesture = async (deviceId: string, stream: IosStream, g: LiveGesture, socket: WebSocket): Promise<void> => {
+    const space = { width: stream.screenWidth, height: stream.screenHeight };
+    try {
+      if (g.kind === 'tap') await iosDeviceManager!.wdaTap(deviceId, g.x, g.y, space);
+      else if (g.kind === 'longPress') await iosDeviceManager!.wdaLongPress(deviceId, g.x, g.y, g.durationSec, space);
+      else await iosDeviceManager!.wdaSwipe(deviceId, g.fromX, g.fromY, g.toX, g.toY, g.durationSec, space);
+    } catch (err: any) {
+      const message = String(err?.message ?? err);
+      error(`iOS ${g.kind} failed for ${deviceId}: ${message}`);
+      sendJson(socket, { type: 'device-touch-error', deviceId, gesture: g.kind, error: message });
+    }
+  };
+
   /** Check if a device is iOS (cheap — synchronous Set lookup, no DB query). */
   const isIosDevice = (deviceId: string): boolean =>
     iosDeviceManager?.isOnline(deviceId) ?? false;
@@ -2187,10 +2229,12 @@ export function registerLiveStreamEndpoints(deviceManager: DeviceManager, iosDev
       const size = await iosPointSize(deviceId);
       iosStream.screenWidth = size.width;
       iosStream.screenHeight = size.height;
+      iosStream.touchReason = size.width > 0 ? null : await iosTouchReason(deviceId);
       iosStream.viewers.set(viewerId, socket);
       log(`iOS viewer connected to device ${deviceId} (${iosStream.viewers.size} viewers)`);
 
       sendIosStarted(socket, deviceId, iosStream.screenWidth, iosStream.screenHeight);
+      sendIosTouchState(socket, iosStream);
       registerIosSocketClose(deviceId, iosStream, socket);
       return;
     }
@@ -2348,8 +2392,10 @@ export function registerLiveStreamEndpoints(deviceManager: DeviceManager, iosDev
         const size = await iosPointSize(deviceId);
         iosStream.screenWidth = size.width;
         iosStream.screenHeight = size.height;
+        iosStream.touchReason = size.width > 0 ? null : await iosTouchReason(deviceId);
         iosStream.viewers.set(viewerId, socket);
         sendIosStarted(socket, deviceId, iosStream.screenWidth, iosStream.screenHeight);
+        sendIosTouchState(socket, iosStream);
         registerIosSocketClose(deviceId, iosStream, socket);
       }
       return;
@@ -2491,23 +2537,30 @@ export function registerLiveStreamEndpoints(deviceManager: DeviceManager, iosDev
   }, { requires: ['core.devices:read'] });
 
   // Forward touch input to device
-  registerWebsocketEndpoint('device-touch', async (message, _socket) => {
+  registerWebsocketEndpoint('device-touch', async (message, socket) => {
     const { deviceId, eventType, x, y } = message;
     if (!deviceId || !eventType) return;
 
     deviceManager.recordInteraction(deviceId);
 
-    // iOS: route touch through WDA. Dropped until the stream knows the screen
-    // size in points (WebDriverAgent up): without it the click is in pixels.
+    // iOS: neither WebDriverAgent nor the HID helper holds a finger down
+    // between requests, so the drag is collected and sent on release as a
+    // tap, long press or swipe (live-gesture.ts). Dropped until the stream
+    // knows the screen size the clicks are measured in; the viewer is told why.
     if (isIosDevice(deviceId)) {
       const iosStream = activeIosStreams.get(deviceId);
-      if (iosStream && iosStream.screenWidth > 0 && iosDeviceManager && eventType === 'down') {
-        try {
-          await iosDeviceManager.wdaTap(deviceId, x, y, { width: iosStream.screenWidth, height: iosStream.screenHeight });
-        } catch (err: any) {
-          error(`WDA tap failed for ${deviceId}: ${err.message}`);
-        }
+      if (!iosStream || !iosDeviceManager) return;
+      if (iosStream.screenWidth <= 0) {
+        if (eventType === 'down') sendIosTouchState(socket, iosStream);
+        return;
       }
+      let tracker = iosStream.gestures.get(socket);
+      if (!tracker) {
+        tracker = new GestureTracker();
+        iosStream.gestures.set(socket, tracker);
+      }
+      const gesture = tracker.feed(eventType, Number(x), Number(y), { width: iosStream.screenWidth, height: iosStream.screenHeight });
+      if (gesture) await runIosGesture(deviceId, iosStream, gesture, socket);
       return;
     }
 
@@ -2564,6 +2617,7 @@ export function registerLiveStreamEndpoints(deviceManager: DeviceManager, iosDev
       const iosStream = activeIosStreams.get(deviceId);
       if (iosStream && iosStream.screenWidth === 0) {
         socket.send(JSON.stringify({ type: 'error', error: 'Touch input needs WebDriverAgent, which is not running on this device' }));
+        sendIosTouchState(socket, iosStream);
         return;
       }
       if (iosStream && iosDeviceManager) {
@@ -2571,8 +2625,9 @@ export function registerLiveStreamEndpoints(deviceManager: DeviceManager, iosDev
           await iosDeviceManager.wdaSwipe(deviceId, startX, startY, endX, endY, duration / 1000, { width: iosStream.screenWidth, height: iosStream.screenHeight });
           socket.send(JSON.stringify({ type: 'device-swipe-done', deviceId }));
         } catch (err: any) {
-          error(`WDA swipe failed for ${deviceId}: ${err.message}`);
+          error(`iOS swipe failed for ${deviceId}: ${err.message}`);
           socket.send(JSON.stringify({ type: 'error', error: `Swipe failed: ${err.message}` }));
+          sendJson(socket, { type: 'device-touch-error', deviceId, gesture: 'swipe', error: String(err?.message ?? err) });
         }
       }
       return;

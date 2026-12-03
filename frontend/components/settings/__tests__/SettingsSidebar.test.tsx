@@ -35,6 +35,7 @@ describe('SettingsSidebar', () => {
     expect(screen.queryByRole('link', { name: /Marketplace/ })).not.toBeInTheDocument();
     expect(screen.getByRole('link', { name: /Proxies/ })).toBeInTheDocument();
     expect(screen.getByRole('link', { name: /Changelog/ })).toBeInTheDocument();
+    expect(screen.getByRole('link', { name: 'iOS' })).toHaveAttribute('href', '/ui/settings/ios');
     expect(screen.getByRole('button', { name: /Restart Server/ })).toBeInTheDocument();
   });
 

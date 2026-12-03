@@ -303,4 +303,49 @@ describe('capture handlers', () => {
     expect(d.deviceManager.activateWireGuardTunnel).not.toHaveBeenCalled();
     expect(r.tunnelActivated).toBe(false);
   });
+
+  describe('ios-bridge with an always-on tunnel', () => {
+    const subsystems = (c: any) => Object.fromEntries(c.setSubsystem.mock.calls);
+
+    it('needs nothing on the phone and reports connectivity once the phone reconnects', async () => {
+      const d = deps();
+      let reconnect!: (ok: boolean) => void;
+      d.mitmproxyManager.passthroughPort = vi.fn(() => 51821);
+      d.mitmproxyManager.awaitTunnel = vi.fn(() => new Promise<boolean>((r) => { reconnect = r; }));
+      d.mitmproxyManager.isCapturing = vi.fn(() => true);
+      const c = ctx({ platform: 'ios', mode: 'ios-bridge' });
+      const r = await makeCaptureHandlers(d as any)['ios-bridge'](c);
+      // The tunnel is permanent: stopping the capture must not try adb's teardown on an iPhone.
+      expect(r.tunnelActivated).toBe(false);
+      expect(subsystems(c)).toMatchObject({ mitmproxy: 'ok', wireguard: 'ok', certInjection: 'skipped' });
+      expect(subsystems(c).connectivity).toBeUndefined(); // still pending
+      expect(d.mitmproxyManager.awaitTunnel).toHaveBeenCalledWith(c.deviceId);
+      reconnect(true);
+      await new Promise((res) => setTimeout(res, 0));
+      expect(subsystems(c).connectivity).toBe('ok');
+    });
+
+    it('warns when the phone does not reconnect in time', async () => {
+      const d = deps();
+      d.mitmproxyManager.passthroughPort = vi.fn(() => 51821);
+      d.mitmproxyManager.awaitTunnel = vi.fn(async () => false);
+      d.mitmproxyManager.isCapturing = vi.fn(() => true);
+      const c = ctx({ platform: 'ios', mode: 'ios-bridge' });
+      await makeCaptureHandlers(d as any)['ios-bridge'](c);
+      await new Promise((res) => setTimeout(res, 0));
+      expect(subsystems(c).connectivity).toBe('warning');
+    });
+
+    it('keeps the QR-code path for phones without one', async () => {
+      const d = deps();
+      d.mitmproxyManager.passthroughPort = vi.fn(() => undefined);
+      d.mitmproxyManager.awaitTunnel = vi.fn();
+      const c = ctx({ platform: 'ios', mode: 'ios-bridge' });
+      const r = await makeCaptureHandlers(d as any)['ios-bridge'](c);
+      expect(r.tunnelActivated).toBe(false);
+      expect(subsystems(c)).toMatchObject({ wireguard: 'skipped', connectivity: 'skipped' });
+      expect(d.mitmproxyManager.awaitTunnel).not.toHaveBeenCalled();
+    });
+  });
 });
+

@@ -256,7 +256,8 @@ export function registerDeviceEndpoints(deviceManager: DeviceManager, db?: AppDa
     }
   }, { requires: ['core.devices:read'] });
 
-  // GET /v1/device/wg-qr/:id — WireGuard config QR code for iOS
+  // GET /v1/device/wg-qr/:id — WireGuard config QR code for iOS. It holds the tunnel's private key,
+  // so it needs the same permission as the capture profile download.
   registerEndpoint('GET', '/v1/device/wg-qr/:id', async (req, res) => {
     try {
       const deviceId = req.params.id;
@@ -266,7 +267,7 @@ export function registerDeviceEndpoints(deviceManager: DeviceManager, db?: AppDa
       error(`Failed to generate WG QR for device ${req.params.id}: ${err.message}`);
       res.status(500).json({ success: false, error: 'Failed to generate WireGuard QR code' });
     }
-  }, { requires: ['core.devices:read'] });
+  }, { requires: ['core.traffic:manage'] });
 
   // POST /v1/device/command/:id — run device command (restart, sleep, wake)
   registerEndpoint('POST', '/v1/device/command/:id', async (req, res) => {

@@ -317,7 +317,12 @@ export class AutomationRunner implements IAutomationRunner {
         });
         captureStarted = true;
 
-        if (isIos) {
+        if (isIos && this.mitmproxyManager.passthroughPort?.(deviceId) !== undefined) {
+          // Always-on tunnel (ios-capture-tunnel.ts): the phone reconnects to the
+          // recording mitmdump by itself. Wait for it, or the script's first
+          // requests go out before the tunnel is back.
+          await this.awaitIosTunnel(deviceId);
+        } else if (isIos) {
           // iOS has no root, so the phone's WireGuard tunnel and CA trust are
           // set up by the user (QR scan). Only the proxy runs here; traffic
           // shows up once the tunnel is connected.
@@ -856,6 +861,16 @@ export class AutomationRunner implements IAutomationRunner {
    * flag and makes any later or still-in-flight setProxy tear down what it
    * started instead of leaving an orphaned capture on the device.
    */
+  /**
+   * After a capture (re)start on an iPhone with an always-on tunnel, wait for
+   * the phone to reconnect (MitmproxyManager.awaitTunnel), so a script's
+   * requests do not go out into the gap. Returns at once for other devices.
+   */
+  private async awaitIosTunnel(deviceId: string): Promise<void> {
+    const back = await this.mitmproxyManager?.awaitTunnel?.(deviceId);
+    if (back === false) log(`iPhone ${deviceId} did not reconnect to the capture tunnel in time; running anyway`);
+  }
+
   private createCaptureHandlers(deviceId: string, sessionId: number, isIos = false) {
     let currentTlsProfile: string = 'default';
     let scriptCaptureStarted = false;
@@ -941,6 +956,7 @@ export class AutomationRunner implements IAutomationRunner {
       if (this.mitmproxyManager.isCapturing(deviceId)) {
         // Restart with new config
         const tunnelInfo = await this.mitmproxyManager.restartCapture(deviceId, mitmOptions);
+        if (isIos) await this.awaitIosTunnel(deviceId);
         if (await abandonIfClosed()) return;
         if (tunnelInfo && !isIos) {
           try {
@@ -953,6 +969,7 @@ export class AutomationRunner implements IAutomationRunner {
       } else {
         // First time — full WireGuard + mitmproxy startup
         const tunnelInfo = await this.mitmproxyManager.startCapture(deviceId, mitmOptions);
+        if (isIos) await this.awaitIosTunnel(deviceId);
         if (await abandonIfClosed()) return;
         if (tunnelInfo && !isIos) {
           try {
@@ -984,6 +1001,7 @@ export class AutomationRunner implements IAutomationRunner {
           tlsProfile: profile,
           interceptHooks: true,
         });
+        if (isIos) await this.awaitIosTunnel(deviceId);
         if (tunnelInfo && this.deviceManager && !isIos) {
           try {
             await this.deviceManager.activateWireGuardTunnel(deviceId, tunnelInfo);

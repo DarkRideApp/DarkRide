@@ -25,7 +25,8 @@ const REACTIVATION_PROBE_TIMEOUT = 12_000;
  * orchestrator owns those lookups and threads the results through.
  */
 export interface CaptureHandlerDeps {
-  mitmproxyManager: Pick<MitmproxyManager, 'startCapture' | 'startHttpProxyCapture' | 'isCapturing'>;
+  mitmproxyManager: Pick<MitmproxyManager, 'startCapture' | 'startHttpProxyCapture' | 'isCapturing'>
+    & Partial<Pick<MitmproxyManager, 'passthroughPort' | 'awaitTunnel'>>;
   deviceManager: Pick<
     DeviceManager,
     'injectMitmproxyCaCert' | 'activateWireGuardTunnel' | 'setupEmulatorHttpProxy' | 'waitForEmulatorProxyReachable'
@@ -105,11 +106,14 @@ export function makeCaptureHandlers(deps: CaptureHandlerDeps): Record<CaptureMod
    * channel when it finishes. The subsystem starts 'pending' (its initial
    * state) and flips to 'ok'/'warning' asynchronously.
    */
-  const confirmConnectivityDetached = (ctx: CaptureModeContext): void => {
+  const confirmConnectivityDetached = (
+    ctx: CaptureModeContext,
+    probe: () => Promise<boolean> = () => waitForTunnelReady(ctx.deviceId),
+  ): void => {
     void (async () => {
       let ready = false;
       try {
-        ready = await waitForTunnelReady(ctx.deviceId);
+        ready = await probe();
       } catch (err: any) {
         log(`Connectivity probe errored for ${ctx.deviceId}: ${err?.message ?? err}`);
       }
@@ -284,10 +288,25 @@ export function makeCaptureHandlers(deps: CaptureHandlerDeps): Record<CaptureMod
   };
 
   const iosBridge: CaptureHandler = async (ctx: CaptureModeContext): Promise<CaptureModeResult> => {
-    // iOS: start mitmproxy in WireGuard mode but skip the on-device
-    // setup — the user scans a QR code to install the tunnel manually.
     await mitmproxyManager.startCapture(ctx.deviceId, ctx.mitmOptions as MitmproxyOptions);
     ctx.setSubsystem('mitmproxy', 'ok');
+
+    // Always-on tunnel (ios-capture-tunnel.ts): the profile installed the
+    // tunnel and the certificate, and the recording mitmdump has just taken
+    // over the pass-through's port. Nothing to do on the phone, but it only
+    // reconnects once it notices the old session is gone: connectivity turns
+    // ok when its first new connection arrives.
+    if (mitmproxyManager.passthroughPort?.(ctx.deviceId) !== undefined && mitmproxyManager.awaitTunnel) {
+      const awaitTunnel = mitmproxyManager.awaitTunnel.bind(mitmproxyManager);
+      ctx.setSubsystem('certInjection', 'skipped');
+      ctx.setSubsystem('wireguard', 'ok');
+      confirmConnectivityDetached(ctx, () => awaitTunnel(ctx.deviceId));
+      // false: the tunnel is permanent, not something this capture brought up. (true would
+      // have the stop path run adb's tunnel teardown against an iPhone.)
+      return { tunnelActivated: false };
+    }
+
+    // Otherwise the user scans a QR code to install the tunnel by hand.
     ctx.setSubsystem('certInjection', 'skipped');
     ctx.setSubsystem('wireguard', 'skipped');
     ctx.setSubsystem('connectivity', 'skipped');

@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import express from 'express';
 import request from 'supertest';
-import { clearEndpoints, getApiRouter } from './api-service';
+import { clearEndpoints, getApiRouter, getRegisteredEndpoints } from './api-service';
 import { registerDeviceEndpoints } from './devices';
 import type { DeviceManager, DeviceStatus } from '../services/device-manager';
 import { createTestDb } from '../test-utils/create-test-db';
@@ -529,5 +529,16 @@ describe('iOS-only endpoints', () => {
     const res = await request(app).get('/v1/device/ios-readiness/NEWPHONE');
     expect(res.status).toBe(200);
     expect(ios.getReadiness).toHaveBeenCalledWith('NEWPHONE');
+  });
+});
+
+// Review: the QR code holds the same WireGuard private key as the iOS capture profile,
+// which needs core.traffic:manage; a read-only key could decode it from here.
+describe('GET /v1/device/wg-qr/:id permission', () => {
+  it('needs core.traffic:manage, like the capture profile download', () => {
+    clearEndpoints();
+    registerDeviceEndpoints({} as DeviceManager);
+    const qr = getRegisteredEndpoints().find((e) => e.method === 'GET' && e.path === '/v1/device/wg-qr/:id');
+    expect(qr?.opts?.requires).toEqual(['core.traffic:manage']);
   });
 });

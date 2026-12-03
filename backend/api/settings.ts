@@ -4,6 +4,7 @@ import { settings } from '../db/schema';
 import type { AppDatabase } from '../db/index';
 import { APK_RETENTION_FLOOR } from '../services/apk-retention';
 import { validateModelPriceOverrides } from '../../shared/lib/ai-model-pricing';
+import { IOS_SETTINGS, IOS_SETTING_KEYS, isIosSettingKey, iosSettingsInEffect } from '../services/ios/ios-settings';
 
 const ALLOWED_KEYS = new Set([
   'nordvpn_username', 'nordvpn_password',
@@ -30,6 +31,7 @@ const ALLOWED_KEYS = new Set([
   'qq_fetch_default', // 'true' | 'false' — default enablement for QQ on newly-tracked apps
   'xiaomi_fetch_default', // 'true' | 'false' — default enablement for Xiaomi GetApps (availability-only)
   'ai_model_prices', // JSON price overrides for the AI usage cost estimate, see shared/lib/ai-model-pricing.ts
+  ...IOS_SETTING_KEYS, // Settings → iOS, see backend/services/ios/ios-settings.ts
 ]);
 const PASSWORD_KEYS = new Set([
   'nordvpn_password',
@@ -66,6 +68,13 @@ export function registerSettingsEndpoints(db: AppDatabase, defaults: SettingsDef
       value: maskValue(row.key, row.value),
     }));
     res.json({ success: true, data });
+  }, { requires: ['core.settings:read'] });
+
+  // GET /v1/ios/settings — each iOS setting's value in force and where it comes from (setting, env var or default)
+  registerEndpoint('GET', '/v1/ios/settings', (_req, res) => {
+    const stored: Record<string, string> = {};
+    for (const row of db.select().from(settings).all()) if (isIosSettingKey(row.key)) stored[row.key] = row.value;
+    res.json({ success: true, data: iosSettingsInEffect(stored, process.env) });
   }, { requires: ['core.settings:read'] });
 
   // GET /v1/settings/:key — get single setting (passwords masked)
@@ -112,6 +121,14 @@ export function registerSettingsEndpoints(db: AppDatabase, defaults: SettingsDef
         value = String(APK_RETENTION_FLOOR);
         warning = `apk_local_retention_count clamped up to ${APK_RETENTION_FLOOR} — that is the hard minimum.`;
       }
+    }
+    if (isIosSettingKey(key)) {
+      const checked = IOS_SETTINGS[key].check(value);
+      if ('error' in checked) {
+        res.status(400).json({ success: false, error: checked.error });
+        return;
+      }
+      value = checked.value;
     }
     if (key === 'ai_model_prices') {
       const problem = validateModelPriceOverrides(value);

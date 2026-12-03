@@ -15,7 +15,7 @@ Mac, no Xcode and no Apple Developer account for everything in the **Works witho
 | Process list, crash reports | yes | yes |
 | Device log (syslog panel) | yes | yes |
 | Reboot / shut down | yes | yes |
-| HTTPS capture (WireGuard + mitmproxy) | yes, manual QR setup | yes |
+| HTTPS capture (WireGuard + mitmproxy) | yes: one-time setup from the browser, then hands-off ([always-on capture](#always-on-capture)) | yes |
 | Tap, swipe, long-press, hardware buttons | iOS 27+ only, with [touch over HID](#touch-without-webdriveragent-ios-27) | yes |
 | Typing, UI tree, selectors, `device.click(...)` | no | yes |
 | Frida, shell, root | no | no |
@@ -64,8 +64,8 @@ and running on the device (see [WebDriverAgent](#webdriveragent-ui-automation)).
 | | Wake, unlock and screen-off around scheduled runs | ✅ | ⚠️ iOS 27+ over HID, no passcode | ❌ |
 | | `device.httpGet` / `httpPost`, proxy pool, `ctx.tools` | ✅ | ✅ (server-side) | ✅ |
 | **HTTPS capture** | WireGuard + mitmproxy | ✅ | ✅ | ✅ |
-| | Tunnel and CA setup | ✅ automatic on rooted devices | ⚠️ manual: WireGuard QR code, install and trust the CA | ⚠️ manual |
-| | `setProxy` in scripts | ✅ proxy and device tunnel | ⚠️ proxy only | ⚠️ proxy only |
+| | Tunnel and CA setup | ✅ automatic on rooted devices | ⚠️ once per phone: profile sent over USB, two taps (Install, trust) in the live view; nothing per capture | same |
+| | `setProxy` in scripts | ✅ proxy and device tunnel | ⚠️ proxy; the always-on tunnel carries it | same |
 | | Filters, WebSocket decoders, TLS fingerprint spoofing | ✅ | ✅ (server-side) | ✅ |
 | | Apps that pin certificates | ✅ bypass with Frida | ❌ | ❌ |
 | **Frida** | Attach, spawn, scripts, Gadget injection | ✅ | ❌ | ❌ |
@@ -209,13 +209,23 @@ WebDriverAgent and no Apple account**. It needs:
   it against the sha256 pinned in `backend/services/ios/hid-helper-binary.ts`, as it does for go-ios. No Go
   is needed. The build is reproducible, so `npm run ios:hid:build` (needs Go) gives the same file as the
   release. A local build, or `IOS_HID_HELPER_PATH`, takes precedence over the download.
-- **The `ios_touch_backend` setting** (or `IOS_TOUCH_BACKEND`):
-  - `auto` uses HID when it works for the device and WebDriverAgent otherwise.
-  - `hid` uses HID only, and reports why when it cannot.
-  - `wda`, the default, never uses HID.
+- **Touch input in Settings → iOS** (the `ios_touch_backend` setting, or `IOS_TOUCH_BACKEND`):
+  - **Touch over HID** (`hid`) uses HID only, and reports why when it cannot.
+  - **Automatic** (`auto`) uses HID when it works for the device and WebDriverAgent otherwise.
+  - **WebDriverAgent only** (`wda`), the default, never uses HID.
+
+  The page shows the mode in force, including one set by `IOS_TOUCH_BACKEND`; a value saved there takes
+  precedence over the variable. A change applies from the next touch. Reopen a live view that is already
+  open, so it measures the screen the new way.
 
 Typing and the UI tree still need WebDriverAgent. Without WebDriverAgent, the live view and scripts work in
-the screenshot's pixel size instead of points. Two limits:
+the screenshot's pixel size instead of points.
+
+In the live view, click to tap, hold still for half a second to long-press, and drag to swipe. The phone gets
+the whole gesture when you let go of the mouse, as a straight line from where you pressed to where you let go,
+taking as long as the mouse was moving (0.1 to 1 s). It does not follow the mouse while the button is down.
+When touch is off, a note under the live view says why (for example "WebDriverAgent is not running", with a
+link to Settings → iOS on iOS 27 and later), and a tap or swipe that fails says what went wrong. Two limits:
 
 - **Portrait only.** The digitizer takes the screen's native portrait axes.
 - **The display must be awake.** While it is asleep, touches are accepted and dropped. Press `lock` (it
@@ -252,12 +262,73 @@ start, stops delivering frames for 10 seconds, or exits, the view says so and go
 
 ## Capturing HTTPS traffic
 
-Capture works as before: start a capture, scan the WireGuard QR code with the WireGuard app on the phone and
-install and trust the mitmproxy certificate. DarkRide does not (and cannot, without root) do this on the
-device for you. `requiresHttpsCapture` automations and `device.setProxy(...)` start the capture proxy but
-leave the phone's tunnel and certificate to you.
+### Always-on capture
+
+> **Checked on an iPhone on iOS 27:** the profile installs and stays, the pass-through keeps the phone online,
+> a capture records decrypted HTTPS, and the tunnel comes back by itself after a reboot.
+
+The iPhone page's **HTTPS capture setup** card sets a phone up once, from the browser. After that, every
+capture (from the page, an automation, or `device.setProxy`) starts with nothing to do on the phone.
+
+1. **Install the WireGuard app.** The card opens the App Store on the phone. Install WireGuard from the live
+   view. An Apple ID must be signed in on the phone.
+2. **Send the profile.** DarkRide sends a configuration profile over USB (`ios profile add`). It holds the
+   phone's WireGuard tunnel to DarkRide, set to Connect On Demand so it is always up, and DarkRide's mitmproxy
+   certificate.
+3. **Install it.** In Settings, tap **Profile Downloaded**, then **Install**, and enter the passcode if asked.
+   iOS drops a downloaded profile after a few minutes, so send it again if it has gone.
+4. **Trust the certificate.** Settings → General → About → Certificate Trust Settings → turn on the
+   certificate. It is listed under its own name, mitmproxy's: **mitmproxy**. The card shows the name.
+5. **Open WireGuard once.** It takes over the tunnel from the profile the first time it opens.
+
+Apple requires the taps in steps 3 and 4 on a phone that is not supervised. With touch over HID they are
+made in the live view, so the phone can stay plugged into a remote machine. Without WebDriverAgent there is
+no typing from the keyboard: enter a passcode or a search by tapping the phone's on-screen keyboard.
+
+How it works:
+- Each phone gets its own UDP port (51821–51899), so it never collides with Android captures on 51820 or with
+  another phone.
+- Between captures, a pass-through mitmdump serves that port. It forwards everything and decrypts and
+  records nothing, so the phone stays online.
+- Starting a capture swaps in the recording mitmdump on the same port and keys. The phone reconnects by
+  itself: the capture's **connectivity** check turns green when it does. Automations, `device.setProxy` and
+  `device.setTlsProfile` wait for it, up to 30 s. The server log records how long each reconnect took.
+- Every way out of recording brings pass-through back: stop, a crash, or a capture that failed to start.
+  After a server restart, every phone that was set up gets its pass-through again.
+
+Requirements and limits:
+- The phone connects to this machine over the network, not over USB. It must be on a network that reaches
+  this machine's UDP port, normally the same Wi-Fi or LAN. Open that port in the firewall.
+- The address is this machine's LAN address. Set `ios_capture_host` to use another. If it changes, the card
+  says so: send the profile again.
+- While set up, the phone's internet goes through DarkRide all the time. If DarkRide is down, the phone is
+  offline until it is back. **Turn off** on the card removes the profile, then stops the tunnel. A
+  profile that was sent but never installed has nothing to remove. If iOS refuses the removal, the tunnel
+  stays up: remove the profile by hand under Settings → General → VPN & Device Management, or use
+  **Turn off anyway**, which leaves the phone with no internet until the profile is gone.
+- DarkRide cannot read whether the certificate is trusted. If a capture shows HTTPS requests failing their
+  TLS handshake, it is still off.
+- The tunnel carries IPv4 only (`AllowedIPs = 0.0.0.0/0`, as with the QR code). On a network with IPv6, an app
+  that connects over IPv6 bypasses the capture.
+- The card shows what the phone reported up to a minute ago, and asks it again after each button.
+- Apps that pin their certificates still cannot be decrypted (no Frida on iOS).
+- The profile contains the tunnel's private key, as does the QR code. Sending or downloading the profile
+  and showing the QR code all need the `core.traffic:manage` permission. The key is kept in
+  `data/wireguard/<device>.json`, readable by DarkRide's user only on Linux and macOS. The file written
+  for the push is deleted straight after, and any left by a crash are deleted when the server starts.
+- Two phones can be set up at once; each push waits for the one before it.
+
+### By QR code
+
+The card's **Set up with a QR code instead** keeps the old route: scan the WireGuard QR code in the
+WireGuard app, then install and trust the mitmproxy certificate from mitm.it. That tunnel is not on
+demand: switch it on for each capture. It points at the shared port, so it works only while always-on
+capture is off for the phone; the card hides it once the profile has been sent.
 
 ## Configuration
+
+Settings marked "setting" are edited in **Settings → iOS**, which shows the value in force and where it
+comes from. A saved setting takes precedence over its environment variable.
 
 | Setting | Purpose |
 |---|---|
@@ -266,6 +337,7 @@ leave the phone's tunnel and certificate to you.
 | `USBMUXD_SOCKET_ADDRESS` | Reach a usbmuxd on another host. |
 | `ios_fast_stream` setting / `IOS_FAST_STREAM` | `true` for the faster live view. Off by default: see the warning under [Faster live view](#faster-live-view-opt-in). |
 | `ios_wda_bundle_id` setting / `IOS_WDA_BUNDLE_ID` | Bundle id of the installed WebDriverAgent runner, when DarkRide cannot find it by name. |
+| `ios_capture_host` setting | The host an always-on capture profile points the phone at (default: this machine's LAN address). |
 | `ios_touch_backend` setting / `IOS_TOUCH_BACKEND` | `wda` (default), `auto` or `hid`: see [Touch without WebDriverAgent](#touch-without-webdriveragent-ios-27). |
 | `IOS_HID_HELPER_PATH` | Use this `darkride-ios-hid` build instead of the local build or download. |
 

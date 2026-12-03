@@ -17,6 +17,7 @@ const GENERAL: SidebarItem[] = [
   { label: 'APK Analysis', path: '/ui/settings/analysis' },
   { label: 'Cloud Storage', path: '/ui/settings/cloud-storage' },
   { label: 'Traffic', path: '/ui/settings/traffic' },
+  { label: 'iOS', path: '/ui/settings/ios' },
 ];
 
 // Installing, updating and enabling plugins happens in the Plugins workspace
