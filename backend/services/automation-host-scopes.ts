@@ -17,7 +17,7 @@ export const HOST_CALLS: Readonly<Record<string, Readonly<Record<string, string 
     takeScreenshot: null, getAppInfo: null, startApp: null, stopApp: null, pressKey: null, swipe: null, tapAt: null,
     deviceInfo: null, getCurrentAppId: null, getWebViewInfo: null, pressButton: null, gatherDOM: null, searchDOM: null,
     httpGet: null, httpPost: null, setTlsProfile: null, sleep: null,
-    getCredentials: 'core.credentials:read',
+    getCredentials: 'core.credentials:secrets',
     setProxy: 'core.proxies:manage',
   },
   'device.http': {

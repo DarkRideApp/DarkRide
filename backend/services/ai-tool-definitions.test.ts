@@ -645,6 +645,27 @@ describe('registerAllTools', () => {
         expect(cred.password).toBe('********');
       }
     });
+
+    it('masks custom field values and keeps their names, for every caller', async () => {
+      db.insert(schema.credentials).values({
+        appId: 'com.app1',
+        username: 'user1',
+        password: 'password1',
+        customFields: JSON.stringify({ apiKey: 'field-value-123', region: 'eu' }),
+        createdAt: new Date(NOW * 1000),
+        updatedAt: new Date(NOW * 1000),
+      }).run();
+
+      for (const result of [
+        await registry.executeTool('list_credentials', {}),
+        await registry.executeTool('search_credentials', { query: 'app1' }),
+        await registry.executeTool('list_credentials', {}, new Set(['core.admin:*'])),
+      ]) {
+        expect(result[0].customFields).toEqual({ apiKey: '********', region: '********' });
+        expect(JSON.stringify(result)).not.toContain('field-value-123');
+        expect(JSON.stringify(result)).not.toContain('password1');
+      }
+    });
   });
 
   // ── get_system_status ─────────────────────────────────────────

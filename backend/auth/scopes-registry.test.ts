@@ -46,3 +46,14 @@ describe('plugin-registered scopes', () => {
     expect(isSupportedScope('core.apk:read')).toBe(true);
   });
 });
+
+describe('stored secret value scopes', () => {
+  it('registers core.credentials:secrets and core.proxies:secrets in their categories', () => {
+    expect(getScopeMetadata('core.credentials:secrets')?.category).toBe('Credentials');
+    expect(getScopeMetadata('core.proxies:secrets')?.category).toBe('Proxies');
+  });
+
+  it('describes core.credentials:read as returning masked values', () => {
+    expect(getScopeMetadata('core.credentials:read')?.description).toMatch(/masked/i);
+  });
+});

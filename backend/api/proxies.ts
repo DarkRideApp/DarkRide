@@ -2,12 +2,26 @@ import { eq } from 'drizzle-orm';
 import { registerEndpoint } from './api-service';
 import { proxies } from '../db/schema';
 import type { AppDatabase } from '../db/index';
+import type { Request } from 'express';
+import {
+  MASKED_VALUE,
+  PROXIES_SECRETS_SCOPE,
+  formatProxy,
+  restoreMaskedProxyUrl,
+  mayReadSecrets,
+} from '../services/secret-masking';
+
+/** Raw proxy passwords (field and URL) need `core.proxies:secrets`; everyone else gets them masked. */
+function forCaller(req: Request) {
+  const reveal = mayReadSecrets(req.authUser, PROXIES_SECRETS_SCOPE);
+  return (row: typeof proxies.$inferSelect) => formatProxy(row, reveal);
+}
 
 export function registerProxyEndpoints(db: AppDatabase): void {
   // GET /v1/proxy/list — list all proxies with status
-  registerEndpoint('GET', '/v1/proxy/list', (_req, res) => {
+  registerEndpoint('GET', '/v1/proxy/list', (req, res) => {
     const result = db.select().from(proxies).all();
-    res.json({ success: true, data: result });
+    res.json({ success: true, data: result.map(forCaller(req)) });
   }, { requires: ['core.proxies:manage'] });
 
   // POST /v1/proxy/add — add new proxy
@@ -30,7 +44,7 @@ export function registerProxyEndpoints(db: AppDatabase): void {
 
     const inserted = db.select().from(proxies).all();
     const proxy = inserted[inserted.length - 1];
-    res.status(201).json({ success: true, data: proxy });
+    res.status(201).json({ success: true, data: forCaller(req)(proxy) });
   }, { requires: ['core.proxies:manage'] });
 
   // GET /v1/proxy/view/:id — view proxy details
@@ -47,7 +61,7 @@ export function registerProxyEndpoints(db: AppDatabase): void {
       return;
     }
 
-    res.json({ success: true, data: proxy });
+    res.json({ success: true, data: forCaller(req)(proxy) });
   }, { requires: ['core.proxies:manage'] });
 
   // PUT /v1/proxy/update/:id — update proxy config
@@ -65,9 +79,12 @@ export function registerProxyEndpoints(db: AppDatabase): void {
     }
 
     const updates: Record<string, any> = {};
-    if (req.body.url !== undefined) updates.url = req.body.url;
+    // A masked URL or password sent back unchanged (a client that read masked values) keeps what is stored.
+    if (req.body.url !== undefined) {
+      updates.url = typeof req.body.url === 'string' ? restoreMaskedProxyUrl(req.body.url, existing.url) : req.body.url;
+    }
     if (req.body.username !== undefined) updates.username = req.body.username;
-    if (req.body.password !== undefined) updates.password = req.body.password;
+    if (req.body.password !== undefined && req.body.password !== MASKED_VALUE) updates.password = req.body.password;
     if (req.body.enabled !== undefined) updates.enabled = req.body.enabled;
 
     if (Object.keys(updates).length > 0) {
@@ -75,7 +92,7 @@ export function registerProxyEndpoints(db: AppDatabase): void {
     }
 
     const updated = db.select().from(proxies).where(eq(proxies.id, id)).all()[0];
-    res.json({ success: true, data: updated });
+    res.json({ success: true, data: forCaller(req)(updated) });
   }, { requires: ['core.proxies:manage'] });
 
   // DELETE /v1/proxy/delete/:id — remove proxy
@@ -112,7 +129,7 @@ export function registerProxyEndpoints(db: AppDatabase): void {
 
     db.update(proxies).set({ enabled: true }).where(eq(proxies.id, id)).run();
     const updated = db.select().from(proxies).where(eq(proxies.id, id)).all()[0];
-    res.json({ success: true, data: updated });
+    res.json({ success: true, data: forCaller(req)(updated) });
   }, { requires: ['core.proxies:manage'] });
 
   // POST /v1/proxy/disable/:id — disable proxy
@@ -131,6 +148,6 @@ export function registerProxyEndpoints(db: AppDatabase): void {
 
     db.update(proxies).set({ enabled: false }).where(eq(proxies.id, id)).run();
     const updated = db.select().from(proxies).where(eq(proxies.id, id)).all()[0];
-    res.json({ success: true, data: updated });
+    res.json({ success: true, data: forCaller(req)(updated) });
   }, { requires: ['core.proxies:manage'] });
 }

@@ -17,7 +17,8 @@ export function ClientCertModal({ cert, onClose, onSaved }: ClientCertModalProps
     Array.isArray(cert?.hostnames) ? cert.hostnames.join('\n') : ''
   );
   const [certPem, setCertPem] = useState(cert?.certPem || '');
-  const [keyPem, setKeyPem] = useState(cert?.keyPem || '');
+  // The API never returns a stored private key. When editing, a blank key keeps the stored one.
+  const [keyPem, setKeyPem] = useState('');
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -53,8 +54,12 @@ export function ClientCertModal({ cert, onClose, onSaved }: ClientCertModalProps
       name: name.trim(),
       hostnames: hostnameArray,
       certPem: certPem.trim(),
-      keyPem: keyPem.trim(),
     };
+    if (keyPem.trim()) body.keyPem = keyPem.trim();
+    else if (!isEdit) {
+      setError('Private key is required');
+      return;
+    }
 
     setSaving(true);
     try {
@@ -171,7 +176,9 @@ export function ClientCertModal({ cert, onClose, onSaved }: ClientCertModalProps
           className="form-input"
           value={keyPem}
           onChange={(e) => setKeyPem(e.target.value)}
-          placeholder="-----BEGIN PRIVATE KEY-----&#10;...&#10;-----END PRIVATE KEY-----"
+          placeholder={isEdit && cert?.hasKey
+            ? 'A private key is stored. Leave blank to keep it, or paste a new one to replace it.'
+            : '-----BEGIN PRIVATE KEY-----\n...\n-----END PRIVATE KEY-----'}
           rows={6}
           style={{ fontFamily: 'var(--font-mono)', fontSize: 12, resize: 'vertical' }}
           data-testid="cert-key-input"

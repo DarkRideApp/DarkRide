@@ -2,6 +2,7 @@
  * Signed-in API sessions for the specs that check what a script may do with its author's scopes.
  */
 
+import { randomUUID } from 'crypto';
 import { expect, type APIRequestContext, type Browser } from '@playwright/test';
 import {
   API_BASE,
@@ -23,7 +24,7 @@ export async function signInAdmin(browser: Browser): Promise<Session> {
 
 /** A user who can edit and run automations but holds none of the scopes a script's gated calls need. */
 export async function signInWriter(browser: Browser, adminSession: Session, scopes: string[] = WRITER_SCOPES): Promise<Session> {
-  const username = `script-writer-${Date.now()}`;
+  const username = `script-writer-${randomUUID().slice(0, 8)}`;
   const password = 'script-writer-pw-789';
   const claimToken = await createLimitedUser(adminSession.request, adminSession.csrf, username, scopes);
   const request = (await browser.newContext()).request;

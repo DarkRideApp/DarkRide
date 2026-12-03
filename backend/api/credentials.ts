@@ -2,21 +2,20 @@ import { eq } from 'drizzle-orm';
 import { registerEndpoint } from './api-service';
 import { credentials } from '../db/schema';
 import type { AppDatabase } from '../db/index';
+import type { Request } from 'express';
+import {
+  CREDENTIALS_SECRETS_SCOPE,
+  MASKED_VALUE,
+  formatCredential,
+  mayReadSecrets,
+  parseCustomFields,
+  restoreMaskedCustomFields,
+} from '../services/secret-masking';
 
-function parseCustomFields(raw: string | null): Record<string, string> | null {
-  if (!raw) return null;
-  try {
-    return JSON.parse(raw);
-  } catch {
-    return null;
-  }
-}
-
-function formatCredential(row: any) {
-  return {
-    ...row,
-    customFields: parseCustomFields(row.customFields),
-  };
+/** Raw passwords and custom field values need `core.credentials:secrets`; everyone else gets them masked. */
+function forCaller(req: Request) {
+  const reveal = mayReadSecrets(req.authUser, CREDENTIALS_SECRETS_SCOPE);
+  return (row: typeof credentials.$inferSelect) => formatCredential(row, reveal);
 }
 
 export function registerCredentialsEndpoints(db: AppDatabase): void {
@@ -30,7 +29,7 @@ export function registerCredentialsEndpoints(db: AppDatabase): void {
     } else {
       result = query.all();
     }
-    res.json({ success: true, data: result.map(formatCredential) });
+    res.json({ success: true, data: result.map(forCaller(req)) });
   }, { requires: ['core.credentials:read'] });
 
   // POST /v1/credentials/add — create a new credential
@@ -66,7 +65,7 @@ export function registerCredentialsEndpoints(db: AppDatabase): void {
     const all = db.select().from(credentials).all();
     const inserted = all[all.length - 1];
 
-    res.status(201).json({ success: true, data: formatCredential(inserted) });
+    res.status(201).json({ success: true, data: forCaller(req)(inserted) });
   }, { requires: ['core.credentials:write'] });
 
   // PUT /v1/credentials/update/:id — partial update
@@ -91,9 +90,17 @@ export function registerCredentialsEndpoints(db: AppDatabase): void {
     const updates: Record<string, any> = { updatedAt: new Date() };
     if (req.body.appId !== undefined) updates.appId = req.body.appId;
     if (req.body.username !== undefined) updates.username = req.body.username;
-    if (req.body.password !== undefined) updates.password = req.body.password;
+    // The mask sent back unchanged (a client that read masked values) keeps what is stored.
+    if (req.body.password !== undefined && req.body.password !== MASKED_VALUE) updates.password = req.body.password;
     if (req.body.customFields !== undefined) {
-      updates.customFields = req.body.customFields ? JSON.stringify(req.body.customFields) : null;
+      const incoming = req.body.customFields;
+      updates.customFields = incoming
+        ? JSON.stringify(
+            typeof incoming === 'object' && !Array.isArray(incoming)
+              ? restoreMaskedCustomFields(incoming, parseCustomFields(existing.customFields))
+              : incoming,
+          )
+        : null;
     }
 
     db.update(credentials).set(updates).where(eq(credentials.id, id)).run();
@@ -104,7 +111,7 @@ export function registerCredentialsEndpoints(db: AppDatabase): void {
       .where(eq(credentials.id, id))
       .all()[0];
 
-    res.json({ success: true, data: formatCredential(updated) });
+    res.json({ success: true, data: forCaller(req)(updated) });
   }, { requires: ['core.credentials:write'] });
 
   // DELETE /v1/credentials/delete/:id — delete by id

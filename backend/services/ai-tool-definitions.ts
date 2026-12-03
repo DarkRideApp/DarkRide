@@ -16,6 +16,7 @@ import type { TriggerType } from '../../shared/types/api';
 import type { AutomationScheduler } from './automation-scheduler';
 import { validateScheduleConfig } from './schedule-validator';
 import { registerApiGetTool } from './api-get-tool';
+import { formatCredential, maskPassword, maskProxyUrl } from './secret-masking';
 import { clearAuthor } from './automation-authors';
 import type { AutomationCompiler } from './automation-compiler';
 import type { CaptureSessionManager } from './capture-session-manager';
@@ -94,23 +95,6 @@ function truncate(value: string | null | undefined, maxLen: number): string | nu
   return value.slice(0, maxLen) + '...';
 }
 
-/** Mask a password string as '********'. */
-function maskPassword(_password: string | null | undefined): string {
-  return '********';
-}
-
-/** Mask credential fields in a proxy URL (replace user:pass@ with user:****@). */
-function maskProxyUrl(url: string): string {
-  try {
-    const parsed = new URL(url);
-    if (parsed.password) {
-      parsed.password = '****';
-    }
-    return parsed.toString();
-  } catch {
-    return url;
-  }
-}
 
 /**
  * Spawn a Frida session, wait, collect messages, then stop. Shared by the
@@ -841,7 +825,7 @@ export function registerAllTools(
   registry.register({
     name: 'search_credentials',
     description:
-      'Search credentials by app ID or username substring. Passwords are always masked.',
+      'Search credentials by app ID or username substring. Passwords and custom field values are always masked.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -867,16 +851,13 @@ export function registerAllTools(
           ),
         )
         .all();
-      return rows.map((r) => ({
-        ...r,
-        password: maskPassword(r.password),
-      }));
+      return rows.map((r) => formatCredential(r, false));
     },
   });
 
   registry.register({
     name: 'list_credentials',
-    description: 'List all stored credentials. Passwords are always masked.',
+    description: 'List all stored credentials. Passwords and custom field values are always masked.',
     inputSchema: {
       type: 'object',
       properties: {},
@@ -885,10 +866,7 @@ export function registerAllTools(
     requiredScope: 'core.credentials:read',
     async execute() {
       const rows = db.select().from(schema.credentials).all();
-      return rows.map((r) => ({
-        ...r,
-        password: maskPassword(r.password),
-      }));
+      return rows.map((r) => formatCredential(r, false));
     },
   });
 

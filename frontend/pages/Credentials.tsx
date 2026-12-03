@@ -13,6 +13,9 @@ import type { Credential } from '../../shared/types/api';
 import { useAuthOptional } from '@darkrideapp/plugin-sdk/react';
 import { AccessDenied } from '../components/auth/AccessDenied';
 
+/** What the API returns in place of a secret when the caller lacks core.credentials:secrets. */
+const MASKED_VALUE = '********';
+
 export function Credentials() {
   useDocumentTitle('Credentials');
   const auth = useAuthOptional();
@@ -25,6 +28,8 @@ export function Credentials() {
   const [appIdInput, setAppIdInput] = useState('');
   const [usernameInput, setUsernameInput] = useState('');
   const [passwordInput, setPasswordInput] = useState('');
+  // Editing an entry whose secrets came back masked: a blank password keeps the stored one.
+  const [secretsMasked, setSecretsMasked] = useState(false);
   const [customFieldsInput, setCustomFieldsInput] = useState('');
   const [customFieldsError, setCustomFieldsError] = useState('');
   const [deleteConfirm, setDeleteConfirm] = useState<Credential | null>(null);
@@ -51,6 +56,7 @@ export function Credentials() {
     setPasswordInput('');
     setCustomFieldsInput('');
     setCustomFieldsError('');
+    setSecretsMasked(false);
     setEditingId(null);
   };
 
@@ -63,7 +69,9 @@ export function Credentials() {
     setEditingId(cred.id);
     setAppIdInput(cred.appId);
     setUsernameInput(cred.username);
-    setPasswordInput(cred.password);
+    const masked = cred.password === MASKED_VALUE;
+    setSecretsMasked(masked);
+    setPasswordInput(masked ? '' : cred.password);
     setCustomFieldsInput(cred.customFields ? JSON.stringify(cred.customFields, null, 2) : '');
     setCustomFieldsError('');
     setShowModal(true);
@@ -86,7 +94,9 @@ export function Credentials() {
   };
 
   const handleSave = async () => {
-    if (!appIdInput.trim() || !usernameInput.trim() || !passwordInput.trim()) return;
+    if (!appIdInput.trim() || !usernameInput.trim()) return;
+    // A new entry needs a password; an edit with the password left blank keeps the stored one.
+    if (!editingId && !passwordInput.trim()) return;
 
     let customFields: Record<string, string> | undefined;
     if (customFieldsInput.trim()) {
@@ -100,7 +110,7 @@ export function Credentials() {
         await ws.sendRestApi('PUT', `/v1/credentials/update/${editingId}`, {
           appId: appIdInput.trim(),
           username: usernameInput.trim(),
-          password: passwordInput.trim(),
+          ...(passwordInput.trim() ? { password: passwordInput.trim() } : {}),
           customFields: customFields ?? null,
         });
       } else {
@@ -281,7 +291,7 @@ export function Credentials() {
               type="password"
               value={passwordInput}
               onChange={e => setPasswordInput(e.target.value)}
-              placeholder="password"
+              placeholder={editingId ? 'Leave blank to keep the current password' : 'password'}
               data-testid="password-input"
             />
           </div>
@@ -296,6 +306,11 @@ export function Credentials() {
               rows={3}
               data-testid="customfields-input"
             />
+            {secretsMasked && (
+              <small style={{ color: 'var(--text-muted)', fontSize: 11 }} data-testid="customfields-masked-hint">
+                Values shown as {MASKED_VALUE} are kept as stored unless you replace them.
+              </small>
+            )}
             {customFieldsError && (
               <small style={{ color: 'var(--danger, #e74c3c)', fontSize: 11 }}>{customFieldsError}</small>
             )}

@@ -74,7 +74,9 @@ describe('Client Certs API', () => {
       expect(res.body.data.name).toBe('PortAventura');
       expect(res.body.data.hostnames).toEqual(['cms-v2.adventurelabs.xyz', 'api-v2.adventurelabs.xyz']);
       expect(res.body.data.certPem).toBe(VALID_CERT);
-      expect(res.body.data.keyPem).toBe(VALID_KEY);
+      expect(res.body.data.keyPem).toBeUndefined();
+      expect(res.body.data.hasKey).toBe(true);
+      expect(JSON.stringify(res.body)).not.toContain(VALID_KEY);
       expect(res.body.data.enabled).toBe(true);
       expect(res.body.data.id).toBeDefined();
       expect(res.body.data.createdAt).toBeDefined();
@@ -269,7 +271,9 @@ describe('Client Certs API', () => {
 
       expect(res.status).toBe(200);
       expect(res.body.data.certPem).toBe(newCert);
-      expect(res.body.data.keyPem).toBe(newKey);
+      expect(res.body.data.keyPem).toBeUndefined();
+      expect(res.body.data.hasKey).toBe(true);
+      expect(db.select().from(schema.clientCerts).all()[0].keyPem).toBe(newKey);
     });
 
     it('should update enabled field', async () => {
@@ -425,6 +429,68 @@ describe('Client Certs API', () => {
     it('should return 400 for invalid id', async () => {
       const res = await request(app).patch('/v1/certs/abc/toggle');
       expect(res.status).toBe(400);
+    });
+  });
+
+  describe('private keys', () => {
+    function seed() {
+      db.insert(schema.clientCerts).values({
+        name: 'Cert',
+        hostnames: '["api.example.com"]',
+        certPem: VALID_CERT,
+        keyPem: VALID_KEY,
+        enabled: true,
+        createdAt: new Date(),
+      }).run();
+    }
+
+    const asCaller = (via: 'session' | 'apikey', scopes: string[]) => {
+      clearEndpoints();
+      registerClientCertEndpoints(db as any, mockBroadcast);
+      const a = express();
+      a.use(express.json());
+      a.use((req, _res, next) => {
+        req.authUser = { userId: 1, username: 'tester', via, effectiveScopes: new Set(scopes) };
+        next();
+      });
+      a.use(getApiRouter());
+      return a;
+    };
+
+    it('never returns the private key from any route, whoever calls', async () => {
+      const callers = [
+        createApp(db),
+        asCaller('session', ['core.admin:*']),
+        asCaller('apikey', ['core.admin:*']),
+        asCaller('apikey', ['core.traffic:manage', 'core.credentials:secrets', 'core.proxies:secrets']),
+      ];
+      for (const app of callers) {
+        db.delete(schema.clientCerts).run();
+        seed();
+        const id = db.select().from(schema.clientCerts).all()[0].id;
+        const responses = [
+          await request(app).get('/v1/certs'),
+          await request(app).put(`/v1/certs/${id}`).send({ name: 'Renamed' }),
+          await request(app).patch(`/v1/certs/${id}/toggle`),
+          await request(app).post('/v1/certs').send({ name: 'New', hostnames: [], certPem: VALID_CERT, keyPem: VALID_KEY }),
+        ];
+        for (const res of responses) {
+          expect(res.status).toBeLessThan(300);
+          expect(JSON.stringify(res.body)).not.toContain('PRIVATE KEY');
+          expect(JSON.stringify(res.body)).not.toContain('keyPem');
+        }
+        expect(responses[0].body.data[0].hasKey).toBe(true);
+        expect(responses[0].body.data[0].certPem).toBe(VALID_CERT);
+      }
+    });
+
+    it('keeps the stored key when an update leaves keyPem out', async () => {
+      seed();
+      const res = await request(app).put('/v1/certs/1').send({ name: 'Renamed', hostnames: ['b.example.com'], certPem: VALID_CERT });
+
+      expect(res.status).toBe(200);
+      expect(res.body.data.hasKey).toBe(true);
+      expect(db.select().from(schema.clientCerts).all()[0].keyPem).toBe(VALID_KEY);
     });
   });
 });

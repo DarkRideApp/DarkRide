@@ -34,8 +34,8 @@ const HOST_ONLY: Record<string, string[]> = {
 };
 
 describe('requiredHostScope', () => {
-  it('asks for the credentials read scope before a script reads stored credentials', () => {
-    expect(requiredHostScope('device', 'getCredentials')).toBe('core.credentials:read');
+  it('asks for the credentials secrets scope before a script reads stored credentials, since it returns the raw password', () => {
+    expect(requiredHostScope('device', 'getCredentials')).toBe('core.credentials:secrets');
   });
 
   it('asks for the proxies scope before a script changes the proxy, on both namespaces', () => {
