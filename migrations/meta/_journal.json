@@ -617,6 +617,13 @@
       "when": 1791968514150,
       "tag": "0104_automation_authors",
       "breakpoints": true
+    },
+    {
+      "idx": 105,
+      "version": "7",
+      "when": 1791968515150,
+      "tag": "0105_secrets_scopes",
+      "breakpoints": true
     }
   ]
 }

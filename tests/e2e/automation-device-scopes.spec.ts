@@ -7,7 +7,7 @@
 
 import { test, expect } from '@playwright/test';
 import { API_BASE, waitForBackend, loginAsAdmin } from './helpers/auth';
-import { signInAdmin, signInWriter, send, runScript, waitForTool, type Session } from './helpers/script-sessions';
+import { signInAdmin, signInWriter, send, runScript, waitForTool, WRITER_SCOPES, type Session } from './helpers/script-sessions';
 
 const APP_ID = 'com.e2e.device-scopes';
 const SECRET = 'e2e-secret';
@@ -66,7 +66,15 @@ test.describe('Script access to credentials and proxies', () => {
         const id = await createScript(writer, 'e2e writer credentials', CREDENTIALS_SCRIPT, ids);
         const run = await runScript(writer, id);
         expect(run.success).toBe(false);
-        expect(run.error).toContain('Insufficient scope: core.credentials:read required for device.getCredentials');
+        expect(run.error).toContain('Insufficient scope: core.credentials:secrets required for device.getCredentials');
+      });
+
+      await test.step('a credentials script saved by a user with only the credentials read scope is refused', async () => {
+        const reader = await signInWriter(browser, admin, [...WRITER_SCOPES, 'core.credentials:read']);
+        const id = await createScript(reader, 'e2e reader credentials', CREDENTIALS_SCRIPT, ids);
+        const run = await runScript(reader, id);
+        expect(run.success).toBe(false);
+        expect(run.error).toContain('Insufficient scope: core.credentials:secrets required for device.getCredentials');
       });
 
       await test.step('the same script saved by an admin runs, even when the writer starts it', async () => {
@@ -77,7 +85,7 @@ test.describe('Script access to credentials and proxies', () => {
         await send(writer, 'put', `/v1/automation/update/${id}`, { code: CREDENTIALS_SCRIPT });
         const after = await runScript(admin, id);
         expect(after.success).toBe(false);
-        expect(after.error).toContain('Insufficient scope: core.credentials:read');
+        expect(after.error).toContain('Insufficient scope: core.credentials:secrets');
       });
 
       await test.step('device.setProxy and http.setProxy need the proxies scope', async () => {
@@ -135,7 +143,7 @@ test.describe('Script access to credentials and proxies', () => {
 
       const run = await runScript(admin, id);
       expect(run.success).toBe(false);
-      expect(run.error).toContain('Insufficient scope: core.credentials:read');
+      expect(run.error).toContain('Insufficient scope: core.credentials:secrets');
     } finally {
       for (const id of ids) await send(admin, 'delete', `/v1/automation/delete/${id}`);
       if (credentialId) await send(admin, 'delete', `/v1/credentials/delete/${credentialId}`);
@@ -182,6 +190,36 @@ test.describe('Script access to credentials and proxies', () => {
       });
     } finally {
       for (const id of ids) await send(admin, 'delete', `/v1/automation/delete/${id}`);
+      if (credentialId) await send(admin, 'delete', `/v1/credentials/delete/${credentialId}`);
+    }
+  });
+
+  test('the credential list masks stored values for a browser session without the secrets scope', async ({ browser }) => {
+    test.setTimeout(90_000);
+    const admin = await signInAdmin(browser);
+    let credentialId = 0;
+    try {
+      const credential = await send(admin, 'post', '/v1/credentials/add', {
+        appId: APP_ID, username: 'alice', password: SECRET, customFields: { apiKey: `${SECRET}-field` },
+      });
+      credentialId = credential.body.data.id;
+
+      const list = async (s: Session) => {
+        const res = await s.request.get(`${API_BASE}/v1/credentials/list?appId=${APP_ID}`);
+        expect(res.status()).toBe(200);
+        return (await res.json()).data[0];
+      };
+
+      const reader = await signInWriter(browser, admin, ['core.credentials:read']);
+      const masked = await list(reader);
+      expect(masked.password).toBe('********');
+      expect(masked.customFields).toEqual({ apiKey: '********' });
+      expect(JSON.stringify(masked)).not.toContain(SECRET);
+
+      const revealer = await signInWriter(browser, admin, ['core.credentials:read', 'core.credentials:secrets']);
+      expect((await list(revealer)).password).toBe(SECRET);
+      expect((await list(admin)).password).toBe(SECRET);
+    } finally {
       if (credentialId) await send(admin, 'delete', `/v1/credentials/delete/${credentialId}`);
     }
   });

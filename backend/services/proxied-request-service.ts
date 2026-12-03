@@ -236,7 +236,8 @@ export class ProxiedRequestService {
         if (row.username) parsed.username = row.username;
         if (row.password) parsed.password = row.password;
         const cacheKey = parsed.toString();
-        const displayUrl = row.username ? `${parsed.protocol}//${parsed.host}` : row.url;
+        // The label goes out in responses and broadcasts, so it never carries a user name or password.
+        const displayUrl = parsed.username || parsed.password ? `${parsed.protocol}//${parsed.host}` : row.url;
 
         return this.getOrCreateAgent(cacheKey, () => this.buildAgent(cacheKey), displayUrl);
       }

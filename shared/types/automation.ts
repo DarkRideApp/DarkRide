@@ -277,7 +277,7 @@ export interface DeviceAPI {
   httpGet(url: string, options?: HttpRequestOptions): Promise<HttpResponse>;
   httpPost(url: string, body: any, options?: HttpRequestOptions): Promise<HttpResponse>;
 
-  // Credentials (the script author needs core.credentials:read)
+  // Credentials (the script author needs core.credentials:secrets)
   getCredentials(appId: string): Promise<{ username: string; password: string; customFields: Record<string, string> }>;
 
   // Proxy (the script author needs core.proxies:manage)

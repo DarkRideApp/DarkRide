@@ -1,5 +1,10 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
-import { clearEndpoints, registerEndpoint } from '../api/api-service';
+import { clearEndpoints, getRegisteredEndpoints, registerEndpoint } from '../api/api-service';
+import { registerCredentialsEndpoints } from '../api/credentials';
+import { registerProxyEndpoints } from '../api/proxies';
+import { registerClientCertEndpoints } from '../api/client-certs';
+import { createTestDb } from '../test-utils/create-test-db';
+import * as schema from '../db/schema';
 import { AiToolRegistry, type ToolCaller } from './ai-tools';
 import {
   API_GET_MAX_CHARS,
@@ -547,5 +552,59 @@ describe('unattended callers', () => {
     await expect(
       registry.executeTool('darkride_api_get', { path: '/disney-menus/status' }, new Set(['core.admin:*']), true, caller(['core.admin:*'])),
     ).rejects.toThrow();
+  });
+});
+
+describe('stored secret values', () => {
+  const PASSWORD = 'pw-c41e9a07';
+  const PROXY_PASSWORD = 'proxy-pw-2d7b';
+  const KEY = '-----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----';
+
+  function seed() {
+    const db = createTestDb();
+    const now = new Date();
+    db.insert(schema.credentials).values({ appId: 'com.a', username: 'alice', password: PASSWORD, customFields: JSON.stringify({ apiKey: PASSWORD }), createdAt: now, updatedAt: now }).run();
+    db.insert(schema.proxies).values({ url: `http://bob:${PROXY_PASSWORD}@proxy.example.com:8080`, username: 'bob', password: PROXY_PASSWORD, createdAt: now }).run();
+    db.insert(schema.clientCerts).values({ name: 'c', hostnames: '[]', certPem: 'cert', keyPem: KEY, createdAt: now }).run();
+    clearEndpoints();
+    registerCredentialsEndpoints(db as any);
+    registerProxyEndpoints(db as any);
+    registerClientCertEndpoints(db as any, () => {});
+    return db;
+  }
+
+  function expectNoSecret(result: unknown) {
+    const text = JSON.stringify(result);
+    expect(text).not.toContain(PASSWORD);
+    expect(text).not.toContain(PROXY_PASSWORD);
+    expect(text).not.toContain('PRIVATE KEY');
+  }
+
+  it.each(['/v1/credentials/list', '/v1/proxy/list', '/v1/proxy/view/1', '/v1/certs'])(
+    'refuses %s even for a caller holding every secrets scope',
+    async (path) => {
+      seed();
+      const result = await runApiGet({ path }, caller(['core.admin:*', 'core.credentials:secrets', 'core.proxies:secrets']));
+      expect(result.status).toBe(403);
+      expectNoSecret(result);
+    },
+  );
+
+  it('would still mask if a credential or proxy handler were reachable, because the handler sees the MCP caller\'s scopes', async () => {
+    seed();
+    const handlerOf = (path: string) => getRegisteredEndpoints().find((e) => e.method === 'GET' && e.path === path)!.handler;
+    registerEndpoint('GET', '/disney-menus/list-a', handlerOf('/v1/credentials/list'), { requires: ['core.credentials:read'] });
+    registerEndpoint('GET', '/disney-menus/list-b', handlerOf('/v1/proxy/list'), { requires: ['core.proxies:manage'] });
+
+    const a = await runApiGet({ path: '/disney-menus/list-a' }, caller(['core.credentials:read']));
+    const b = await runApiGet({ path: '/disney-menus/list-b' }, caller(['core.proxies:manage']));
+    expect(a.status).toBe(200);
+    expect(b.status).toBe(200);
+    expect((a.body as any).data[0].password).toBe('********');
+    expect((b.body as any).data[0].password).toBe('********');
+    expectNoSecret([a, b]);
+
+    const revealed = await runApiGet({ path: '/disney-menus/list-a' }, caller(['core.credentials:read', 'core.credentials:secrets']));
+    expect((revealed.body as any).data[0].password).toBe(PASSWORD);
   });
 });
