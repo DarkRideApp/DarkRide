@@ -209,13 +209,23 @@ WebDriverAgent and no Apple account**. It needs:
   it against the sha256 pinned in `backend/services/ios/hid-helper-binary.ts`, as it does for go-ios. No Go
   is needed. The build is reproducible, so `npm run ios:hid:build` (needs Go) gives the same file as the
   release. A local build, or `IOS_HID_HELPER_PATH`, takes precedence over the download.
-- **The `ios_touch_backend` setting** (or `IOS_TOUCH_BACKEND`):
-  - `auto` uses HID when it works for the device and WebDriverAgent otherwise.
-  - `hid` uses HID only, and reports why when it cannot.
-  - `wda`, the default, never uses HID.
+- **Touch input in Settings → iOS** (the `ios_touch_backend` setting, or `IOS_TOUCH_BACKEND`):
+  - **Touch over HID** (`hid`) uses HID only, and reports why when it cannot.
+  - **Automatic** (`auto`) uses HID when it works for the device and WebDriverAgent otherwise.
+  - **WebDriverAgent only** (`wda`), the default, never uses HID.
+
+  The page shows the mode in force, including one set by `IOS_TOUCH_BACKEND`; a value saved there takes
+  precedence over the variable. A change applies from the next touch. Reopen a live view that is already
+  open, so it measures the screen the new way.
 
 Typing and the UI tree still need WebDriverAgent. Without WebDriverAgent, the live view and scripts work in
-the screenshot's pixel size instead of points. Two limits:
+the screenshot's pixel size instead of points.
+
+In the live view, click to tap, hold still for half a second to long-press, and drag to swipe. The phone gets
+the whole gesture when you let go of the mouse, as a straight line from where you pressed to where you let go,
+taking as long as the mouse was moving (0.1 to 1 s). It does not follow the mouse while the button is down.
+When touch is off, a note under the live view says why (for example "WebDriverAgent is not running", with a
+link to Settings → iOS on iOS 27 and later), and a tap or swipe that fails says what went wrong. Two limits:
 
 - **Portrait only.** The digitizer takes the screen's native portrait axes.
 - **The display must be awake.** While it is asleep, touches are accepted and dropped. Press `lock` (it
@@ -318,6 +328,9 @@ demand: switch it on for each capture. It points at the shared port, so it works
 capture is off for the phone; the card hides it once the profile has been sent.
 
 ## Configuration
+
+Settings marked "setting" are edited in **Settings → iOS**, which shows the value in force and where it
+comes from. A saved setting takes precedence over its environment variable.
 
 | Setting | Purpose |
 |---|---|

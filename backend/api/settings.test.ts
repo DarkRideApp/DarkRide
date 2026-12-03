@@ -197,6 +197,72 @@ describe('Settings API Endpoints', () => {
     });
   });
 
+  // The docs named these settings, but the API refused every one of them.
+  describe('iOS settings', () => {
+    it('stores each iOS setting, normalized', async () => {
+      for (const [key, sent, stored] of [
+        ['ios_touch_backend', ' HID ', 'hid'],
+        ['ios_fast_stream', 'TRUE', 'true'],
+        ['ios_wda_bundle_id', 'com.example.WebDriverAgentRunner.xctrunner', 'com.example.WebDriverAgentRunner.xctrunner'],
+        ['ios_capture_host', 'darkride.lan', 'darkride.lan'],
+      ]) {
+        const res = await request(app).put(`/v1/settings/${key}`).send({ value: sent });
+        expect(res.status, key).toBe(200);
+        expect(db.select().from(settings).where(eq(settings.key, key)).all()[0]?.value).toBe(stored);
+      }
+    });
+
+    it('refuses a value the code would not understand, and stores nothing', async () => {
+      for (const [key, bad] of [
+        ['ios_touch_backend', 'xcuitest'],
+        ['ios_fast_stream', 'maybe'],
+        ['ios_wda_bundle_id', 'not a bundle id'],
+        ['ios_capture_host', '192.168.1.10:51821'],
+      ]) {
+        const res = await request(app).put(`/v1/settings/${key}`).send({ value: bad });
+        expect(res.status, key).toBe(400);
+        expect(res.body.error).toMatch(new RegExp(key));
+      }
+      expect(db.select().from(settings).all()).toEqual([]);
+    });
+
+    it('can be cleared back to its default', async () => {
+      await request(app).put('/v1/settings/ios_touch_backend').send({ value: 'auto' });
+      expect((await request(app).delete('/v1/settings/ios_touch_backend')).status).toBe(200);
+      expect(db.select().from(settings).all()).toEqual([]);
+    });
+
+    describe('GET /v1/ios/settings', () => {
+      const saved = { ...process.env };
+      afterEach(() => {
+        for (const k of ['IOS_TOUCH_BACKEND', 'IOS_FAST_STREAM', 'IOS_WDA_BUNDLE_ID']) {
+          if (saved[k] === undefined) delete process.env[k];
+          else process.env[k] = saved[k];
+        }
+      });
+
+      it('gives the value in force: the setting, else the env var, else the default', async () => {
+        delete process.env.IOS_WDA_BUNDLE_ID;
+        process.env.IOS_TOUCH_BACKEND = 'HID';
+        process.env.IOS_FAST_STREAM = 'yes';
+        db.insert(settings).values({ key: 'ios_fast_stream', value: 'false' }).run();
+        const res = await request(app).get('/v1/ios/settings');
+        expect(res.status).toBe(200);
+        const byKey = Object.fromEntries(res.body.data.map((s: any) => [s.key, s]));
+        expect(byKey.ios_touch_backend).toEqual({ key: 'ios_touch_backend', value: 'hid', source: 'env', env: 'IOS_TOUCH_BACKEND' });
+        expect(byKey.ios_fast_stream).toEqual({ key: 'ios_fast_stream', value: 'false', source: 'setting', env: 'IOS_FAST_STREAM' });
+        expect(byKey.ios_wda_bundle_id).toEqual({ key: 'ios_wda_bundle_id', value: '', source: 'default', env: 'IOS_WDA_BUNDLE_ID' });
+        expect(byKey.ios_capture_host).toEqual({ key: 'ios_capture_host', value: '', source: 'default', env: null });
+      });
+
+      it('reads an env value the way the device manager does', async () => {
+        process.env.IOS_TOUCH_BACKEND = 'nonsense';
+        const res = await request(app).get('/v1/ios/settings');
+        expect(res.body.data.find((s: any) => s.key === 'ios_touch_backend')).toMatchObject({ value: 'wda', source: 'env' });
+      });
+    });
+  });
+
   describe('GET /v1/settings/list', () => {
     it('should return empty array when no settings', async () => {
       const res = await request(app).get('/v1/settings/list');

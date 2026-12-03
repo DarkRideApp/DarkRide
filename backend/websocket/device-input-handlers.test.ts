@@ -275,9 +275,12 @@ describe('device-stream-started', () => {
 
     expect(ios.launchWda).toHaveBeenCalledWith('ios-pt', { waitMs: 10_000 });
 
-    // Taps arrive in the reported (point) space and go to WDA unchanged.
+    // Taps arrive in the reported (point) space and go to WDA unchanged, on release.
     await handler('device-touch')({ deviceId: 'ios-pt', eventType: 'down', x: 196, y: 426 }, ws);
+    expect(ios.wdaTap).not.toHaveBeenCalled();
+    await handler('device-touch')({ deviceId: 'ios-pt', eventType: 'up', x: 196, y: 426 }, ws);
     expect(ios.wdaTap).toHaveBeenCalledWith('ios-pt', 196, 426, { width: 393, height: 852 });
+    expect(ws.ofType('device-touch-state').at(-1)).toEqual({ type: 'device-touch-state', deviceId: 'ios-pt', available: true });
 
     const ws2 = fakeWs();
     await handler('device-stream-restart')({ deviceId: 'ios-pt', viewerId: 'v2' }, ws2);
@@ -303,6 +306,7 @@ describe('device-stream-started', () => {
       wdaWindowSize: vi.fn(async () => { if (!up) throw new Error('not running'); return { width: 393, height: 852 }; }),
       wdaTap: vi.fn(async () => ({ success: true })),
       wdaSwipe: vi.fn(async () => ({ success: true })),
+      touchUnavailableReason: vi.fn(async () => 'Touch is off: WebDriverAgent is not running on this iPhone.'),
       screenshotWithFallback: async () => ({ image: 'UE5H', format: 'png' }),
     };
     fakeDm.getDeviceStatus = async () => ({ platform: 'ios' });
@@ -312,8 +316,14 @@ describe('device-stream-started', () => {
     expect(ws.ofType('device-stream-started')).toHaveLength(1);
     expect(ws.ofType('device-stream-started')[0]).toMatchObject({ screenWidth: 0, screenHeight: 0 });
 
+    // The viewer is told why touch is off, on start and again when it tries.
+    expect(ws.ofType('device-touch-state')).toEqual([
+      { type: 'device-touch-state', deviceId: 'ios-late', available: false, reason: 'Touch is off: WebDriverAgent is not running on this iPhone.' },
+    ]);
     await handler('device-touch')({ deviceId: 'ios-late', eventType: 'down', x: 600, y: 1200 }, ws);
+    await handler('device-touch')({ deviceId: 'ios-late', eventType: 'up', x: 600, y: 1200 }, ws);
     expect(ios.wdaTap).not.toHaveBeenCalled();
+    expect(ws.ofType('device-touch-state')).toHaveLength(2);
     await handler('device-swipe')({ deviceId: 'ios-late', startX: 1, startY: 2, endX: 3, endY: 4 }, ws);
     expect(ios.wdaSwipe).not.toHaveBeenCalled();
     expect(ws.ofType('error').at(-1).error).toMatch(/needs WebDriverAgent/);
@@ -324,13 +334,63 @@ describe('device-stream-started', () => {
     expect(started).toHaveLength(2);
     expect(started[1]).toMatchObject({ screenWidth: 393, screenHeight: 852 });
 
+    expect(ws.ofType('device-touch-state').at(-1)).toEqual({ type: 'device-touch-state', deviceId: 'ios-late', available: true });
+
     await handler('device-touch')({ deviceId: 'ios-late', eventType: 'down', x: 196, y: 426 }, ws);
+    await handler('device-touch')({ deviceId: 'ios-late', eventType: 'up', x: 196, y: 426 }, ws);
     expect(ios.wdaTap).toHaveBeenCalledWith('ios-late', 196, 426, { width: 393, height: 852 });
 
     // Once known, the size is not probed again.
     const probes = ios.wdaWindowSize.mock.calls.length;
     await vi.advanceTimersByTimeAsync(200 * 30);
     expect(ios.wdaWindowSize.mock.calls.length).toBe(probes);
+    ws.emit('close');
+    vi.clearAllTimers();
+  });
+
+  // A drag used to send only a tap where it started, so nothing on an iPhone could be scrolled.
+  it('iOS live view: a drag becomes a swipe, a held click a long press, and a failure reaches the viewer', async () => {
+    vi.useFakeTimers();
+    clearWebsocketHandlers();
+    const ios: any = {
+      isOnline: () => true, fastStreamEnabled: () => false,
+      wdaStatus: async () => ({ running: true }),
+      hidTouchReady: async () => true,
+      launchWda: vi.fn(async () => ({ success: true })),
+      wdaWindowSize: vi.fn(async () => ({ width: 1170, height: 2532 })),
+      wdaTap: vi.fn(async () => { throw new Error('the HID helper exited'); }),
+      wdaSwipe: vi.fn(async () => ({ success: true })),
+      wdaLongPress: vi.fn(async () => ({ success: true })),
+      screenshotWithFallback: async () => ({ image: null }),
+    };
+    fakeDm.getDeviceStatus = async () => ({ platform: 'ios' });
+    registerLiveStreamEndpoints(fakeDm, ios);
+    const ws = fakeWs();
+    await handler('device-stream-start')({ deviceId: 'ios-drag', viewerId: 'v1' }, ws);
+    const touch = (eventType: string, x: number, y: number) => handler('device-touch')({ deviceId: 'ios-drag', eventType, x, y }, ws);
+    const space = { width: 1170, height: 2532 };
+
+    await touch('down', 585, 2000);
+    vi.advanceTimersByTime(100);
+    await touch('move', 585, 1500);
+    vi.advanceTimersByTime(150);
+    await touch('move', 585, 900);
+    vi.advanceTimersByTime(400);
+    await touch('up', 585, 900);
+    expect(ios.wdaSwipe).toHaveBeenCalledWith('ios-drag', 585, 2000, 585, 900, 0.25, space);
+    expect(ios.wdaTap).not.toHaveBeenCalled();
+
+    await touch('down', 300, 300);
+    vi.advanceTimersByTime(800);
+    await touch('up', 300, 300);
+    expect(ios.wdaLongPress).toHaveBeenCalledWith('ios-drag', 300, 300, 0.8, space);
+
+    await touch('down', 300, 300);
+    await touch('up', 300, 300);
+    expect(ios.wdaTap).toHaveBeenCalledWith('ios-drag', 300, 300, space);
+    expect(ws.ofType('device-touch-error')).toEqual([
+      { type: 'device-touch-error', deviceId: 'ios-drag', gesture: 'tap', error: 'the HID helper exited' },
+    ]);
     ws.emit('close');
     vi.clearAllTimers();
   });

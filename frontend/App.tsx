@@ -29,6 +29,7 @@ import { AnalysisPage } from './pages/settings/AnalysisPage';
 import { CloudStoragePage } from './pages/settings/CloudStoragePage';
 import { CertificatesPage } from './pages/settings/CertificatesPage';
 import { TrafficSettingsPage } from './pages/settings/TrafficSettingsPage';
+import { IosSettingsPage } from './pages/settings/IosSettingsPage';
 import { ChangelogPage } from './pages/settings/ChangelogPage';
 import { AdbProxyPage } from './pages/settings/AdbProxyPage';
 import { Credentials } from './pages/Credentials';
@@ -296,6 +297,7 @@ function AuthenticatedApp() {
               <Route path="cloud-storage" element={<CloudStoragePage />} />
               <Route path="certificates" element={<CertificatesPage />} />
               <Route path="traffic" element={<TrafficSettingsPage />} />
+              <Route path="ios" element={<IosSettingsPage />} />
               <Route path="plugins" element={<LegacyPluginsRedirect tab="installed" />} />
               <Route path="plugins/marketplace" element={<LegacyPluginsRedirect tab="discover" />} />
               <Route path="proxies" element={<Proxies />} />

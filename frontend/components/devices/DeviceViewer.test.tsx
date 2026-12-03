@@ -1,6 +1,6 @@
 import React from 'react';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { render, waitFor, fireEvent, screen } from '@testing-library/react';
+import { render, waitFor, fireEvent, screen, act } from '@testing-library/react';
 import { WebSocketContext, WebSocketContextValue } from '@darkrideapp/plugin-sdk/react';
 
 // Mock android-emulator-webrtc's <Emulator> (used by EmulatorVideo, rendered
@@ -801,5 +801,46 @@ describe('DeviceViewer — emulator mode (webrtcGrpcPath)', () => {
     );
     fireEvent.click(getByTestId('dv-overflow'));
     expect(screen.queryByRole('button', { name: /Retry stream/i })).toBeNull();
+  });
+});
+
+describe('DeviceViewer: why touch is off', () => {
+  /** A ws whose subscribe keeps handlers, so a test can deliver server messages. */
+  function wsWithHandlers() {
+    const handlers = new Map<string, Array<(msg: any) => void>>();
+    const ws = makeWs({
+      subscribe: vi.fn((type: string, fn: (msg: any) => void) => {
+        handlers.set(type, [...(handlers.get(type) ?? []), fn]);
+        return () => handlers.set(type, (handlers.get(type) ?? []).filter((f) => f !== fn));
+      }) as any,
+    });
+    const emit = (type: string, msg: any) => act(() => { for (const fn of handlers.get(type) ?? []) fn(msg); });
+    return { ws, emit };
+  }
+
+  it('shows the reason with a link to the setting, and clears it once touch works', () => {
+    const { ws, emit } = wsWithHandlers();
+    render(<WebSocketContext.Provider value={ws}><DeviceViewer deviceId="ios-1" /></WebSocketContext.Provider>);
+    expect(screen.queryByTestId('dv-touch-notice')).toBeNull();
+
+    emit('device-touch-state', { deviceId: 'other', available: false, reason: 'not this one' });
+    expect(screen.queryByTestId('dv-touch-notice')).toBeNull();
+
+    emit('device-touch-state', { deviceId: 'ios-1', available: false, reason: 'Touch is off: WebDriverAgent is not running on this iPhone. Set Touch input in Settings → iOS.' });
+    expect(screen.getByTestId('dv-touch-notice')).toHaveTextContent('WebDriverAgent is not running');
+    expect(screen.getByTestId('dv-touch-settings')).toHaveAttribute('href', '/ui/settings/ios');
+
+    emit('device-touch-state', { deviceId: 'ios-1', available: true });
+    expect(screen.queryByTestId('dv-touch-notice')).toBeNull();
+  });
+
+  it('shows a failed touch until dismissed', () => {
+    const { ws, emit } = wsWithHandlers();
+    render(<WebSocketContext.Provider value={ws}><DeviceViewer deviceId="ios-1" /></WebSocketContext.Provider>);
+    emit('device-touch-error', { deviceId: 'ios-1', gesture: 'swipe', error: 'the HID helper exited' });
+    expect(screen.getByTestId('dv-touch-notice')).toHaveTextContent('Swipe failed: the HID helper exited');
+    expect(screen.queryByTestId('dv-touch-settings')).toBeNull();
+    fireEvent.click(screen.getByTestId('dv-touch-notice-dismiss'));
+    expect(screen.queryByTestId('dv-touch-notice')).toBeNull();
   });
 });

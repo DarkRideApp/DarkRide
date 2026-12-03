@@ -12,6 +12,7 @@ import { CloudStoragePage } from '../CloudStoragePage';
 import { CertificatesPage } from '../CertificatesPage';
 import { TrafficSettingsPage } from '../TrafficSettingsPage';
 import { ChangelogPage } from '../ChangelogPage';
+import { IosSettingsPage } from '../IosSettingsPage';
 
 function makeWs() {
   return {
@@ -49,6 +50,7 @@ describe('Extracted Settings pages — smoke render', () => {
     ['CertificatesPage', <CertificatesPage />],
     ['TrafficSettingsPage', <TrafficSettingsPage />],
     ['ChangelogPage', <ChangelogPage />],
+    ['IosSettingsPage', <IosSettingsPage />],
   ])('%s renders', (_name, node) => {
     expect(() => renderInRouter(node)).not.toThrow();
   });

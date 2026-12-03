@@ -49,7 +49,7 @@ Pointers: at most 10 are held down on a device at once, across all viewers (scrc
 
 Unsubscribed broadcasts a token socket without `core.admin:*` receives: `startup-progress` and `system:restarting`, plus `device-status` and `busy-timeout-warning` when it holds `core.devices:read`. Stream messages go to a stream's viewers only.
 
-`device-input-state` is the authority for enabling input; `started.input` is a hint. It is sent after every `device-stream-started` and on every change. Binary frames (wire v2) may arrive before `device-stream-started` (cached CONFIG is sent on join). frameIds start at 1 per viewer, wrap `0xFFFFFFFF → 1`, and may restart at 1 after a scrcpy restart; clients treat a large backward jump as a reset. iOS streams send `device-input-state {unavailable, backend-wda}`.
+`device-input-state` is the authority for enabling input; `started.input` is a hint. It is sent after every `device-stream-started` and on every change. Binary frames (wire v2) may arrive before `device-stream-started` (cached CONFIG is sent on join). frameIds start at 1 per viewer, wrap `0xFFFFFFFF → 1`, and may restart at 1 after a scrcpy restart; clients treat a large backward jump as a reset. iOS streams send `device-input-state {unavailable, backend-wda}`. They take the legacy `device-touch` events instead and act on each gesture when its `up` arrives (a tap, a long press held 0.5 s, or a swipe), and send `device-touch-state {deviceId, available, reason?}` after `device-stream-started` and when touch comes up, plus `device-touch-error {deviceId, gesture, error}` when a gesture fails.
 
 Clock: `offset = hostNow − (t0 + t1)/2`; host→display latency = `displayedAtClient + offset − frameSentAtHost`.
 

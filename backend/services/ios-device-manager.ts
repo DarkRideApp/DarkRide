@@ -1037,6 +1037,34 @@ export class IosDeviceManager {
     }
   }
 
+  /**
+   * Why the live view cannot take touches on this device, in words for the
+   * person looking at it: what to turn on or fix. Called when neither
+   * WebDriverAgent nor touch over HID gave the stream a screen size.
+   */
+  async touchUnavailableReason(udid: string): Promise<string> {
+    const mode = this.touchMode();
+    const noWda = 'WebDriverAgent is not running on this iPhone';
+    if (mode === 'wda') {
+      let version: string | null | undefined;
+      try {
+        version = (await this.getDeviceInfo(udid)).ios_version;
+      } catch {
+        version = null;
+      }
+      return usesPinnedImage(version)
+        ? `Touch is off: ${noWda}. On iOS ${PINNED_IMAGE_MIN_IOS} and later DarkRide can touch without it: set Touch input to "Touch over HID" in Settings → iOS.`
+        : `Touch is off: ${noWda}. Install and start it to tap and swipe in the live view (see docs/ios.md).`;
+    }
+    try {
+      await this.hidTouch(udid);
+      return 'Touch over HID is ready but the screen size is not known yet. Reopen the live view.';
+    } catch (err: any) {
+      const why = String(err?.message ?? err).replace(/\.?$/, '.');
+      return mode === 'hid' ? `Touch is off: ${why}` : `Touch is off: ${why} ${noWda} either.`;
+    }
+  }
+
   async wdaPressButton(udid: string, button: string): Promise<{ success: boolean }> {
     await (await this.touchFor(udid)).pressButton(button);
     return { success: true };

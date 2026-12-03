@@ -478,6 +478,21 @@ export function DeviceViewer({ deviceId, onStreamReady, onError, className, extr
     });
   }, [ws, deviceId, onStreamReady, isEmulator]);
 
+  // iOS: why touch is off, or why the last touch failed (live-stream.ts sends both).
+  const [touchNotice, setTouchNotice] = useState<{ kind: 'off' | 'failed'; text: string } | null>(null);
+  useEffect(() => {
+    const offState = ws.subscribe('device-touch-state', (msg: any) => {
+      if (msg.deviceId !== deviceId) return;
+      setTouchNotice(msg.available ? null : { kind: 'off', text: String(msg.reason ?? 'Touch is not available on this device.') });
+    });
+    const offError = ws.subscribe('device-touch-error', (msg: any) => {
+      if (msg.deviceId !== deviceId) return;
+      const what = msg.gesture === 'longPress' ? 'Long press' : msg.gesture === 'swipe' ? 'Swipe' : 'Tap';
+      setTouchNotice({ kind: 'failed', text: `${what} failed: ${msg.error ?? 'unknown error'}` });
+    });
+    return () => { offState(); offError(); };
+  }, [ws, deviceId]);
+
   useEffect(() => {
     if (isEmulator) return;
     if (!onError) return;
@@ -627,6 +642,26 @@ export function DeviceViewer({ deviceId, onStreamReady, onError, className, extr
           </>
         )}
       </div>
+      {touchNotice && (
+        <div
+          role="status"
+          data-testid="dv-touch-notice"
+          data-kind={touchNotice.kind}
+          style={{
+            display: 'flex', gap: 8, alignItems: 'flex-start', margin: '6px 6px 0', padding: '6px 8px', fontSize: 12,
+            borderRadius: 4, background: 'var(--bg-secondary, rgba(245,158,11,0.08))',
+            color: touchNotice.kind === 'failed' ? 'var(--color-danger, #ef4444)' : 'var(--color-warning, #f59e0b)',
+          }}
+        >
+          <span style={{ flex: 1 }}>
+            {touchNotice.text}
+            {touchNotice.text.includes('Settings → iOS') && (
+              <> <a href="/ui/settings/ios" data-testid="dv-touch-settings">Open Settings → iOS</a></>
+            )}
+          </span>
+          <button type="button" className="btn btn-sm" aria-label="Dismiss" onClick={() => setTouchNotice(null)} data-testid="dv-touch-notice-dismiss">×</button>
+        </div>
+      )}
       <div style={{ display: 'flex', gap: 6, padding: '6px', justifyContent: 'center', flexWrap: 'wrap', alignItems: 'center' }}>
         <DeviceNavButtons onNav={handleNav} isAndroid={isAndroid} iconSize={iconSize} />
         {isAndroid && <button className="btn btn-sm" data-testid="dv-cmd-unlock" title="Unlock" onClick={() => runCommand('unlock')}><UnlockIcon size={iconSize} /></button>}
