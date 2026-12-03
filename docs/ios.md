@@ -264,10 +264,8 @@ start, stops delivering frames for 10 seconds, or exits, the view says so and go
 
 ### Always-on capture
 
-> **Not yet run on a phone.** The parts that need one still have to be checked: whether the profile is held
-> on iOS 27, whether Connect On Demand brings the tunnel up, and how long the phone takes to reconnect after a
-> capture starts. The pass-through and the switch to recording have run against real mitmdump: a real
-> HTTPS request went through the pass-through undecrypted, and each switch took under a second.
+> **Checked on an iPhone on iOS 27:** the profile installs and stays, the pass-through keeps the phone online,
+> a capture records decrypted HTTPS, and the tunnel comes back by itself after a reboot.
 
 The iPhone page's **HTTPS capture setup** card sets a phone up once, from the browser. After that, every
 capture (from the page, an automation, or `device.setProxy`) starts with nothing to do on the phone.
