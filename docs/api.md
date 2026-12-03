@@ -28,6 +28,8 @@ All endpoints are available via HTTP REST and via WebSocket (using the `restapi`
 | POST | /v1/proxy/enable/:id | Enable proxy |
 | POST | /v1/proxy/disable/:id | Disable proxy |
 
+Every proxy route needs `core.proxies:manage`. Each route that returns a proxy (list, view, add, update, enable, disable) masks its password as `********`, and a password inside the URL as `user:****@`, unless the caller's effective scopes also cover `core.proxies:secrets`. On `PUT /v1/proxy/update/:id`, a `password` of exactly `********` keeps the stored password, and a `url` whose password is `****` keeps the stored URL's password (with the host and port as sent), so a client can send back what it read. See [Stored secret values](#stored-secret-values).
+
 ## Traffic
 
 | Method | Path | Description |
@@ -121,7 +123,7 @@ These calls on the objects a script receives (`device`, `device.http`, `device.f
 
 | Call | Scope the author needs |
 |---|---|
-| `device.getCredentials(appId)` | `core.credentials:read` |
+| `device.getCredentials(appId)` | `core.credentials:secrets` |
 | `device.setProxy(mode)` | `core.proxies:manage` |
 | `http.setProxy(mode)` | `core.proxies:manage` |
 | `device.frida.run`, `inject`, `loadScript`, `send`, `stop` | `core.frida:manage` |
@@ -229,6 +231,35 @@ The AI keys in that list (`ai_provider`, `anthropic_api_key`, `gemini_api_key`, 
 | POST | /v1/credentials/add | Create credential |
 | PUT | /v1/credentials/update/:id | Update credential |
 | DELETE | /v1/credentials/delete/:id | Delete credential |
+
+Reading needs `core.credentials:read` and changing needs `core.credentials:write`. Each route that returns an entry (list, add, update) masks the password and every `customFields` value as `********` (the field names are kept), unless the caller's effective scopes also cover `core.credentials:secrets`. On `PUT /v1/credentials/update/:id`, a `password` of exactly `********` keeps the stored password, and a `customFields` value of exactly `********` keeps the stored value under the same name, so a client can send back what it read. Leave `password` out to keep it as well. See [Stored secret values](#stored-secret-values).
+
+### Stored secret values
+
+Two scopes control who sees stored secret values in API responses:
+
+| Scope | Unmasks |
+|---|---|
+| `core.credentials:secrets` | Credential passwords and custom field values. Scripts also need it for `device.getCredentials(appId)`. |
+| `core.proxies:secrets` | Proxy passwords, in the `password` field and in the URL. |
+
+They are checked against the caller's effective scopes like any other scope, so `core.admin:*`, `core.credentials:*` and `core.proxies:*` include them. A browser session uses its user's scopes; an API key needs the scope on the key and its owner. Grant one to a user on the **Users** page (User Administration), and to an API key when you create it on your profile page.
+
+Users, API keys, OAuth tokens and script authors that held `core.credentials:read` before these scopes existed were given `core.credentials:secrets`, and those that held `core.proxies:manage` were given `core.proxies:secrets`, so existing scripts and keys keep working. New users and keys get them only when you choose them.
+
+The MCP tools (`list_credentials`, `search_credentials`, `list_proxies`) always return masked values, whatever the caller's scopes.
+
+## Client certificates
+
+| Method | Path | Description |
+|--------|------|-------------|
+| GET | /v1/certs | List client certificates |
+| POST | /v1/certs | Add a certificate (`name`, `hostnames`, `certPem`, `keyPem`) |
+| PUT | /v1/certs/:id | Update a certificate |
+| DELETE | /v1/certs/:id | Delete a certificate |
+| PATCH | /v1/certs/:id/toggle | Turn a certificate on or off |
+
+All need `core.traffic:manage`. No route returns the private key: each certificate carries `hasKey` instead of `keyPem`. An update without `keyPem` keeps the stored key.
 
 ## Blocklist / Hiddenlist
 
@@ -428,7 +459,7 @@ MCP clients get one read-only tool, `darkride_api_get`, for GET requests against
 
 - **Allow-list.** Reachable: everything under `/disney-menus`, and exactly `/v1/system/status`, `/v1/plugins/list` and `/v1/plugins/registry` (`API_GET_ALLOWED_ROUTES` in `backend/services/api-get-tool.ts`). The request path and the registered route that would answer it must both be on the list, so a `:param` route that happens to match an allowed path is refused. A route is added only after every GET handler it can reach has been read for sensitive output. A path off the list answers `{ status: 403 }`; an allowed path with no GET route answers `{ status: 404 }`.
 - **Secret-looking words.** A path containing a word such as `credential`, `secret`, `token`, `password`, `key`, `auth`, `cert`, `jwt`, `cookie` or `session` (matched inside a segment, any case; `key`, `keys`, `pem` and `id_rsa` only as whole words, so `monkey` is not refused) is refused even under an allowed entry. This is a backstop and errs towards refusing; the allow-list is the control.
-- **Your scopes apply.** Every scope in the route's `requires` must be held by the MCP user. The tool needs an authenticated MCP caller. It does not run for automations, for `POST /v1/tools/{name}` or for the in-app agent's own tool loop; the Claude CLI provider reaches it through MCP with the user's own token and scopes.
+- **Your scopes apply.** Every scope in the route's `requires` must be held by the MCP user. The route's handler sees the MCP user's scopes too, so a route that masks stored secret values for a caller without a `:secrets` scope masks them here as well. The tool needs an authenticated MCP caller. It does not run for automations, for `POST /v1/tools/{name}` or for the in-app agent's own tool loop; the Claude CLI provider reaches it through MCP with the user's own token and scopes.
 - **Path rules.** At most 512 characters; must start with `/`; no scheme, host, `?`, `#`, backslash, empty segment, or dot segment (raw, percent-encoded or double-encoded). A bad path is a tool error (`Invalid path: ...`), not a 403. Pass query parameters in `query`; values must be strings, numbers or booleans.
 - **Limits.** A body over 60,000 characters (UTF-16 code units of the JSON text) is cut and the result carries `truncated: true` and `totalChars`. Binary bodies are replaced by a size note. A handler that does not answer within 15 s returns 504; the handler is not cancelled and keeps running. Routes that stream or send files are unsupported and return 500.
 

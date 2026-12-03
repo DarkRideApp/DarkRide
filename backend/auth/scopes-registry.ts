@@ -34,13 +34,15 @@ const REGISTRY: ScopeMetadata[] = [
   // Proxies
   { key: 'core.proxies:read', label: 'Read proxies', description: 'View configured upstream proxies.', category: 'Proxies' },
   { key: 'core.proxies:manage', label: 'Manage proxies', description: 'Configure upstream proxy settings.', category: 'Proxies' },
+  { key: 'core.proxies:secrets', label: 'Read proxy passwords', description: 'See stored proxy passwords, in the password field and in the proxy URL. Without it, proxy routes return them masked.', category: 'Proxies' },
 
   // Settings
   { key: 'core.settings:read', label: 'Read settings', description: 'View server configuration.', category: 'Settings' },
   { key: 'core.settings:write', label: 'Write settings', description: 'Modify server configuration.', category: 'Settings' },
 
   // Credentials
-  { key: 'core.credentials:read', label: 'Read credentials', description: 'View stored credential entries (values remain hidden per-entry policy).', category: 'Credentials' },
+  { key: 'core.credentials:read', label: 'Read credentials', description: 'View stored credential entries. Passwords and custom field values are masked.', category: 'Credentials' },
+  { key: 'core.credentials:secrets', label: 'Read credential secrets', description: 'See stored credential passwords and custom field values, over the API and in device.getCredentials from scripts.', category: 'Credentials' },
   { key: 'core.credentials:write', label: 'Write credentials', description: 'Add, modify, delete credential entries.', category: 'Credentials' },
 
   // Background / plugins

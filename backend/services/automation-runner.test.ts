@@ -828,7 +828,7 @@ describe('AutomationRunner', () => {
   });
 
   describe('device API access from scripts', () => {
-    const CREDENTIALS = 'core.credentials:read';
+    const CREDENTIALS = 'core.credentials:secrets';
     const PROXIES = 'core.proxies:manage';
     const credentialScript = `
       export default async function(device: any) {
@@ -868,8 +868,27 @@ describe('AutomationRunner', () => {
         const result = await runner.runAutomation(auto.id, 'test-device', 'manual');
 
         expect(result.success).toBe(false);
-        expect(result.error).toContain('Insufficient scope: core.credentials:read required for device.getCredentials');
+        expect(result.error).toContain('Insufficient scope: core.credentials:secrets required for device.getCredentials');
         expect(credentialLastUsed()).toBeNull();
+      });
+
+      it('refuses an author who holds only the credentials read scope, since the call returns the raw password', async () => {
+        const auto = createAutomation(credentialScript);
+        author(auto.id, ['core.credentials:read'], ['core.credentials:read']);
+        const result = await runner.runAutomation(auto.id, 'test-device', 'manual');
+
+        expect(result.success).toBe(false);
+        expect(result.error).toContain('Insufficient scope: core.credentials:secrets required for device.getCredentials');
+        expect(credentialLastUsed()).toBeNull();
+      });
+
+      it('allows an author whose credentials wildcard covers the secrets scope', async () => {
+        const auto = createAutomation(credentialScript);
+        author(auto.id, ['core.credentials:*'], ['core.credentials:*']);
+        const result = await runner.runAutomation(auto.id, 'test-device', 'manual');
+
+        expect(result.error).toBeUndefined();
+        expect(result.success).toBe(true);
       });
 
       it('refuses when the author holds the scope now but the key that saved the script did not', async () => {
@@ -878,7 +897,7 @@ describe('AutomationRunner', () => {
         const result = await runner.runAutomation(auto.id, 'test-device', 'manual');
 
         expect(result.success).toBe(false);
-        expect(result.error).toContain('Insufficient scope: core.credentials:read');
+        expect(result.error).toContain('Insufficient scope: core.credentials:secrets');
       });
 
       it('refuses when the author lost the scope after saving', async () => {
@@ -887,7 +906,7 @@ describe('AutomationRunner', () => {
         const result = await runner.runAutomation(auto.id, 'test-device', 'manual');
 
         expect(result.success).toBe(false);
-        expect(result.error).toContain('Insufficient scope: core.credentials:read');
+        expect(result.error).toContain('Insufficient scope: core.credentials:secrets');
       });
 
       it('refuses when the author\'s account is disabled', async () => {
@@ -1279,7 +1298,7 @@ describe('AutomationRunner', () => {
 
         recordAuthor(db, auto.id, { userId: user.id, effectiveScopes: new Set([CREDENTIALS]), via: 'session' });
 
-        expect(() => gate('device', 'getCredentials')).toThrow('Insufficient scope: core.credentials:read required for device.getCredentials');
+        expect(() => gate('device', 'getCredentials')).toThrow('Insufficient scope: core.credentials:secrets required for device.getCredentials');
       });
 
       it('refuses every scoped call in a run that started without access, even if access returns mid-run', () => {
