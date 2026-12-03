@@ -1578,4 +1578,229 @@ describe('DeviceAPIImpl', () => {
       expect(Date.now() - start).toBeGreaterThanOrEqual(4);
     });
   });
+
+  // ─── iOS: every call goes to the iOS manager, never to the Android bridge ──
+  describe('iOS platform', () => {
+    const UDID = '00008030-AAAA';
+    const node = (text: string, bounds: [number, number, number, number], extra: Record<string, unknown> = {}) => ({
+      className: 'XCUIElementTypeButton', text, resourceId: '', description: '', bounds, clickable: true, enabled: true, children: [], ...extra,
+    });
+    const dom = {
+      className: 'XCUIElementTypeApplication', text: '', resourceId: '', description: '', bounds: [0, 0, 390, 844], clickable: false, enabled: true,
+      children: [
+        node('Sign in', [10, 20, 110, 60], { resourceId: 'login' }),
+        node('Cancel', [200, 20, 300, 60]),
+      ],
+    };
+
+    let ios: Record<string, any>;
+    let iosApi: DeviceAPIImpl;
+
+    beforeEach(() => {
+      ios = {
+        wdaDomParsed: vi.fn().mockResolvedValue(dom),
+        wdaTap: vi.fn().mockResolvedValue({ success: true }),
+        wdaLongPress: vi.fn().mockResolvedValue({ success: true }),
+        wdaSwipe: vi.fn().mockResolvedValue({ success: true }),
+        wdaTypeText: vi.fn().mockResolvedValue({ success: true }),
+        wdaPressButton: vi.fn().mockResolvedValue({ success: true }),
+        wdaWindowSize: vi.fn().mockResolvedValue({ width: 390, height: 844 }),
+        wdaActiveAppId: vi.fn().mockResolvedValue('com.apple.Preferences'),
+        invalidateDomCache: vi.fn(),
+        launchApp: vi.fn().mockResolvedValue(undefined),
+        killApp: vi.fn().mockResolvedValue(undefined),
+        getAppInfo: vi.fn().mockResolvedValue({ packageName: 'com.example', name: 'Example', versionCode: 7, versionName: '1.2', apkPath: '/p' }),
+        getDeviceInfo: vi.fn().mockResolvedValue({ udid: UDID, model_name: 'iPhone 14 Pro', product_type: 'iPhone15,2', battery: { level: 64, charging: false } }),
+        screenshotWithFallback: vi.fn().mockResolvedValue({ image: 'UE5H', format: 'png' }),
+      };
+      iosApi = new DeviceAPIImpl(UDID, 0, 1, db, '/tmp/screenshots', undefined, 'ios', ios as any);
+      mockFetch.mockReset();
+    });
+
+    afterEach(() => {
+      // The Android bridge is a localhost HTTP service; an iOS call must never reach it.
+      expect(mockFetch).not.toHaveBeenCalled();
+    });
+
+    it('click is a single execution-log entry (no extra getDOM entry)', async () => {
+      await iosApi.click({ text: 'Sign in' });
+      expect(iosApi.getExecutionLog().map((e: any) => e.method)).toEqual(['click']);
+    });
+
+    it('click waits up to its timeout for the element to appear', async () => {
+      const empty = { ...dom, children: [] };
+      ios.wdaDomParsed.mockResolvedValueOnce(empty).mockResolvedValueOnce(empty).mockResolvedValue(dom);
+      await iosApi.click({ text: 'Sign in' }, 5000);
+      expect(ios.wdaTap).toHaveBeenCalledWith(UDID, 60, 40);
+      // later reads bypass the manager's short DOM cache
+      expect(ios.wdaDomParsed).toHaveBeenLastCalledWith(UDID, true);
+    });
+
+    it('click without a timeout does not wait for a missing element', async () => {
+      const empty = { ...dom, children: [] };
+      ios.wdaDomParsed.mockResolvedValue(empty);
+      const err = await iosApi.click({ text: 'Sign in' }).catch((e) => e);
+      expect(err.message).toBe('Element not found');
+      expect(ios.wdaDomParsed).toHaveBeenCalledTimes(1);
+    });
+
+    it('surfaces a WebDriverAgent failure instead of "Element not found"', async () => {
+      ios.wdaDomParsed.mockRejectedValue(new Error('WebDriverAgent is not running for this device'));
+      await expect(iosApi.click({ text: 'Sign in' })).rejects.toThrow(/WebDriverAgent is not running/);
+    });
+
+    it('click taps the centre of the matched element', async () => {
+      await iosApi.click({ text: 'Sign in' });
+      expect(ios.wdaTap).toHaveBeenCalledWith(UDID, 60, 40);
+      expect(ios.invalidateDomCache).toHaveBeenCalledWith(UDID);
+    });
+
+    it('click reports ELEMENT_NOT_FOUND when nothing matches', async () => {
+      const err = await iosApi.click({ text: 'Nope' }).catch((e) => e);
+      expect(err).toBeInstanceOf(BridgeError);
+      expect(err.code).toBe(-32001);
+      expect(ios.wdaTap).not.toHaveBeenCalled();
+    });
+
+    it('longClick long-presses at the centre, converting milliseconds to seconds', async () => {
+      await iosApi.longClick({ resourceId: 'login' }, 2500);
+      expect(ios.wdaLongPress).toHaveBeenCalledWith(UDID, 60, 40, 2.5);
+    });
+
+    it('longClick defaults to one second', async () => {
+      await iosApi.longClick({ text: 'Cancel' });
+      expect(ios.wdaLongPress).toHaveBeenCalledWith(UDID, 250, 40, 1);
+    });
+
+    it('setText focuses the element then types into it', async () => {
+      await iosApi.setText({ text: 'Sign in' }, 'hunter2');
+      expect(ios.wdaTap).toHaveBeenCalledWith(UDID, 60, 40);
+      expect(ios.wdaTypeText).toHaveBeenCalledWith(UDID, 'hunter2');
+      expect(ios.wdaTap.mock.invocationCallOrder[0]).toBeLessThan(ios.wdaTypeText.mock.invocationCallOrder[0]);
+    });
+
+    it('clickAny taps the first selector that matches', async () => {
+      expect(await iosApi.clickAny([{ text: 'Nope' }, { text: 'Cancel' }])).toBe(true);
+      expect(ios.wdaTap).toHaveBeenCalledWith(UDID, 250, 40);
+    });
+
+    it('clickAny returns false when nothing matches', async () => {
+      expect(await iosApi.clickAny([{ text: 'Nope' }])).toBe(false);
+      expect(ios.wdaTap).not.toHaveBeenCalled();
+    });
+
+    it('getText and exists read from the WDA tree', async () => {
+      expect(await iosApi.getText({ resourceId: 'login' })).toBe('Sign in');
+      expect(await iosApi.exists({ text: 'Cancel' })).toBe(true);
+      expect(await iosApi.exists({ text: 'Nope' })).toBe(false);
+    });
+
+    it('startApp launches through the iOS manager and reports the version', async () => {
+      await iosApi.startApp('com.example');
+      expect(ios.launchApp).toHaveBeenCalledWith(UDID, 'com.example');
+      expect(ios.getAppInfo).toHaveBeenCalledWith(UDID, 'com.example');
+      const entry = iosApi.getExecutionLog().find((e) => e.method === 'startApp');
+      expect(entry?.result).toEqual({ appVersion: '1.2' });
+    });
+
+    it('startApp still succeeds when the version cannot be read', async () => {
+      ios.getAppInfo.mockRejectedValue(new Error('not installed'));
+      await expect(iosApi.startApp('com.example')).resolves.toBeUndefined();
+    });
+
+    it('stopApp kills through the iOS manager', async () => {
+      await iosApi.stopApp('com.example');
+      expect(ios.killApp).toHaveBeenCalledWith(UDID, 'com.example');
+    });
+
+    it('getAppInfo comes from the iOS manager', async () => {
+      expect(await iosApi.getAppInfo('com.example')).toMatchObject({ packageName: 'com.example', versionName: '1.2' });
+    });
+
+    it('deviceInfo maps iOS details onto the Android-shaped DeviceInfo', async () => {
+      expect(await iosApi.deviceInfo()).toEqual({
+        serial: UDID, model: 'iPhone 14 Pro', brand: 'Apple', androidVersion: '', sdkVersion: 0,
+        screenSize: { width: 390, height: 844 }, batteryLevel: 64,
+      });
+    });
+
+    it('deviceInfo copes with no WebDriverAgent (screen size unknown)', async () => {
+      ios.wdaWindowSize.mockRejectedValue(new Error('WDA not running'));
+      expect((await iosApi.deviceInfo()).screenSize).toEqual({ width: 0, height: 0 });
+    });
+
+    it('getCurrentAppId reads the foreground app from WDA', async () => {
+      expect(await iosApi.getCurrentAppId()).toBe('com.apple.Preferences');
+    });
+
+    it('getWebViewInfo says it is unavailable rather than calling the bridge', async () => {
+      await expect(iosApi.getWebViewInfo()).rejects.toThrow(/not available on iOS/);
+    });
+
+    it('pressKey presses supported hardware buttons', async () => {
+      await iosApi.pressKey('home');
+      await iosApi.pressKey('VolumeUp');
+      expect(ios.wdaPressButton).toHaveBeenNthCalledWith(1, UDID, 'home');
+      expect(ios.wdaPressButton).toHaveBeenNthCalledWith(2, UDID, 'volumeUp');
+    });
+
+    it('pressKey throws for a key iOS cannot press instead of silently doing nothing', async () => {
+      const err = await iosApi.pressKey('enter').catch((e) => e);
+      expect(err).toBeInstanceOf(BridgeError);
+      expect(err.message).toMatch(/not supported on iOS/);
+      expect(ios.wdaPressButton).not.toHaveBeenCalled();
+    });
+
+    it('screenshot uses the iOS manager (WDA or native) and returns the image', async () => {
+      expect(await iosApi.screenshot('shot')).toBe('UE5H');
+      expect(ios.screenshotWithFallback).toHaveBeenCalledWith(UDID);
+    });
+
+    it('tapAt, swipe and scroll go through WDA', async () => {
+      await iosApi.tapAt(5, 6);
+      await iosApi.swipe(1, 2, 3, 4, 0.5);
+      await iosApi.scroll('down', 50);
+      expect(ios.wdaTap).toHaveBeenCalledWith(UDID, 5, 6);
+      expect(ios.wdaSwipe).toHaveBeenCalledWith(UDID, 1, 2, 3, 4, 0.5);
+      expect(ios.wdaSwipe).toHaveBeenCalledTimes(2);
+    });
+
+    it('updateDOM forces a fresh read from WDA', async () => {
+      await iosApi.updateDOM();
+      expect(ios.wdaDomParsed).toHaveBeenCalledWith(UDID, true);
+    });
+
+    it('keeps frida as the "not available" no-op on iOS', async () => {
+      iosApi.setFridaScriptResolver(async () => 'code');
+      await expect(iosApi.frida.run('x', 'com.example')).rejects.toThrow(/not available/);
+    });
+
+    // The automation sandbox reads EVERY prototype member of DeviceAPIImpl
+    // (automation-sandbox.ts discoverMethods) and exposes each function to
+    // scripts. An accessor that throws breaks every run; a helper method
+    // becomes callable by scripts outside the scope gating.
+    it('keeps iOS helpers off the prototype so the sandbox neither trips on nor exposes them', () => {
+      const descriptors = Object.getOwnPropertyDescriptors(DeviceAPIImpl.prototype);
+      const accessors = Object.entries(descriptors).filter(([, d]) => d.get || d.set).map(([n]) => n);
+      expect(accessors).toEqual([]);
+      for (const helper of ['isIos', 'iosOrThrow', 'iosPressSelector', 'iosScreenSize']) {
+        expect(Object.prototype.hasOwnProperty.call(DeviceAPIImpl.prototype, helper), helper).toBe(false);
+      }
+    });
+
+    it('an Android-bound API can be introspected the way the sandbox does without throwing', () => {
+      const android = new DeviceAPIImpl('SERIAL', 9100, 1, db, '/tmp/screenshots');
+      const proto = Object.getPrototypeOf(android);
+      expect(() => Object.getOwnPropertyNames(proto).filter((m) => m !== 'constructor' && typeof (android as any)[m] === 'function')).not.toThrow();
+      mockFetch.mockReset();
+    });
+
+    it('an Android-bound API still talks to the bridge (regression guard)', async () => {
+      const android = new DeviceAPIImpl('SERIAL', 9100, 1, db, '/tmp/screenshots');
+      mockFetch.mockResolvedValueOnce(mockJsonRpcResponse({ success: true }));
+      await android.startApp('com.example');
+      expect(JSON.parse(mockFetch.mock.calls[0][1].body).method).toBe('startApp');
+      mockFetch.mockReset(); // the afterEach guard is about the iOS API above
+    });
+  });
 });

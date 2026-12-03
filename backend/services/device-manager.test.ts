@@ -1214,6 +1214,27 @@ describe('DeviceManager', () => {
       expect(rows[0].lastSeen).not.toBeNull();
     });
 
+    it('never reconciles ios-device instances as Android devices', async () => {
+      const bus = { define: vi.fn(), on: vi.fn(), off: vi.fn(), emit: vi.fn() };
+      manager.setHookBus(bus as any);
+      const reg = makeRegistry([
+        { providerId: 'ios-device', instance: { id: '00008030-AAAA', displayName: 'iPhone', serial: '00008030-AAAA', state: 'running', spawnedByDarkride: false } },
+        { providerId: 'adb-device', instance: { id: 'PROV_ANDROID', displayName: 'PROV_ANDROID', serial: 'PROV_ANDROID', state: 'running', spawnedByDarkride: false } },
+      ]);
+      manager.setProviderRegistry(reg);
+
+      await manager.pollDevicesFromProviders();
+
+      // The iOS UDID must not get a devices row, an online mark, or an adb root check.
+      expect(db.select().from(devices).where(eq(devices.id, '00008030-AAAA')).all()).toHaveLength(0);
+      expect(manager.isOnline('00008030-AAAA')).toBe(false);
+      const adbCalls = execMock.mock.calls.map((c) => String(c[0]));
+      expect(adbCalls.some((c) => c.includes('00008030-AAAA'))).toBe(false);
+      // The Android device alongside it is still reconciled as before.
+      expect(manager.isOnline('PROV_ANDROID')).toBe(true);
+      expect(bus.emit).not.toHaveBeenCalledWith('device:connected', expect.objectContaining({ id: '00008030-AAAA' }));
+    });
+
     it('skips instances without a serial (e.g. stopped emulators)', async () => {
       const reg = makeRegistry([
         {

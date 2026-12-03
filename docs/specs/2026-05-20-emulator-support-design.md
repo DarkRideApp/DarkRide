@@ -209,8 +209,8 @@ Per-vendor explicit toggles (force-software, force-host-GPU, vendor-specific ove
 
 ### 6.4 `ios-device`
 
-- `isAvailable()` — checks `usbmuxd` reachable + `python/ios_bridge.py` present.
-- `listInstances()` — proxies to `IosDeviceManager.getDevices()`. Includes paired iOS devices over USB.
+- `isAvailable()` — proxies to `IosDeviceManager.isAvailable()`: the Apple USB stack (usbmuxd) is reachable and the go-ios binary is usable. (Originally "usbmuxd reachable + `python/ios_bridge.py` present"; the Python bridge was replaced by go-ios.)
+- `listInstances()` — proxies to `IosDeviceManager.getDevices()`. Includes paired iOS devices over USB. `DeviceManager`'s Android poller skips this provider's instances: they are UDIDs, not adb serials.
 - `startInstance`, `stopInstance` — no-ops at the provider level. The `markBusy`/`markIdle` hooks on the capture-session boundary continue to work as today.
 - `createInstance`, `deleteInstance` — not implemented.
 - `getNetworkConfig()` — `{ mode: 'ios-bridge' }`. DeviceManager dispatches `ios-bridge` to the existing iOS capture path.

@@ -8,7 +8,7 @@ import { onSocketScopesChanged, registerWebsocketEndpoint } from './handlers';
 import { scopeMatches } from '../auth/scope-matcher';
 import { runOutsideCaller } from '../auth/request-caller';
 import { DeviceManager } from '../services/device-manager';
-import type { IosDeviceManager } from '../services/ios-device-manager';
+import type { IosDeviceManager, ScreenStreamHandle } from '../services/ios-device-manager';
 import { ensureMinicap, ensureMinitouch, getScrcpyServerJar, SCRCPY_VERSION } from '../services/vendor-manager';
 import { createLoggers } from '../logs';
 import { StreamBroadcaster } from './h264/stream-broadcaster';
@@ -83,6 +83,12 @@ async function pushIfNeeded(deviceId: string, localPath: string, remotePath: str
 }
 
 // Port range for minicap/minitouch forwarding
+/**
+ * How long opening an iOS live view waits for WebDriverAgent before showing
+ * the read-only view. The start continues in the background.
+ */
+const IOS_VIEW_WDA_WAIT_MS = 10_000;
+
 const STREAM_PORT_START = 9200;
 const STREAM_PORT_END = 9399;
 let nextPort = STREAM_PORT_START;
@@ -455,7 +461,16 @@ interface IosStream {
   pollTimer: ReturnType<typeof setInterval> | null;
   screenWidth: number;
   screenHeight: number;
+  /** The opt-in `ios screenshot --stream` feed, when running. */
+  fast: ScreenStreamHandle | null;
+  /** When the fast feed last delivered a frame; polling pauses while it is fresh. */
+  lastFastFrameAt: number;
 }
+
+/** While the fast feed delivered a frame this recently, screenshot polling stays idle. */
+const IOS_FAST_FRAME_FRESH_MS = 3000;
+/** Skip a frame for a viewer whose socket already holds this much unsent data. */
+const IOS_FRAME_BACKPRESSURE_BYTES = 4 * 1024 * 1024;
 
 const activeIosStreams = new Map<string, IosStream>();
 let _iosDeviceManagerRef: IosDeviceManager | null = null;
@@ -469,14 +484,73 @@ function startIosStream(deviceId: string): IosStream {
     pollTimer: null,
     screenWidth: 0,
     screenHeight: 0,
+    fast: null,
+    lastFastFrameAt: 0,
   };
 
-  // Poll WDA screenshots and broadcast to viewers
-  const pollInterval = 200; // ~5 fps
+  // Poll screenshots and broadcast to viewers. WebDriverAgent when it is up
+  // (~5 fps), otherwise the device's native screenshot service, which is
+  // slower, so a capture still in flight skips the next tick instead of
+  // queueing behind it.
+  const pollInterval = 200;
+  const MAX_CONSECUTIVE_FAILURES = 10;
+  let inFlight = false;
+  let consecutiveFailures = 0;
+  let lastError = '';
+  const notifyViewers = (payload: object): void => {
+    const text = JSON.stringify(payload);
+    for (const [, ws] of stream.viewers) {
+      if (ws.readyState === 1) ws.send(text);
+    }
+  };
+
+  // WebDriverAgent can come up after the viewer was told 0x0 (its start
+  // outlives the live view's wait). Until it does, touches are dropped; every
+  // ~2 s ask again, and once it answers, re-announce the stream with the point
+  // size so viewers scale their clicks correctly.
+  const SIZE_PROBE_EVERY_TICKS = 10;
+  let ticksSinceSizeProbe = 0;
+  let sizeProbe: Promise<void> | null = null;
+  const probeScreenSize = (): void => {
+    if (stream.screenWidth > 0 || sizeProbe || !_iosDeviceManagerRef) return;
+    if (++ticksSinceSizeProbe < SIZE_PROBE_EVERY_TICKS) return;
+    ticksSinceSizeProbe = 0;
+    sizeProbe = _iosDeviceManagerRef.wdaWindowSize(deviceId)
+      .then((size) => {
+        if (!(size.width > 0 && size.height > 0) || activeIosStreams.get(deviceId) !== stream) return;
+        stream.screenWidth = size.width;
+        stream.screenHeight = size.height;
+        log(`WebDriverAgent is up for ${deviceId}: touch input enabled (${size.width}x${size.height} pt)`);
+        for (const [, ws] of stream.viewers) {
+          if (ws.readyState === 1) sendIosStarted(ws, deviceId, size.width, size.height);
+        }
+      })
+      .catch(() => { /* still not running */ })
+      .finally(() => { sizeProbe = null; });
+  };
+
+  // Started from the first tick that has a viewer, so a failure to start
+  // reaches someone, and nothing runs for a stream nobody watches.
+  let fastFeedTried = false;
+
   stream.pollTimer = setInterval(async () => {
     if (!_iosDeviceManagerRef || stream.viewers.size === 0) return;
+    if (!fastFeedTried) {
+      fastFeedTried = true;
+      if (_iosDeviceManagerRef.fastStreamEnabled()) {
+        void startIosFastFeed(stream, notifyViewers);
+        return;
+      }
+    }
+    probeScreenSize();
+    // The fast feed is delivering: no need to poll.
+    if (Date.now() - stream.lastFastFrameAt < IOS_FAST_FRAME_FRESH_MS) return;
+    if (inFlight) return;
+    inFlight = true;
     try {
-      const { image } = await _iosDeviceManagerRef.wdaScreenshot(deviceId);
+      const { image } = await _iosDeviceManagerRef.screenshotWithFallback(deviceId);
+      consecutiveFailures = 0;
+      lastError = '';
       if (!image) return;
 
       const msg = JSON.stringify({
@@ -493,21 +567,72 @@ function startIosStream(deviceId: string): IosStream {
         }
       }
     } catch (err: any) {
-      // WDA may have died — notify viewers
-      if (err.message?.includes('not running')) {
-        for (const [, ws] of stream.viewers) {
-          if (ws.readyState === 1) {
-            ws.send(JSON.stringify({ type: 'error', error: 'WDA disconnected — stream stopped.' }));
-          }
-        }
+      consecutiveFailures++;
+      const message = err?.message ?? String(err);
+      // Say what is wrong once per distinct problem, not once per tick.
+      if (message !== lastError) {
+        lastError = message;
+        error(`iOS screen capture failed for ${deviceId}: ${message}`);
+        notifyViewers({ type: 'error', error: `Screen capture failed: ${message}` });
+      }
+      if (consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) {
+        notifyViewers({ type: 'error', error: 'Screen capture keeps failing — stream stopped.' });
         stopIosStream(deviceId);
       }
+    } finally {
+      inFlight = false;
     }
   }, pollInterval);
 
   activeIosStreams.set(deviceId, stream);
-  log(`iOS stream started for ${deviceId} (WDA screenshot polling @ ${1000 / pollInterval} fps)`);
+  log(`iOS stream started for ${deviceId} (screenshot polling, up to ${1000 / pollInterval} fps)`);
   return stream;
+}
+
+/**
+ * The opt-in fast feed: one long-lived `ios screenshot --stream` instead of a
+ * screenshot per poll. Polling stays as the fallback: it pauses while the
+ * feed delivers and resumes if the feed ends or stalls.
+ */
+async function startIosFastFeed(stream: IosStream, notifyViewers: (payload: object) => void): Promise<void> {
+  const mgr = _iosDeviceManagerRef;
+  if (!mgr) return;
+  const { deviceId } = stream;
+  const live = (): boolean => activeIosStreams.get(deviceId) === stream;
+  try {
+    const handle = await mgr.startScreenStream(
+      deviceId,
+      (image, format) => {
+        if (!live()) return;
+        if (format === 'jpeg') stream.lastFastFrameAt = Date.now();
+        const msg = JSON.stringify({ type: 'device-frame', deviceId, frame: image.toString('base64'), timestamp: Date.now() });
+        for (const [viewerId, ws] of stream.viewers) {
+          if (stream.pausedViewers.has(viewerId) || ws.readyState !== 1) continue;
+          // A slow viewer skips frames rather than queueing them.
+          const buffered = (ws as unknown as { bufferedAmount?: number }).bufferedAmount ?? 0;
+          if (buffered > IOS_FRAME_BACKPRESSURE_BYTES) continue;
+          ws.send(msg);
+        }
+      },
+      (reason) => {
+        if (stream.fast) stream.fast = null;
+        stream.lastFastFrameAt = 0;
+        if (live()) notifyViewers({ type: 'error', error: `Fast iOS stream stopped (${reason}); using screenshots` });
+      },
+    );
+    if (!live()) { handle.stop(); return; }
+    stream.fast = handle;
+    log(`iOS fast stream on for ${deviceId}`);
+  } catch (err: any) {
+    const message = err?.message ?? String(err);
+    error(`iOS fast stream could not start for ${deviceId}: ${message}`);
+    if (live()) notifyViewers({ type: 'error', error: `Fast iOS stream unavailable (${message}); using screenshots` });
+  }
+}
+
+/** Test hook: stop an iOS stream directly. */
+export function __stopIosStreamForTest(deviceId: string): void {
+  stopIosStream(deviceId);
 }
 
 function stopIosStream(deviceId: string): void {
@@ -515,6 +640,8 @@ function stopIosStream(deviceId: string): void {
   if (!stream) return;
   if (stream.pollTimer) clearInterval(stream.pollTimer);
   activeIosStreams.delete(deviceId);
+  stream.fast?.stop();
+  stream.fast = null;
   log(`iOS stream stopped for ${deviceId}`);
 }
 
@@ -1995,6 +2122,24 @@ export function registerLiveStreamEndpoints(deviceManager: DeviceManager, iosDev
     clearDeviceStreamCache(deviceId);
   });
 
+  /**
+   * The screen size, in points, that iOS viewers should scale their clicks
+   * into. WebDriverAgent taps in points while frames are pixel screenshots
+   * (2x or 3x on Retina), so reporting the pixel size would make every tap
+   * miss. With touch over HID and no WebDriverAgent it is the screenshot's
+   * pixel size, which is what HID taps are then normalized by. 0x0 when
+   * neither can take touches: the view is read-only then.
+   */
+  const iosPointSize = async (deviceId: string): Promise<{ width: number; height: number }> => {
+    try {
+      const size = await iosDeviceManager!.wdaWindowSize(deviceId);
+      if (size.width > 0 && size.height > 0) return size;
+    } catch {
+      // WebDriverAgent not running: read-only view
+    }
+    return { width: 0, height: 0 };
+  };
+
   /** Check if a device is iOS (cheap — synchronous Set lookup, no DB query). */
   const isIosDevice = (deviceId: string): boolean =>
     iosDeviceManager?.isOnline(deviceId) ?? false;
@@ -2016,15 +2161,18 @@ export function registerLiveStreamEndpoints(deviceManager: DeviceManager, iosDev
         return;
       }
 
-      // Check WDA is running
+      // WebDriverAgent gives touch input and fast frames. Without it (it needs
+      // a signing identity to install) the view still works read-only from the
+      // native screenshot service, so a failed launch is not fatal.
       const wdaStatus = await iosDeviceManager.wdaStatus(deviceId);
-      if (!wdaStatus.running) {
-        // Try to auto-launch WDA
+      // With touch over HID (iOS 27+) the view needs WebDriverAgent only for typing: start it without waiting.
+      if (!wdaStatus.running && await iosDeviceManager.hidTouchReady(deviceId)) {
+        iosDeviceManager.launchWda(deviceId).catch((err: any) => log(`WebDriverAgent not started for ${deviceId} (typing unavailable): ${err.message}`));
+      } else if (!wdaStatus.running) {
         try {
-          await iosDeviceManager.launchWda(deviceId);
+          await iosDeviceManager.launchWda(deviceId, { waitMs: IOS_VIEW_WDA_WAIT_MS });
         } catch (err: any) {
-          socket.send(JSON.stringify({ type: 'error', error: `WDA not available: ${err.message}. Install and launch WDA first.` }));
-          return;
+          log(`WebDriverAgent unavailable for ${deviceId} — streaming read-only from native screenshots: ${err.message}`);
         }
       }
 
@@ -2036,6 +2184,9 @@ export function registerLiveStreamEndpoints(deviceManager: DeviceManager, iosDev
         iosStream = runOutsideCaller(() => startIosStream(deviceId));
       }
 
+      const size = await iosPointSize(deviceId);
+      iosStream.screenWidth = size.width;
+      iosStream.screenHeight = size.height;
       iosStream.viewers.set(viewerId, socket);
       log(`iOS viewer connected to device ${deviceId} (${iosStream.viewers.size} viewers)`);
 
@@ -2184,14 +2335,21 @@ export function registerLiveStreamEndpoints(deviceManager: DeviceManager, iosDev
       stopIosStream(deviceId);
       if (iosDeviceManager) {
         try {
-          await iosDeviceManager.launchWda(deviceId);
+          if (await iosDeviceManager.hidTouchReady(deviceId)) {
+            iosDeviceManager.launchWda(deviceId).catch((err: any) => log(`WebDriverAgent not started for ${deviceId} (typing unavailable): ${err.message}`));
+          } else {
+            await iosDeviceManager.launchWda(deviceId, { waitMs: IOS_VIEW_WDA_WAIT_MS });
+          }
         } catch (err: any) {
-          socket.send(JSON.stringify({ type: 'error', error: `WDA restart failed: ${err.message}` }));
-          return;
+          // Not fatal: the view carries on read-only from native screenshots.
+          log(`WebDriverAgent unavailable on restart for ${deviceId}: ${err.message}`);
         }
         const iosStream = runOutsideCaller(() => startIosStream(deviceId));
+        const size = await iosPointSize(deviceId);
+        iosStream.screenWidth = size.width;
+        iosStream.screenHeight = size.height;
         iosStream.viewers.set(viewerId, socket);
-        sendIosStarted(socket, deviceId, 0, 0);
+        sendIosStarted(socket, deviceId, iosStream.screenWidth, iosStream.screenHeight);
         registerIosSocketClose(deviceId, iosStream, socket);
       }
       return;
@@ -2339,11 +2497,13 @@ export function registerLiveStreamEndpoints(deviceManager: DeviceManager, iosDev
 
     deviceManager.recordInteraction(deviceId);
 
-    // iOS: route touch through WDA (or drop if WDA unavailable)
+    // iOS: route touch through WDA. Dropped until the stream knows the screen
+    // size in points (WebDriverAgent up): without it the click is in pixels.
     if (isIosDevice(deviceId)) {
-      if (activeIosStreams.has(deviceId) && iosDeviceManager && eventType === 'down') {
+      const iosStream = activeIosStreams.get(deviceId);
+      if (iosStream && iosStream.screenWidth > 0 && iosDeviceManager && eventType === 'down') {
         try {
-          await iosDeviceManager.wdaTap(deviceId, x, y);
+          await iosDeviceManager.wdaTap(deviceId, x, y, { width: iosStream.screenWidth, height: iosStream.screenHeight });
         } catch (err: any) {
           error(`WDA tap failed for ${deviceId}: ${err.message}`);
         }
@@ -2399,11 +2559,16 @@ export function registerLiveStreamEndpoints(deviceManager: DeviceManager, iosDev
     deviceManager.recordInteraction(deviceId);
     const duration = durationMs ?? 300;
 
-    // iOS: route swipe through WDA (or drop if WDA unavailable)
+    // iOS: route swipe through WDA; refused until WebDriverAgent is up (see device-touch).
     if (isIosDevice(deviceId)) {
-      if (activeIosStreams.has(deviceId) && iosDeviceManager) {
+      const iosStream = activeIosStreams.get(deviceId);
+      if (iosStream && iosStream.screenWidth === 0) {
+        socket.send(JSON.stringify({ type: 'error', error: 'Touch input needs WebDriverAgent, which is not running on this device' }));
+        return;
+      }
+      if (iosStream && iosDeviceManager) {
         try {
-          await iosDeviceManager.wdaSwipe(deviceId, startX, startY, endX, endY, duration / 1000);
+          await iosDeviceManager.wdaSwipe(deviceId, startX, startY, endX, endY, duration / 1000, { width: iosStream.screenWidth, height: iosStream.screenHeight });
           socket.send(JSON.stringify({ type: 'device-swipe-done', deviceId }));
         } catch (err: any) {
           error(`WDA swipe failed for ${deviceId}: ${err.message}`);

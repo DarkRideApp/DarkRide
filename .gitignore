@@ -24,6 +24,8 @@ scripts/__pycache__/
 *.zip
 screenshots/
 !docs/screenshots/
+# scripts/ios-device-check.ts output: raw/ holds personal data from a phone
+ios-device-check-*/
 .playwright-mcp/
 test-results/
 flutter/*
@@ -57,3 +59,6 @@ docs/todo.md
 # this if a non-kitchen-sink workspace makes it into package-lock.json.
 plugins/*
 !plugins/kitchen-sink/
+
+# go-ios writes the tunnel's private host key here when its tunnel is started by hand from the repo root.
+selfIdentity.plist

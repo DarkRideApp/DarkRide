@@ -349,7 +349,10 @@ export function DeviceViewer({ deviceId, onStreamReady, onError, className, extr
         currentCtx.drawImage(img, 0, 0);
         img.onload = null;
       };
-      img.src = `data:image/jpeg;base64,${msg.frame}`;
+      // iOS frames are PNG (WebDriverAgent and the native screenshot service);
+      // Android polling/minicap frames are JPEG. A PNG's base64 always starts "iVBOR".
+      const mime = typeof msg.frame === 'string' && msg.frame.startsWith('iVBOR') ? 'image/png' : 'image/jpeg';
+      img.src = `data:${mime};base64,${msg.frame}`;
     });
   }, [ws, deviceId, isEmulator]);
 

@@ -1,0 +1,47 @@
+[
+  {
+    "pid": 0,
+    "timestamp": "<string>",
+    "level": 0,
+    "levelName": "<string>",
+    "threadId": 0,
+    "imageName": "<string>",
+    "imageOffset": 0,
+    "filename": "<string>",
+    "message": "<string>",
+    "label": {
+      "subsystem": "<string>",
+      "category": "<string>"
+    }
+  },
+  {
+    "pid": 0,
+    "timestamp": "<string>",
+    "level": 0,
+    "levelName": "<string>",
+    "threadId": 0,
+    "imageName": "<string>",
+    "imageOffset": 0,
+    "filename": "<string>",
+    "message": "<string>",
+    "label": {
+      "subsystem": "<string>",
+      "category": "<string>"
+    }
+  },
+  {
+    "pid": 0,
+    "timestamp": "<string>",
+    "level": 0,
+    "levelName": "<string>",
+    "threadId": 0,
+    "imageName": "<string>",
+    "imageOffset": 0,
+    "filename": "<string>",
+    "message": "<string>",
+    "label": {
+      "subsystem": "<string>",
+      "category": "<string>"
+    }
+  }
+]

@@ -22,7 +22,14 @@ describe('ios-device provider', () => {
     const p = createIosDeviceProvider(mgr);
     const av = await p.isAvailable();
     expect(av.available).toBe(false);
-    expect(av.installHint).toMatch(/usbmuxd|libimobiledevice/i);
+    expect(av.installHint).toMatch(/Apple Devices|iTunes|usbmuxd/i);
+  });
+
+  it('reports the manager\'s own reason when it has one', async () => {
+    const mgr = { ...makeMockIosManager(), unavailableReason: () => 'go-ios binary unavailable: offline' };
+    (mgr.isAvailable as any).mockReturnValue(false);
+    const av = await createIosDeviceProvider(mgr).isAvailable();
+    expect(av.reason).toBe('go-ios binary unavailable: offline');
   });
 
   it('listInstances proxies to IosDeviceManager and maps to DeviceProviderInstance', async () => {

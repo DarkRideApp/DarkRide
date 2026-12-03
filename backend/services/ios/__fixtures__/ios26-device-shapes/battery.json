@@ -1,0 +1,9 @@
+{
+  "BatteryCurrentCapacity": 0,
+  "BatteryIsCharging": false,
+  "ExternalChargeCapable": false,
+  "ExternalConnected": false,
+  "FullyCharged": false,
+  "GasGaugeCapability": false,
+  "HasBattery": false
+}

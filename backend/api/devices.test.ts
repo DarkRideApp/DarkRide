@@ -4,6 +4,8 @@ import request from 'supertest';
 import { clearEndpoints, getApiRouter } from './api-service';
 import { registerDeviceEndpoints } from './devices';
 import type { DeviceManager, DeviceStatus } from '../services/device-manager';
+import { createTestDb } from '../test-utils/create-test-db';
+import * as schema from '../db/schema';
 
 function createMockDeviceManager(overrides: Partial<DeviceManager> = {}): DeviceManager {
   const defaultStatuses: DeviceStatus[] = [
@@ -448,5 +450,84 @@ describe('Device API', () => {
       expect(res.status).toBe(400);
       expect(res.body.error).toBe('Device is offline');
     });
+  });
+});
+
+describe('iOS-only endpoints', () => {
+  // Each endpoint, the iOS manager method behind it, and how to call it.
+  const ENDPOINTS: Array<{ method: 'get' | 'post'; path: (id: string) => string; call: string }> = [
+    { method: 'post', path: (id) => `/v1/device/pair/${id}`, call: 'pair' },
+    { method: 'get', path: (id) => `/v1/device/ios-readiness/${id}`, call: 'getReadiness' },
+    { method: 'post', path: (id) => `/v1/device/ios-prepare/${id}`, call: 'prepareDevice' },
+    { method: 'post', path: (id) => `/v1/device/wda/install/${id}`, call: 'installWda' },
+    { method: 'post', path: (id) => `/v1/device/wda/launch/${id}`, call: 'launchWda' },
+    { method: 'post', path: (id) => `/v1/device/wda/stop/${id}`, call: 'stopWda' },
+    { method: 'get', path: (id) => `/v1/device/wda/status/${id}`, call: 'wdaStatus' },
+  ];
+
+  function setup(online: string[] = []) {
+    const db = createTestDb();
+    db.insert(schema.devices).values({ id: 'PIXEL1', name: 'Pixel', platform: 'android' }).run();
+    db.insert(schema.devices).values({ id: 'IPHONE1', name: 'iPhone', platform: 'ios' }).run();
+    const ios: Record<string, any> = { isOnline: vi.fn((id: string) => online.includes(id)) };
+    for (const e of ENDPOINTS) ios[e.call] = vi.fn().mockResolvedValue({ ok: true });
+    const app = createTestApp(createMockDeviceManager(), db, ios);
+    return { app, ios };
+  }
+
+  describe('iOS device commands', () => {
+    it('wakes and unlocks an iPhone, reporting what happened', async () => {
+      const { app, ios } = setup();
+      ios.wakeAndUnlock = vi.fn().mockResolvedValue({ status: 'unlocked', detail: 'Woke the display and swiped up past the lock screen.' });
+      const res = await request(app).post('/v1/device/command/IPHONE1').send({ command: 'wake' });
+      expect(res.status).toBe(200);
+      expect(res.body.data).toMatchObject({ command: 'wake', status: 'unlocked' });
+      expect(ios.wakeAndUnlock).toHaveBeenCalledWith('IPHONE1');
+    });
+
+    it('answers 409 with the reason when the phone cannot be woken (no HID)', async () => {
+      const { app, ios } = setup();
+      ios.wakeAndUnlock = vi.fn().mockResolvedValue({ status: 'unsupported', detail: 'needs touch over HID' });
+      const res = await request(app).post('/v1/device/command/IPHONE1').send({ command: 'unlock' });
+      expect(res.status).toBe(409);
+      expect(res.body.error).toMatch(/touch over HID/);
+    });
+
+    it('still refuses commands iOS has no equivalent for', async () => {
+      const { app } = setup();
+      const res = await request(app).post('/v1/device/command/IPHONE1').send({ command: 'stopall' });
+      expect(res.status).toBe(400);
+    });
+  });
+
+  // Without the guard an Android serial would start the go-ios tunnel agent,
+  // run `image auto` or launch a WDA runner against a phone that is not an iPhone.
+  it.each(ENDPOINTS)('$call refuses an Android device without touching the iOS manager', async (e) => {
+    const { app, ios } = setup();
+    const res = await request(app)[e.method](e.path('PIXEL1'));
+    expect(res.status).toBe(400);
+    expect(res.body.error).toBe('iOS device required');
+    expect(ios[e.call]).not.toHaveBeenCalled();
+  });
+
+  it.each(ENDPOINTS)('$call refuses an unknown device id', async (e) => {
+    const { app, ios } = setup();
+    const res = await request(app)[e.method](e.path('NOPE'));
+    expect(res.status).toBe(400);
+    expect(ios[e.call]).not.toHaveBeenCalled();
+  });
+
+  it.each(ENDPOINTS)('$call serves an iOS device', async (e) => {
+    const { app, ios } = setup();
+    const res = await request(app)[e.method](e.path('IPHONE1'));
+    expect(res.status).toBe(200);
+    expect(ios[e.call]).toHaveBeenCalledWith('IPHONE1');
+  });
+
+  it('serves an attached iPhone the database has not recorded yet', async () => {
+    const { app, ios } = setup(['NEWPHONE']);
+    const res = await request(app).get('/v1/device/ios-readiness/NEWPHONE');
+    expect(res.status).toBe(200);
+    expect(ios.getReadiness).toHaveBeenCalledWith('NEWPHONE');
   });
 });

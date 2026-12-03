@@ -3,6 +3,7 @@ import { automations, devices } from '../db/schema';
 import type { AppDatabase } from '../db/index';
 import { AutomationRunner } from './automation-runner';
 import type { DeviceManager } from './device-manager';
+import type { IosDeviceManager } from './ios-device-manager';
 import { createLoggers } from '../logs';
 import type { ScheduleConfig, DeviceFilter, TriggerType } from '../../shared/types/api';
 import { matchesDeviceFilter, migrateDeviceFilter } from '../../shared/lib/device-filter';
@@ -67,6 +68,8 @@ export class AutomationScheduler {
   private processingQueue = false;
   private maxQueueWaitMs: number;
   private isPluginLoaded?: (pluginName: string) => boolean;
+  /** iOS devices' online/busy state lives in the iOS manager; DeviceManager never marks them online. */
+  private iosDeviceManager?: Pick<IosDeviceManager, 'isOnline' | 'isBusy'>;
 
   constructor(
     private db: AppDatabase,
@@ -86,6 +89,26 @@ export class AutomationScheduler {
    */
   setIsPluginLoaded(check: (pluginName: string) => boolean): void {
     this.isPluginLoaded = check;
+  }
+
+  /** Wire the iOS manager so iOS devices can be picked for scheduled runs. */
+  setIosDeviceManager(manager: Pick<IosDeviceManager, 'isOnline' | 'isBusy'>): void {
+    this.iosDeviceManager = manager;
+  }
+
+  /**
+   * Online/busy for any device row, asking the manager that owns it. iOS rows
+   * are in the same table but DeviceManager never marks them online, so
+   * asking it alone left every iPhone "offline" to the scheduler.
+   */
+  private deviceOnline(d: { id: string; platform: string | null }): boolean {
+    if (d.platform === 'ios') return this.iosDeviceManager?.isOnline(d.id) ?? false;
+    return this.deviceManager?.isOnline(d.id) ?? true;
+  }
+
+  private deviceBusy(d: { id: string; platform: string | null }): boolean {
+    if (d.platform === 'ios') return this.iosDeviceManager?.isBusy(d.id) ?? false;
+    return this.deviceManager?.isBusy(d.id) ?? false;
   }
 
   start(): void {
@@ -237,8 +260,8 @@ export class AutomationScheduler {
 
     const deviceStatuses = allDevices.map((d) => ({
       id: d.id,
-      online: this.deviceManager?.isOnline(d.id) ?? true,
-      busy: this.deviceManager?.isBusy(d.id) ?? false,
+      online: this.deviceOnline(d),
+      busy: this.deviceBusy(d),
     }));
 
     const queueDetails = this.queue.map((entry) => {
@@ -396,10 +419,8 @@ export class AutomationScheduler {
     const allDevices = this.db.select().from(devices).all();
     if (allDevices.length === 0) return { ok: false, reason: 'no devices configured' };
     if (this.deviceManager) {
-      const onlineCount = allDevices.filter((d) => this.deviceManager!.isOnline(d.id)).length;
-      const busyCount = allDevices.filter(
-        (d) => this.deviceManager!.isOnline(d.id) && this.deviceManager!.isBusy(d.id),
-      ).length;
+      const onlineCount = allDevices.filter((d) => this.deviceOnline(d)).length;
+      const busyCount = allDevices.filter((d) => this.deviceOnline(d) && this.deviceBusy(d)).length;
       if (onlineCount === 0) return { ok: false, reason: 'all devices offline' };
       if (busyCount === onlineCount) return { ok: false, reason: 'all online devices busy' };
     }
@@ -539,8 +560,8 @@ export class AutomationScheduler {
     // Prefer an online, non-busy device matching filter
     if (this.deviceManager) {
       for (const device of allDevices) {
-        if (!this.deviceManager.isOnline(device.id)) continue;
-        if (this.deviceManager.isBusy(device.id)) continue;
+        if (!this.deviceOnline(device)) continue;
+        if (this.deviceBusy(device)) continue;
         if (deviceFilter && !matchesDeviceFilter(device, deviceFilter)) continue;
         return device.id;
       }

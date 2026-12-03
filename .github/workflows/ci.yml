@@ -128,6 +128,38 @@ jobs:
       - name: Python tests
         run: .venv/bin/python -m pytest python/ -v
 
+  ios-hid:
+    name: iOS HID helper (vet + tests + cross-build)
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: tools/ios-hid
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: tools/ios-hid/go.mod
+          cache-dependency-path: tools/ios-hid/go.sum
+
+      - name: gofmt
+        run: test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
+
+      - name: Vet and test
+        run: |
+          go vet ./...
+          go test ./...
+
+      # Every target the server can download, so a go-ios bump that breaks one fails here.
+      - name: Cross-build
+        env:
+          CGO_ENABLED: '0'
+        run: |
+          for t in windows/amd64 linux/amd64 linux/arm64 darwin/arm64 darwin/amd64; do
+            GOOS=${t%/*} GOARCH=${t#*/} go build -trimpath -buildvcs=false -o /dev/null . || exit 1
+          done
+
   docker:
     name: Docker image (build + smoke + publish on main)
     needs: [backend, frontend, python]

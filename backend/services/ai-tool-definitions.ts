@@ -38,6 +38,11 @@ import type { RemoteApkSource } from './apk-sources/types';
 export interface AiToolServices {
   bridgeManager?: PythonBridgeManager;
   deviceManager?: DeviceManager;
+  /** Typed structurally on the one method the tools need, so tests can pass a minimal fake. */
+  iosDeviceManager?: {
+    isOnline: (deviceId: string) => boolean;
+    screenshotWithFallback: (deviceId: string) => Promise<{ image: string; format: string }>;
+  };
   runner?: AutomationRunner;
   scheduler?: AutomationScheduler;
   compiler?: AutomationCompiler;
@@ -140,6 +145,7 @@ export function registerAllTools(
   const {
     bridgeManager,
     deviceManager,
+    iosDeviceManager,
     runner,
     scheduler,
     compiler,
@@ -3163,13 +3169,25 @@ export function registerAllTools(
       if (!deviceManager) throw new Error('DeviceManager not wired into AI tools');
       const status = await deviceManager.getDeviceStatus(params.deviceId);
       if (!status) throw new Error('Device not found');
-      if (!status.isOnline) throw new Error('Device is offline');
-      // Android-only for now: takeScreenshot shells out to `adb screencap`.
-      // iOS screenshots aren't cleanly reachable from this scope yet — return a
-      // plain error so the model reports it rather than crashing a turn.
       if (status.platform === 'ios') {
-        return { error: 'iOS screenshots not yet supported by capture_screenshot' };
+        if (!iosDeviceManager) {
+          return { error: 'iOS screenshots are not available: the iOS device manager is not wired into AI tools' };
+        }
+        // DeviceManager never marks iOS devices online (it leaves them to the
+        // iOS manager), so ask the iOS manager.
+        if (!iosDeviceManager.isOnline(params.deviceId)) throw new Error('Device is offline');
+        // A failure here (developer image missing, device locked…) carries an
+        // actionable message; hand it to the model as a plain error so it can
+        // report the problem instead of crashing the turn.
+        try {
+          const { image } = await iosDeviceManager.screenshotWithFallback(params.deviceId);
+          const result: ImageToolResult = { _mcpImage: true, data: image, mimeType: 'image/png' };
+          return result;
+        } catch (err: any) {
+          return { error: err?.message ?? String(err) };
+        }
       }
+      if (!status.isOnline) throw new Error('Device is offline');
       const buf = await deviceManager.takeScreenshot(params.deviceId);
       const image: ImageToolResult = {
         _mcpImage: true,

@@ -1,7 +1,6 @@
 # DarkRide Docker image
 #
-# Node 24 (current LTS) + Python 3.13 for the mitmproxy, pymobiledevice3,
-# and frida bridges. Uses Debian trixie (13) rather than bookworm (12) —
+# Node 24 (current LTS) + Python 3.13 for the mitmproxy and frida bridges. Uses Debian trixie (13) rather than bookworm (12) —
 # mitmproxy 12.2+ requires Python 3.12+, and trixie is the first Debian
 # stable to ship a Python new enough. Uses the full (non-slim) image so
 # python3, node-gyp build tools, and apt-add-repository work out of the box.
@@ -34,7 +33,11 @@ WORKDIR /app
 # - python3 / python3-venv: host + venv creator
 # - python3-dev / build-essential / libssl-dev / libffi-dev: native extension builds
 #   (cryptography, pyOpenSSL, cffi) used by mitmproxy
-# - libusb-1.0-0: pymobiledevice3 needs this at runtime for USB access
+# - libusb-1.0-0: USB access for adb
+# iOS: DarkRide drives iPhones through the go-ios CLI, which it downloads on
+# first use. It reaches the device through a usbmuxd socket, which this image
+# does not run: to use iOS from a container, mount the host's usbmuxd socket
+# (e.g. -v /var/run/usbmuxd:/var/run/usbmuxd) or set USBMUXD_SOCKET_ADDRESS.
 # - adb: Android Debug Bridge used by the device-manager
 # - ca-certificates: trust store for outbound HTTPS
 RUN apt-get update && apt-get install -y --no-install-recommends \

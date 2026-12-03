@@ -3535,13 +3535,62 @@ class AuthManager {
       });
     });
 
-    it('returns a plain error (no screenshot) for an iOS device', async () => {
+    it('returns a plain error (no screenshot) for an iOS device when no iOS manager is wired', async () => {
       fakeDeviceManagerRef.getDeviceStatus.mockResolvedValue({ isOnline: true, platform: 'ios' });
 
       const result: any = await registry.executeTool('capture_screenshot', { deviceId: 'dev1' });
 
       expect(fakeDeviceManagerRef.takeScreenshot).not.toHaveBeenCalled();
       expect(result.error).toMatch(/ios/i);
+    });
+
+    describe('with an iOS device manager', () => {
+      const iosRegistry = (screenshotWithFallback: any, isOnline: (id: string) => boolean = () => true) => {
+        const r = new AiToolRegistry();
+        registerAllTools(r, db as any, { deviceManager: fakeDeviceManagerRef as any, iosDeviceManager: { isOnline, screenshotWithFallback } });
+        return r;
+      };
+
+      // DeviceManager never puts iOS UDIDs in its online set (the iOS manager
+      // owns them), so its status always says offline for an iPhone. The tool
+      // must ask the iOS manager instead.
+      it('takes the screenshot when DeviceManager says offline but the iOS manager says online', async () => {
+        fakeDeviceManagerRef.getDeviceStatus.mockResolvedValue({ isOnline: false, platform: 'ios' });
+        const shot = vi.fn().mockResolvedValue({ image: 'UE5H', format: 'png' });
+
+        const result = await iosRegistry(shot).executeTool('capture_screenshot', { deviceId: 'udid-1' });
+
+        expect(result).toEqual({ _mcpImage: true, data: 'UE5H', mimeType: 'image/png' });
+      });
+
+      it('refuses when the iOS manager says the device is offline', async () => {
+        fakeDeviceManagerRef.getDeviceStatus.mockResolvedValue({ isOnline: false, platform: 'ios' });
+        const shot = vi.fn();
+
+        await expect(iosRegistry(shot, () => false).executeTool('capture_screenshot', { deviceId: 'udid-1' }))
+          .rejects.toThrow(/offline/);
+        expect(shot).not.toHaveBeenCalled();
+      });
+
+      it('returns the iOS screenshot as an _mcpImage and never touches adb', async () => {
+        fakeDeviceManagerRef.getDeviceStatus.mockResolvedValue({ isOnline: true, platform: 'ios' });
+        const shot = vi.fn().mockResolvedValue({ image: 'UE5H', format: 'png' });
+
+        const result = await iosRegistry(shot).executeTool('capture_screenshot', { deviceId: 'udid-1' });
+
+        expect(shot).toHaveBeenCalledWith('udid-1');
+        expect(fakeDeviceManagerRef.takeScreenshot).not.toHaveBeenCalled();
+        expect(result).toEqual({ _mcpImage: true, data: 'UE5H', mimeType: 'image/png' });
+      });
+
+      it('hands an actionable failure to the model as a plain error instead of throwing', async () => {
+        fakeDeviceManagerRef.getDeviceStatus.mockResolvedValue({ isOnline: true, platform: 'ios' });
+        const shot = vi.fn().mockRejectedValue(new Error('Enable Developer Mode on the device'));
+
+        const result: any = await iosRegistry(shot).executeTool('capture_screenshot', { deviceId: 'udid-1' });
+
+        expect(result.error).toBe('Enable Developer Mode on the device');
+      });
     });
   });
 });

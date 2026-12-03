@@ -27,6 +27,24 @@ export function registerDeviceEndpoints(deviceManager: DeviceManager, db?: AppDa
     return (device?.platform as 'android' | 'ios') ?? 'android';
   }
 
+  /**
+   * Guard for the iOS-only endpoints. Without it an Android serial would start
+   * the go-ios tunnel agent, run `image auto` or launch a WDA runner against a
+   * device that is not an iPhone. Sends the error response and returns false
+   * when the request cannot go ahead.
+   */
+  function requireIosDevice(deviceId: string, res: { status(code: number): { json(body: unknown): void } }): boolean {
+    if (!iosDeviceManager) {
+      res.status(400).json({ success: false, error: 'iOS support not available' });
+      return false;
+    }
+    if (getDevicePlatform(deviceId) !== 'ios' && !iosDeviceManager.isOnline(deviceId)) {
+      res.status(400).json({ success: false, error: 'iOS device required' });
+      return false;
+    }
+    return true;
+  }
+
   // GET /v1/device/list — list all devices with status (merged Android + iOS)
   registerEndpoint('GET', '/v1/device/list', async (_req, res) => {
     try {
@@ -155,15 +173,34 @@ export function registerDeviceEndpoints(deviceManager: DeviceManager, db?: AppDa
   registerEndpoint('POST', '/v1/device/pair/:id', async (req, res) => {
     try {
       const deviceId = req.params.id;
-      if (!iosDeviceManager) {
-        res.status(400).json({ success: false, error: 'iOS support not available' });
-        return;
-      }
+      if (!requireIosDevice(deviceId, res) || !iosDeviceManager) return;
       const result = await iosDeviceManager.pair(deviceId);
       res.json({ success: true, data: result });
     } catch (err: any) {
       error(`Failed to pair iOS device ${req.params.id}: ${err.message}`);
-      res.status(500).json({ success: false, error: 'Failed to pair iOS device' });
+      res.status(500).json({ success: false, error: `Failed to pair iOS device: ${err.message}` });
+    }
+  }, { requires: ['core.devices:manage'] });
+
+  // GET /v1/device/ios-readiness/:id — what is and is not set up on an iOS device
+  registerEndpoint('GET', '/v1/device/ios-readiness/:id', async (req, res) => {
+    try {
+      if (!requireIosDevice(req.params.id, res) || !iosDeviceManager) return;
+      res.json({ success: true, data: await iosDeviceManager.getReadiness(req.params.id) });
+    } catch (err: any) {
+      error(`Failed to read iOS readiness for ${req.params.id}: ${err.message}`);
+      res.status(500).json({ success: false, error: `Failed to read iOS device state: ${err.message}` });
+    }
+  }, { requires: ['core.devices:read'] });
+
+  // POST /v1/device/ios-prepare/:id — bring up the tunnel and mount the developer disk image
+  registerEndpoint('POST', '/v1/device/ios-prepare/:id', async (req, res) => {
+    try {
+      if (!requireIosDevice(req.params.id, res) || !iosDeviceManager) return;
+      res.json({ success: true, data: await iosDeviceManager.prepareDevice(req.params.id) });
+    } catch (err: any) {
+      error(`Failed to prepare iOS device ${req.params.id}: ${err.message}`);
+      res.status(500).json({ success: false, error: err.message });
     }
   }, { requires: ['core.devices:manage'] });
 
@@ -171,15 +208,12 @@ export function registerDeviceEndpoints(deviceManager: DeviceManager, db?: AppDa
   registerEndpoint('POST', '/v1/device/wda/install/:id', async (req, res) => {
     try {
       const deviceId = req.params.id;
-      if (!iosDeviceManager) {
-        res.status(400).json({ success: false, error: 'iOS support not available' });
-        return;
-      }
+      if (!requireIosDevice(deviceId, res) || !iosDeviceManager) return;
       const result = await iosDeviceManager.installWda(deviceId);
       res.json({ success: true, data: result });
     } catch (err: any) {
       error(`Failed to install WDA on ${req.params.id}: ${err.message}`);
-      res.status(500).json({ success: false, error: 'WDA installation failed' });
+      res.status(500).json({ success: false, error: err.message });
     }
   }, { requires: ['core.devices:manage'] });
 
@@ -187,15 +221,12 @@ export function registerDeviceEndpoints(deviceManager: DeviceManager, db?: AppDa
   registerEndpoint('POST', '/v1/device/wda/launch/:id', async (req, res) => {
     try {
       const deviceId = req.params.id;
-      if (!iosDeviceManager) {
-        res.status(400).json({ success: false, error: 'iOS support not available' });
-        return;
-      }
+      if (!requireIosDevice(deviceId, res) || !iosDeviceManager) return;
       const result = await iosDeviceManager.launchWda(deviceId);
       res.json({ success: true, data: result });
     } catch (err: any) {
       error(`Failed to launch WDA on ${req.params.id}: ${err.message}`);
-      res.status(500).json({ success: false, error: 'WDA launch failed' });
+      res.status(500).json({ success: false, error: err.message });
     }
   }, { requires: ['core.devices:manage'] });
 
@@ -203,10 +234,7 @@ export function registerDeviceEndpoints(deviceManager: DeviceManager, db?: AppDa
   registerEndpoint('POST', '/v1/device/wda/stop/:id', async (req, res) => {
     try {
       const deviceId = req.params.id;
-      if (!iosDeviceManager) {
-        res.status(400).json({ success: false, error: 'iOS support not available' });
-        return;
-      }
+      if (!requireIosDevice(deviceId, res) || !iosDeviceManager) return;
       const result = await iosDeviceManager.stopWda(deviceId);
       res.json({ success: true, data: result });
     } catch (err: any) {
@@ -219,10 +247,7 @@ export function registerDeviceEndpoints(deviceManager: DeviceManager, db?: AppDa
   registerEndpoint('GET', '/v1/device/wda/status/:id', async (req, res) => {
     try {
       const deviceId = req.params.id;
-      if (!iosDeviceManager) {
-        res.status(400).json({ success: false, error: 'iOS support not available' });
-        return;
-      }
+      if (!requireIosDevice(deviceId, res) || !iosDeviceManager) return;
       const result = await iosDeviceManager.wdaStatus(deviceId);
       res.json({ success: true, data: result });
     } catch (err: any) {
@@ -255,14 +280,27 @@ export function registerDeviceEndpoints(deviceManager: DeviceManager, db?: AppDa
           res.status(400).json({ success: false, error: 'iOS support not available' });
           return;
         }
-        if (!['reboot', 'shutdown', 'sleep'].includes(command || '')) {
-          res.status(400).json({ success: false, error: 'Invalid iOS command. Must be reboot, shutdown, or sleep.' });
+        if (!['reboot', 'shutdown', 'sleep', 'wake', 'unlock'].includes(command || '')) {
+          res.status(400).json({ success: false, error: 'Invalid iOS command. Must be reboot, shutdown, sleep, wake or unlock.' });
           return;
         }
-        if (command === 'reboot') await iosDeviceManager.restartDevice(deviceId);
-        else if (command === 'shutdown') await iosDeviceManager.shutdownDevice(deviceId);
-        else if (command === 'sleep') await iosDeviceManager.sleepDevice(deviceId);
-        res.json({ success: true, data: { deviceId, command } });
+        let result: { status: string; detail?: string } | undefined;
+        try {
+          if (command === 'reboot') await iosDeviceManager.restartDevice(deviceId);
+          else if (command === 'shutdown') await iosDeviceManager.shutdownDevice(deviceId);
+          else if (command === 'sleep') await iosDeviceManager.sleepDevice(deviceId);
+          // On iOS waking and unlocking are one step: the swipe follows the wake.
+          else result = await iosDeviceManager.wakeAndUnlock(deviceId);
+        } catch (err: any) {
+          error(`iOS ${command} failed for ${deviceId}: ${err.message}`);
+          res.status(500).json({ success: false, error: err.message });
+          return;
+        }
+        if (result?.status === 'unsupported') {
+          res.status(409).json({ success: false, error: result.detail });
+          return;
+        }
+        res.json({ success: true, data: { deviceId, command, ...(result ? { status: result.status, detail: result.detail } : {}) } });
         return;
       }
 
@@ -307,9 +345,10 @@ export function registerDeviceEndpoints(deviceManager: DeviceManager, db?: AppDa
           // DDI unavailable, all methods exhausted). These won't resolve without
           // user action, so log once per device then go quiet.
           const isPersistent = msg.includes('unavailable')
-            || msg.includes('tunneld')
-            || msg.includes('All screenshot methods failed')
-            || msg.includes('Screenshot failed for iOS');
+            || msg.includes('tunnel')
+            || msg.includes('developer disk image')
+            || msg.includes('Developer Mode')
+            || msg.includes('Trust');
           if (isPersistent) {
             if (!iosScreenshotUnavailable.has(deviceId)) {
               iosScreenshotUnavailable.add(deviceId);
@@ -359,17 +398,35 @@ export function registerDeviceEndpoints(deviceManager: DeviceManager, db?: AppDa
         return;
       }
 
-      const status = await deviceManager.getDeviceStatus(deviceId);
-      if (!status) {
-        res.status(404).json({ success: false, error: 'Device not found' });
-        return;
+      let imageBuffer: Buffer;
+      if (getDevicePlatform(deviceId) === 'ios') {
+        // DeviceManager never marks iOS devices online; the iOS manager owns them.
+        if (!iosDeviceManager) {
+          res.status(400).json({ success: false, error: 'iOS support not available' });
+          return;
+        }
+        if (!iosDeviceManager.isOnline(deviceId)) {
+          res.status(400).json({ success: false, error: 'Device is offline' });
+          return;
+        }
+        try {
+          imageBuffer = Buffer.from((await iosDeviceManager.screenshotWithFallback(deviceId)).image, 'base64');
+        } catch (err: any) {
+          res.status(400).json({ success: false, error: err.message });
+          return;
+        }
+      } else {
+        const status = await deviceManager.getDeviceStatus(deviceId);
+        if (!status) {
+          res.status(404).json({ success: false, error: 'Device not found' });
+          return;
+        }
+        if (!status.isOnline) {
+          res.status(400).json({ success: false, error: 'Device is offline' });
+          return;
+        }
+        imageBuffer = await deviceManager.takeScreenshot(deviceId);
       }
-      if (!status.isOnline) {
-        res.status(400).json({ success: false, error: 'Device is offline' });
-        return;
-      }
-
-      const imageBuffer = await deviceManager.takeScreenshot(deviceId);
       const base64 = imageBuffer.toString('base64');
 
       const timestamp = Date.now();

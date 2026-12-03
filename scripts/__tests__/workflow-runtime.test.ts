@@ -13,6 +13,8 @@ const MIN_NODE24_MAJOR: Record<string, number> = {
   'actions/setup-python': 6,
   'actions/upload-artifact': 6,
   'actions/setup-java': 5,
+  // v6 moved to Node 24 only in 6.2.0; every v7 release runs on it.
+  'actions/setup-go': 7,
   'gradle/actions/setup-gradle': 5,
   'docker/setup-buildx-action': 4,
   'docker/login-action': 4,

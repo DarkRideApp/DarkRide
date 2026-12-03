@@ -28,6 +28,13 @@ import type { HookBus } from '@darkrideapp/plugin-sdk';
 const { log, error } = createLoggers('automation-runner');
 
 const DEFAULT_TIMEOUT_MS = 300_000; // 5 minutes
+/**
+ * How long an iOS run's setup waits for WebDriverAgent. This happens before the
+ * run's own timeout and cancel are armed, and a first start can take minutes
+ * (developer-image mount), so it is capped; the start carries on in the
+ * background and UI calls work once it is up.
+ */
+const WDA_SETUP_WAIT_MS = 30_000;
 
 export class AutomationRunner implements IAutomationRunner {
   private compiler: AutomationCompiler;
@@ -193,10 +200,25 @@ export class AutomationRunner implements IAutomationRunner {
       throw new Error(`Automation "${automation.name}" requires a device but none was provided`);
     }
 
+    // The platform decides which manager owns the busy lock, whether the ADB
+    // keep-alives run, and how capture is wired. Detected once here, before
+    // the busy lock, so every later branch (cleanup included) sees the same value.
+    let devicePlatform: 'android' | 'ios' = 'android';
+    if (needsDevice && deviceId) {
+      const deviceRow = this.db.select().from(devices).where(eq(devices.id, deviceId)).all()[0];
+      if (deviceRow?.platform === 'ios') {
+        devicePlatform = 'ios';
+      }
+    }
+    const isIos = devicePlatform === 'ios';
+    // iOS devices have their own manager and busy set; Android (including
+    // emulators) is owned by DeviceManager.
+    const busyOwner = isIos ? this.iosDeviceManager : this.deviceManager;
+
     // Guard: reject if device is already busy (prevents concurrent automations)
     let busyAcquired = false;
-    if (needsDevice && deviceId && this.deviceManager) {
-      const acquired = this.deviceManager.tryAcquireBusy(deviceId, 'automation');
+    if (needsDevice && deviceId && busyOwner) {
+      const acquired = busyOwner.tryAcquireBusy(deviceId, 'automation');
       if (!acquired) {
         throw new Error(`Device ${deviceId} is busy — another automation or capture is running`);
       }
@@ -206,7 +228,7 @@ export class AutomationRunner implements IAutomationRunner {
       // tryAcquireBusy above catches the normal case; this guards against any code path
       // that bypasses the busy lock (e.g. a legacy markBusy caller).
       if (this.mitmproxyManager?.isCapturing(deviceId)) {
-        this.deviceManager.markIdle(deviceId);
+        busyOwner.markIdle(deviceId);
         throw new Error(`Device ${deviceId} has an active capture session — stop it before running an automation`);
       }
     }
@@ -253,12 +275,14 @@ export class AutomationRunner implements IAutomationRunner {
 
     // Keep-alive: periodically refresh the busy timestamp so MAX_BUSY_IDLE
     // doesn't force-idle the device during long-running automations
-    const busyKeepAlive = (needsDevice && deviceId && this.deviceManager)
+    // (Android only — the iOS manager has no forced-idle sweep.)
+    const busyKeepAlive = (needsDevice && deviceId && !isIos && this.deviceManager)
       ? setInterval(() => this.deviceManager!.refreshBusy(deviceId), 60_000)
       : null;
 
-    // Screen keep-alive: periodically check screen is on and re-wake if needed
-    const screenKeepAlive = (needsDevice && deviceId && this.deviceManager)
+    // Screen keep-alive: periodically check screen is on and re-wake if needed.
+    // Android only: it shells `dumpsys power` and dismisses the keyguard.
+    const screenKeepAlive = (needsDevice && deviceId && !isIos && this.deviceManager)
       ? setInterval(async () => {
           try {
             const powerState = await this.deviceManager!.executeShellCommand(deviceId, 'dumpsys power | grep "Display Power"');
@@ -272,9 +296,11 @@ export class AutomationRunner implements IAutomationRunner {
         }, 30_000)
       : null;
 
-    // Create capture handlers early so initial startup can use shared TLS profile state
+    // Create capture handlers early so initial startup can use shared TLS profile state.
+    // On iOS they start the capture proxy only: the on-device WireGuard tunnel
+    // and CA trust are driven over adb, which has no iOS equivalent.
     const captureHandlers = (needsDevice && deviceId && this.mitmproxyManager && this.deviceManager)
-      ? this.createCaptureHandlers(deviceId, sessionId)
+      ? this.createCaptureHandlers(deviceId, sessionId, isIos)
       : null;
 
     // Start HTTPS traffic capture if required
@@ -291,8 +317,12 @@ export class AutomationRunner implements IAutomationRunner {
         });
         captureStarted = true;
 
-        // Activate WireGuard tunnel on the device
-        if (tunnelInfo && this.deviceManager) {
+        if (isIos) {
+          // iOS has no root, so the phone's WireGuard tunnel and CA trust are
+          // set up by the user (QR scan). Only the proxy runs here; traffic
+          // shows up once the tunnel is connected.
+          log(`HTTPS capture proxy started for iOS device ${deviceId} — the phone must be connected to its WireGuard tunnel and trust the mitmproxy CA`);
+        } else if (tunnelInfo && this.deviceManager) {
           try {
             await this.deviceManager.injectMitmproxyCaCert(deviceId);
             await this.deviceManager.activateWireGuardTunnel(deviceId, tunnelInfo);
@@ -349,16 +379,7 @@ export class AutomationRunner implements IAutomationRunner {
         return { sessionId, success: false, error: errorMsg };
       }
 
-      // 5. Detect device platform
-      let devicePlatform: 'android' | 'ios' = 'android';
-      if (needsDevice && deviceId) {
-        const deviceRow = this.db.select().from(devices).where(eq(devices.id, deviceId)).all()[0];
-        if (deviceRow?.platform === 'ios') {
-          devicePlatform = 'ios';
-        }
-      }
-
-      // 5b. Start Python bridge (only if device is needed and platform is Android)
+      // 5. Start Python bridge (only if device is needed and platform is Android)
       if (needsDevice && deviceId && devicePlatform === 'android') {
         bridge = await this.bridgeManager.getBridge(deviceId);
         bridge.disableIdleTimeout();
@@ -435,6 +456,18 @@ export class AutomationRunner implements IAutomationRunner {
           await deviceAPI.wakeAndUnlock();
         } catch (err: any) {
           log(`Wake/unlock failed (continuing anyway): ${err.message}`);
+        }
+
+        // 6e. iOS: UI automation (tap, type, DOM) goes through WebDriverAgent.
+        // Start it now so the first device.* call doesn't fail. Scripts that
+        // only launch apps or take screenshots work without it, so a failure
+        // is logged, not fatal.
+        if (isIos && this.iosDeviceManager) {
+          try {
+            await this.iosDeviceManager.launchWda(deviceId, { waitMs: WDA_SETUP_WAIT_MS });
+          } catch (err: any) {
+            log(`WebDriverAgent could not be started (UI calls such as click/setText/getDOM will fail): ${err.message}`);
+          }
         }
       }
 
@@ -611,7 +644,7 @@ export class AutomationRunner implements IAutomationRunner {
       // into a dead proxy. tunnelActivated only covers requiresHttpsCapture;
       // a tunnel setProxy brought up is deactivated here too, ignoring the
       // error when there was none.
-      if (deviceId && this.deviceManager) {
+      if (deviceId && this.deviceManager && !isIos) {
         try { await this.deviceManager.deactivateWireGuardTunnel(deviceId); }
         catch (err: any) {
           if (tunnelActivated) error(`Failed to deactivate WireGuard tunnel: ${err.message}`);
@@ -624,14 +657,20 @@ export class AutomationRunner implements IAutomationRunner {
         try { await this.mitmproxyManager.stopCapture(deviceId); }
         catch (err: any) { error(`Failed to stop HTTPS capture: ${err.message}`); }
       }
-      // Mark device as idle so standby timer can manage it again
+      // Mark device as idle so standby timer can manage it again. Release on
+      // the manager that granted the lock (iOS devices have their own).
       if (deviceId) {
-        this.deviceManager?.markIdle(deviceId);
+        busyOwner?.markIdle(deviceId);
       }
-      // Turn screen off after scheduled automations to save battery
-      if (deviceId && triggerType === 'schedule' && this.deviceManager) {
+      // Turn screen off after scheduled automations to save battery (Android: adb keyevent;
+      // iOS: the side button over HID, or WebDriverAgent's lock)
+      if (deviceId && triggerType === 'schedule' && this.deviceManager && !isIos) {
         try { await this.deviceManager.executeShellCommand(deviceId, 'input keyevent KEYCODE_SLEEP'); }
         catch (err: any) { error(`Failed to turn screen off after scheduled automation: ${err.message}`); }
+      }
+      if (deviceId && triggerType === 'schedule' && isIos && this.iosDeviceManager) {
+        try { await this.iosDeviceManager.sleepDevice(deviceId); }
+        catch (err: any) { log(`Could not turn the iPhone's screen off after the scheduled automation: ${err.message}`); }
       }
     }
 
@@ -642,7 +681,7 @@ export class AutomationRunner implements IAutomationRunner {
       // inner try block — release the busy lock here so the device isn't
       // permanently stuck.
       if (busyAcquired && deviceId) {
-        try { this.deviceManager?.markIdle(deviceId); }
+        try { busyOwner?.markIdle(deviceId); }
         catch { /* best-effort — device may already be gone */ }
       }
       throw outerErr;
@@ -817,16 +856,23 @@ export class AutomationRunner implements IAutomationRunner {
    * flag and makes any later or still-in-flight setProxy tear down what it
    * started instead of leaving an orphaned capture on the device.
    */
-  private createCaptureHandlers(deviceId: string, sessionId: number) {
+  private createCaptureHandlers(deviceId: string, sessionId: number, isIos = false) {
     let currentTlsProfile: string = 'default';
     let scriptCaptureStarted = false;
     let closed = false;
+
+    // iOS has no adb: the phone's WireGuard tunnel and CA trust are set up by
+    // the user, so only the capture proxy itself is started and stopped here.
+    const deactivateTunnel = async (): Promise<void> => {
+      if (isIos) return;
+      await this.deviceManager?.deactivateWireGuardTunnel(deviceId);
+    };
 
     // Called after each await in a capture start. Returns true when the run
     // ended meanwhile, after undoing whatever this start set up.
     const abandonIfClosed = async (): Promise<boolean> => {
       if (!closed) return false;
-      try { await this.deviceManager?.deactivateWireGuardTunnel(deviceId); }
+      try { await deactivateTunnel(); }
       catch { /* tunnel may not be active */ }
       if (this.mitmproxyManager?.isCapturing(deviceId)) {
         try { await this.mitmproxyManager.stopCapture(deviceId); }
@@ -848,7 +894,7 @@ export class AutomationRunner implements IAutomationRunner {
         // Tear down proxy if running
         if (this.mitmproxyManager.isCapturing(deviceId)) {
           await this.mitmproxyManager.stopCapture(deviceId);
-          try { await this.deviceManager.deactivateWireGuardTunnel(deviceId); }
+          try { await deactivateTunnel(); }
           catch { /* tunnel may not be active */ }
           log(`setProxy('none'): stopped proxy for ${deviceId}`);
         }
@@ -896,7 +942,7 @@ export class AutomationRunner implements IAutomationRunner {
         // Restart with new config
         const tunnelInfo = await this.mitmproxyManager.restartCapture(deviceId, mitmOptions);
         if (await abandonIfClosed()) return;
-        if (tunnelInfo) {
+        if (tunnelInfo && !isIos) {
           try {
             await this.deviceManager.activateWireGuardTunnel(deviceId, tunnelInfo);
           } catch (err: any) {
@@ -908,7 +954,7 @@ export class AutomationRunner implements IAutomationRunner {
         // First time — full WireGuard + mitmproxy startup
         const tunnelInfo = await this.mitmproxyManager.startCapture(deviceId, mitmOptions);
         if (await abandonIfClosed()) return;
-        if (tunnelInfo) {
+        if (tunnelInfo && !isIos) {
           try {
             await this.deviceManager.injectMitmproxyCaCert(deviceId);
             if (await abandonIfClosed()) return;
@@ -938,7 +984,7 @@ export class AutomationRunner implements IAutomationRunner {
           tlsProfile: profile,
           interceptHooks: true,
         });
-        if (tunnelInfo && this.deviceManager) {
+        if (tunnelInfo && this.deviceManager && !isIos) {
           try {
             await this.deviceManager.activateWireGuardTunnel(deviceId, tunnelInfo);
           } catch (err: any) {
