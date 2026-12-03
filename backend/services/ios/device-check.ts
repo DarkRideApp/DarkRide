@@ -463,6 +463,15 @@ export async function runDeviceCheck(client: GoIosClient, io: CheckIo, opts: Che
   return steps;
 }
 
+/**
+ * Text safe inside one Markdown table cell: a backslash is escaped before a
+ * pipe, so a detail ending in a Windows path cannot turn the next pipe into
+ * an escaped one and shift the columns, and a multi-line error stays on its row.
+ */
+export function tableCell(text: string): string {
+  return text.replace(/\\/g, '\\\\').replace(/\|/g, '\\|').replace(/\r?\n/g, ' ');
+}
+
 /** Markdown summary written next to the raw outputs. */
 export function formatReport(steps: CheckStep[], meta: { date: string; goIos: string; host: string }): string {
   const mark = (s: CheckStep) => (s.skipped ? 'skip' : s.ok ? 'pass' : 'FAIL');
@@ -473,7 +482,7 @@ export function formatReport(steps: CheckStep[], meta: { date: string; goIos: st
     '',
     '| Step | Result | Time | Detail |',
     '|---|---|---|---|',
-    ...steps.map((s) => `| ${s.name} | ${mark(s)} | ${s.ms} ms | ${s.detail.replace(/\|/g, '\\|')} |`),
+    ...steps.map((s) => `| ${s.name} | ${mark(s)} | ${s.ms} ms | ${tableCell(s.detail)} |`),
     '',
     `${steps.filter((s) => s.ok && !s.skipped).length} passed, ${steps.filter((s) => !s.ok).length} failed, ${steps.filter((s) => s.skipped).length} skipped.`,
     '',

@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from 'vitest';
-import { runDeviceCheck, redact, missingKeys, formatReport, shapeOf, type CheckIo } from './device-check';
+import { runDeviceCheck, redact, missingKeys, formatReport, tableCell, shapeOf, type CheckIo } from './device-check';
 import { GoIosError } from './go-ios-errors';
 
 const UDID = '00008110-001122334455667A';
@@ -321,6 +321,20 @@ describe('helpers', () => {
     ], { date: 'd', goIos: '1.3.2', host: 'linux' });
     expect(r).toContain('1 passed, 1 failed, 1 skipped.');
     expect(r).toContain('x\\|y');
+  });
+
+  // A detail ending in a backslash (a Windows path) used to escape the cell's closing pipe and shift the columns.
+  it('formatReport keeps each step on one row with four cells, whatever the detail holds', () => {
+    const details = ['C:\\Users\\x\\', 'a\\|b', 'line one\nline two', 'x|y'];
+    const r = formatReport(details.map((detail, i) => ({ name: `s${i}`, ok: true, ms: 1, detail, files: [] })), { date: 'd', goIos: 'v', host: 'h' });
+    const rows = r.split('\n').filter((l) => /^\| s\d /.test(l));
+    expect(rows).toHaveLength(details.length);
+    for (const row of rows) {
+      // Column separators are the pipes with an even number of backslashes before them: five for four cells.
+      expect(row.match(/(?:^|[^\\])(?:\\\\)*\|/g)).toHaveLength(5);
+    }
+    expect(tableCell('C:\\dir\\')).toBe('C:\\\\dir\\\\');
+    expect(tableCell('a|b\r\nc')).toBe('a\\|b c');
   });
 });
 
