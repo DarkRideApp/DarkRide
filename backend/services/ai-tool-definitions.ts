@@ -28,6 +28,7 @@ import { lookupVersionMeta, analysisDir as getAnalysisDir, analysisDbPath, resol
 import { getNote, setNote, patchNoteSection } from './apk-notes';
 import type { SourceRegistry } from './apk-sources/registry';
 import type { RemoteApkSource } from './apk-sources/types';
+import { trackApp } from './track-app';
 
 /**
  * Services available to AI tool implementations. Tools that need to mutate
@@ -1284,6 +1285,14 @@ export function registerAllTools(
     },
   });
 
+  // Remote APK sources, read from the registry so a newly registered store
+  // (APKPure, Huawei, Xiaomi, ...) is offered without editing every schema.
+  const registeredSources = sourceRegistry?.all() ?? [];
+  const sourceIds = registeredSources.length > 0 ? registeredSources.map(s => s.id) : ['playstore', 'qq'];
+  const sourceList = registeredSources.length > 0
+    ? registeredSources.map(s => `"${s.id}" (${s.label})`).join(', ')
+    : '"playstore" or "qq"';
+
   // Resolve a tracked app by numeric id or package name. Returns null if not found.
   function resolveTrackedApp(params: { trackedAppId?: number; packageName?: string }) {
     if (typeof params.trackedAppId === 'number') {
@@ -1296,15 +1305,57 @@ export function registerAllTools(
   }
 
   registry.register({
+    name: 'track_app',
+    description:
+      `Start tracking an Android app by package name, so its APKs can be fetched remotely and analysed with no device attached. Same behaviour as the Add App dialog (POST /v1/apps/track). Re-tracking an already-tracked package changes its stores instead of failing. The Play Store source is on by default; pass "sources" to choose others (${sourceList}). With fetch: true a download starts in the background from every enabled source; poll get_app_versions for the new versionId. With autoAnalyse: true each downloaded version is analysed automatically; otherwise call trigger_apk_analysis yourself.`,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        packageName: { type: 'string', description: 'Reverse-DNS package name (e.g. com.hytch.ftthemepark)' },
+        appName: { type: 'string', description: 'Optional display name' },
+        sources: {
+          type: 'object',
+          description: 'Optional per-source switches, e.g. {"playstore": true, "apkpure": true}. Unknown ids are ignored.',
+          properties: Object.fromEntries(sourceIds.map(id => [id, { type: 'boolean' }])),
+        },
+        fetch: { type: 'boolean', description: 'Start downloading from every enabled source now (default false)' },
+        autoAnalyse: { type: 'boolean', description: 'Analyse each new version automatically (default false; on an already-tracked app, omit to leave the setting unchanged)' },
+      },
+      required: ['packageName'],
+    },
+    context: ['dashboard', 'apk-analysis'],
+    requiredScope: 'core.apk:manage',
+    // A model reading hostile APK text during unattended analysis must not be
+    // able to make the host start downloading arbitrary packages.
+    allowUnattended: false,
+    async execute(params: { packageName: string; appName?: string; sources?: Record<string, boolean>; fetch?: boolean; autoAnalyse?: boolean }) {
+      const result = trackApp(db, { sourceRegistry, apkTracker }, params);
+      if (!result.ok) return { error: result.error };
+      const sources = db.select().from(schema.appSources)
+        .where(eq(schema.appSources.trackedAppId, result.app.id)).all()
+        .map(s => ({ source: s.source, enabled: !!s.enabled }));
+      return {
+        trackedAppId: result.app.id,
+        packageName: result.app.packageName,
+        appName: result.app.appName,
+        created: result.created,
+        autoAnalyse: !!result.app.autoAnalyse,
+        sources,
+        fetchStarted: result.fetchStarted,
+      };
+    },
+  });
+
+  registry.register({
     name: 'set_app_source',
     description:
-      'Enable or disable a remote fetch source for a tracked app. Sources: "playstore" (Google Play / APKPure) and "qq" (Tencent App Store / 应用宝, China-registry apps only). Identify the app by trackedAppId or packageName. Enabling a source makes the background tracker fetch new versions from it each cycle.',
+      `Enable or disable a remote fetch source for a tracked app. Sources: ${sourceList}. Identify the app by trackedAppId or packageName. Enabling a source makes the background tracker fetch new versions from it each cycle.`,
     inputSchema: {
       type: 'object',
       properties: {
         trackedAppId: { type: 'number', description: 'Numeric id from list_tracked_apps' },
         packageName: { type: 'string', description: 'Reverse-DNS package name (e.g. com.hytch.ftthemepark)' },
-        source: { type: 'string', enum: ['playstore', 'qq'], description: 'Source id to toggle' },
+        source: { type: 'string', enum: sourceIds, description: 'Source id to toggle' },
         enabled: { type: 'boolean', description: 'true to enable, false to disable' },
       },
       required: ['source', 'enabled'],
@@ -1333,13 +1384,13 @@ export function registerAllTools(
   registry.register({
     name: 'fetch_app_from_source',
     description:
-      'Fetch the latest APK for a tracked app from a specific remote source right now (one-off, bypassing the enabled flag and the scheduled cycle). Sources: "playstore" or "qq". Returns the new versionId if a newer version was downloaded, or null if it was already up to date. Identify the app by trackedAppId or packageName.',
+      `Fetch the latest APK for a tracked app from a specific remote source right now (one-off, bypassing the enabled flag and the scheduled cycle). Sources: ${sourceList}. Returns the new versionId if a newer version was downloaded, or null if it was already up to date. Identify the app by trackedAppId or packageName.`,
     inputSchema: {
       type: 'object',
       properties: {
         trackedAppId: { type: 'number', description: 'Numeric id from list_tracked_apps' },
         packageName: { type: 'string', description: 'Reverse-DNS package name (e.g. com.hytch.ftthemepark)' },
-        source: { type: 'string', enum: ['playstore', 'qq'], description: 'Source to fetch from' },
+        source: { type: 'string', enum: sourceIds, description: 'Source to fetch from' },
       },
       required: ['source'],
     },

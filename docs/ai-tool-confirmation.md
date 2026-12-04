@@ -31,6 +31,7 @@ Every other tool runs without asking. That includes tools that change state:
 
 - `inspect_runtime_classes` and `inspect_class_methods` spawn the app under Frida and stop the Frida server afterwards. They write no data, but they restart the app on the device.
 - `start_capture`, `cancel_automation_run`, `trigger_apk_analysis` (which re-runs the AI review) and `fetch_app_from_source` start or stop your own jobs.
+- `track_app` starts tracking a package and can start downloading it.
 - `toggle_intercept_rule`, `set_app_source`, `create_frida_script`, `update_frida_script`, `patch_frida_script` and `append_frida_hook` edit configuration and scripts.
 
 ## YOLO mode
@@ -49,7 +50,7 @@ While it is on, a model that reads hostile input, such as text from an APK or a 
 The prompt exists only in the interactive chat. These paths never ask, whatever a tool's flag says:
 
 - **Automation scripts.** A script calls tools through its global `tools` object, and nothing in a script asks. Its calls run with the scopes of the person who last saved the script's code (see **Tool access from scripts** in `docs/api.md`). A script written through the chat has no such person: `create_automation` leaves a new script without an author, and `update_automation_code` and `patch_automation_code` remove it, so the script cannot call tools until someone saves it in the editor or uses **Claim all** on the Automations page. A script a person saves can call any tool their scopes allow, including `run_adb_command`.
-- **Unattended runs.** APK analysis and APK diff run in silent mode with no one to ask. The automatic runs use a service identity with its own scopes. The **AI Analysis** button runs under the scopes of the user who clicked it. Both can call every tool except the seven marked `allowUnattended: false` (`run_automation`, `trigger_apk_analysis`, `run_frida_script`, `run_adb_command`, `run_frida_and_collect`, `inspect_runtime_classes`, `inspect_class_methods`). That leaves 10 of the 14 asking tools reachable without a prompt.
+- **Unattended runs.** APK analysis and APK diff run in silent mode with no one to ask. The automatic runs use a service identity with its own scopes. The **AI Analysis** button runs under the scopes of the user who clicked it. Both can call every tool except the eight marked `allowUnattended: false` (`run_automation`, `trigger_apk_analysis`, `track_app`, `run_frida_script`, `run_adb_command`, `run_frida_and_collect`, `inspect_runtime_classes`, `inspect_class_methods`). That leaves 10 of the 14 asking tools reachable without a prompt.
 - **Plugin agents.** A plugin chooses its own mode and has no confirmation callback.
 - **The Claude CLI provider**, which reaches tools through MCP and runs with `--permission-mode bypassPermissions`.
 - **MCP clients and `POST /v1/tools/:name`**, which call the tool registry directly.
