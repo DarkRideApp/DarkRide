@@ -138,6 +138,7 @@ describe('registerAllTools', () => {
       'cancel_automation_run',
       'trigger_apk_analysis',
       'fetch_app_from_source',
+      'track_app',
     ];
 
     const registered = () => {

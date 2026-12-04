@@ -25,6 +25,7 @@ import { APK_DIR, packageDir, apkFilePath } from '../utils/apk-paths';
 import { safeJoinInside } from '../utils/safe-path';
 import { enumerateApkPaths } from '../utils/apk-utils';
 import { isValidPackageName } from '../utils/validators';
+import { trackApp, coalescedFetch, setSourceEnabled } from '../services/track-app';
 import { computeVersionAvailability } from '../services/apk-availability';
 
 const execFileAsync = promisify(execFile);
@@ -45,77 +46,6 @@ const APP_LIST_CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes
 /** Expose cache invalidation for external callers (e.g. when device goes offline). */
 export function clearAppListCache(deviceId: string): void {
   appListCache.delete(deviceId);
-}
-
-/** In-flight one-off fetches keyed by `${trackedAppId}:${source}` (concurrency coalescing). */
-const inFlightFetches = new Map<string, Promise<{ newVersionId: number | null; error?: string; notFound?: boolean }>>();
-
-/**
- * Fire (or join) a coalesced force-fetch for one (app, source). A double-click,
- * or an add-with-fetch overlapping the scheduled scan, shouldn't launch two
- * 100MB pulls — concurrent triggers for the same key share one in-flight
- * promise. Shared by the explicit "Fetch now" endpoint and add-on-fetch.
- */
-function coalescedFetch(
-  apkTracker: ApkTracker,
-  app: { id: number; packageName: string; appName: string | null },
-  source: RemoteApkSource,
-): Promise<{ newVersionId: number | null; error?: string; notFound?: boolean }> {
-  const key = `${app.id}:${source.id}`;
-  let pending = inFlightFetches.get(key);
-  if (!pending) {
-    // force: ignore the enabled flag + last-version skip for an explicit fetch.
-    pending = apkTracker.checkRemoteSource(app, source, { force: true })
-      .finally(() => inFlightFetches.delete(key));
-    inFlightFetches.set(key, pending);
-  }
-  return pending;
-}
-
-/** Upsert the enabled flag on an app's app_sources row for a given source. */
-function setSourceEnabled(db: AppDatabase, trackedAppId: number, source: string, enabled: boolean): void {
-  // Atomic upsert on the (tracked_app_id, source) unique key — a single
-  // statement so a concurrent toggle + tracker seeding can't both see "no row"
-  // and race into a duplicate-insert that violates the constraint.
-  db.insert(appSources)
-    .values({ trackedAppId, source, enabled, createdAt: new Date() })
-    .onConflictDoUpdate({ target: [appSources.trackedAppId, appSources.source], set: { enabled } })
-    .run();
-}
-
-/**
- * Apply the Add-App store selection. Enables/disables each named source on the
- * app's app_sources rows (unknown ids ignored — fail closed); then, when
- * `fetch` is set, kicks off a NON-blocking coalesced fetch for every enabled
- * remote source. A QQ APK can be 100MB, so we never block the track response:
- * the version populates via the apk:version-pulled WS event, and any fetch
- * failure is recorded on the app_sources row (shown on the Sources panel)
- * rather than failing the add.
- */
-function applyTrackSources(
-  db: AppDatabase,
-  sourceRegistry: SourceRegistry | undefined,
-  apkTracker: ApkTracker | undefined,
-  app: { id: number; packageName: string; appName: string | null },
-  sources: unknown,
-  fetch: boolean,
-): void {
-  if (!sourceRegistry) return;
-  if (sources && typeof sources === 'object') {
-    for (const [sourceId, enabled] of Object.entries(sources as Record<string, unknown>)) {
-      if (typeof enabled !== 'boolean') continue;
-      if (!sourceRegistry.has(sourceId)) continue; // ignore unknown ids
-      setSourceEnabled(db, app.id, sourceId, enabled);
-    }
-  }
-  if (!fetch || !apkTracker) return;
-  const rows = db.select().from(appSources).where(eq(appSources.trackedAppId, app.id)).all();
-  for (const row of rows) {
-    if (!row.enabled) continue;
-    const source = sourceRegistry.get(row.source);
-    if (!source) continue;
-    coalescedFetch(apkTracker, app, source).catch(() => { /* recorded on the row */ });
-  }
 }
 
 // extractIconFromLocalApk and fetchIconFromGooglePlay imported from apk-tracker.ts
@@ -838,74 +768,22 @@ export function registerAppEndpoints(
     }
   }, { requires: ['core.apk:manage'] });
 
-  // POST /v1/apps/track — Start tracking a package
+  // POST /v1/apps/track — Start tracking a package. The logic lives in
+  // services/track-app so the track_app AI/MCP tool behaves identically.
   registerEndpoint('POST', '/v1/apps/track', (req, res) => {
-    const { packageName, appName } = req.body;
-
-    if (!packageName || typeof packageName !== 'string') {
-      res.status(400).json({ success: false, error: 'packageName is required' });
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const result = trackApp(db, { sourceRegistry, apkTracker }, {
+      packageName: body.packageName,
+      appName: body.appName,
+      sources: body.sources,
+      fetch: body.fetch,
+      autoAnalyse: body.autoAnalyse,
+    });
+    if (!result.ok) {
+      res.status(400).json({ success: false, error: result.error });
       return;
     }
-    // Validate before persisting — this value becomes the DB-canonical id and
-    // flows into cloud keys + the QQ request body.
-    if (!isValidPackageName(packageName)) {
-      res.status(400).json({ success: false, error: 'Invalid packageName' });
-      return;
-    }
-
-    // Check if already tracked
-    const existing = db.select().from(trackedApps)
-      .where(eq(trackedApps.packageName, packageName))
-      .all()[0];
-
-    // Optional store selection from the Add App modal: { qq: true, ... } plus
-    // an optional `fetch` flag to pull immediately from the enabled stores.
-    const { sources, fetch } = req.body as { sources?: unknown; fetch?: unknown };
-    const fetchNow = fetch === true;
-
-    // Whether to download and decompile each new version, or only record that
-    // the version changed. Off unless asked for: migration 0098 split tracking
-    // from analysis precisely so watching a version costs nothing, and a modal
-    // that silently opted every new app into full APK pulls would put that
-    // back. Only an explicit `true` turns it on.
-    const autoAnalyse = (req.body as { autoAnalyse?: unknown }).autoAnalyse === true;
-
-    if (existing) {
-      // Re-adding a tracked app is how the modal is used to change its stores,
-      // so an explicit autoAnalyse in the body applies to it too. Absent means
-      // "leave it alone" rather than "turn it off".
-      if ((req.body as { autoAnalyse?: unknown }).autoAnalyse !== undefined) {
-        db.update(trackedApps).set({ autoAnalyse })
-          .where(eq(trackedApps.id, existing.id)).run();
-      }
-      if (sourceRegistry) ensureAppSources(db, existing.id, sourceRegistry);
-      applyTrackSources(db, sourceRegistry, apkTracker,
-        { id: existing.id, packageName: existing.packageName, appName: existing.appName }, sources, fetchNow);
-      res.json({ success: true, data: existing });
-      return;
-    }
-
-    db.insert(trackedApps)
-      .values({
-        packageName,
-        appName: appName || null,
-        autoAnalyse,
-        createdAt: new Date(),
-      })
-      .run();
-
-    const inserted = db.select().from(trackedApps)
-      .where(eq(trackedApps.packageName, packageName))
-      .all()[0];
-
-    // Seed per-source rows (Play Store on by default, QQ opt-in) so the app
-    // can be fetched remotely with no device attached, then apply the modal's
-    // explicit selection + optional immediate fetch.
-    if (sourceRegistry) ensureAppSources(db, inserted.id, sourceRegistry);
-    applyTrackSources(db, sourceRegistry, apkTracker,
-      { id: inserted.id, packageName: inserted.packageName, appName: inserted.appName }, sources, fetchNow);
-
-    res.status(201).json({ success: true, data: inserted });
+    res.status(result.created ? 201 : 200).json({ success: true, data: result.app });
   }, { requires: ['core.apk:manage'] });
 
   // GET /v1/apps/sources — list available remote stores (registry-level, no app
