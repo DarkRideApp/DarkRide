@@ -7,7 +7,7 @@ import Database from 'better-sqlite3';
 import AdmZip from 'adm-zip';
 import type { AppDatabase } from '../db/index';
 import * as schema from '../db/schema';
-import type { AiToolRegistry } from './ai-tools';
+import type { AiToolRegistry, ToolExecContext } from './ai-tools';
 import type { ImageToolResult } from './mcp-server';
 import type { PythonBridgeManager } from './python-bridge';
 import type { DeviceManager } from './device-manager';
@@ -16,8 +16,9 @@ import type { TriggerType } from '../../shared/types/api';
 import type { AutomationScheduler } from './automation-scheduler';
 import { validateScheduleConfig } from './schedule-validator';
 import { registerApiGetTool } from './api-get-tool';
+import { registerRouteTools, ROUTE_TOOL_SPECS } from './route-tools';
 import { formatCredential, maskPassword, maskProxyUrl } from './secret-masking';
-import { clearAuthor } from './automation-authors';
+import { claimAutomation } from './automation-authors';
 import type { AutomationCompiler } from './automation-compiler';
 import type { CaptureSessionManager } from './capture-session-manager';
 import type { PluginStateManager } from './plugin-state-manager';
@@ -159,6 +160,7 @@ export function registerAllTools(
 
   // ── Generic read-only REST access (allow-listed, MCP only) ──────
   registerApiGetTool(registry);
+  registerRouteTools(registry, ROUTE_TOOL_SPECS);
 
   // ── Session Timeline tools ──────────────────────────────────────
 
@@ -493,13 +495,17 @@ export function registerAllTools(
       isCaptureRule?: boolean;
       priority?: number;
       enabled?: boolean;
-    }) {
+    }, ctx?: ToolExecContext) {
       if (params.isRule && params.isCaptureRule) {
         throw new Error('isRule and isCaptureRule are mutually exclusive');
       }
       const passcode = (await import('crypto')).randomUUID();
       const now = new Date();
-      db.insert(schema.automations).values({
+      // Over MCP the caller becomes the author, as when a person saves in the editor; the
+      // author's tool access is then capped by the token's own scopes (see recordAuthor).
+      // Without a caller (in-app agent) the script stays unclaimed until a person saves it.
+      return db.transaction((tx) => {
+        const created = tx.insert(schema.automations).values({
         name: params.name,
         code: params.code,
         passcode,
@@ -512,14 +518,12 @@ export function registerAllTools(
         enabled: params.enabled ?? true,
         createdAt: now,
         updatedAt: now,
-      }).run();
-      const created = db
-        .select({ id: schema.automations.id, name: schema.automations.name, code: schema.automations.code, enabled: schema.automations.enabled })
-        .from(schema.automations)
-        .orderBy(desc(schema.automations.id))
-        .limit(1)
-        .all()[0];
-      return created;
+      })
+          .returning({ id: schema.automations.id, name: schema.automations.name, code: schema.automations.code, enabled: schema.automations.enabled })
+          .get();
+        claimAutomation(tx, created.id, ctx?.caller);
+        return created;
+      });
     },
   });
 
@@ -537,16 +541,17 @@ export function registerAllTools(
     context: ['automations'],
     requiredScope: 'core.automations:edit',
     requiresConfirmation: true,
-    async execute(params: { id: number; code: string }) {
+    async execute(params: { id: number; code: string }, ctx?: ToolExecContext) {
       const existing = db.select().from(schema.automations).where(eq(schema.automations.id, params.id)).all()[0];
       if (!existing) return { error: 'Automation not found' };
-      // The tool cannot tell who asked, so the script loses its author until a person saves it.
+      // Over MCP the caller becomes the author; without one (in-app agent) the script
+      // loses its author until a person saves it.
       db.transaction((tx) => {
         tx.update(schema.automations)
           .set({ code: params.code, updatedAt: new Date() })
           .where(eq(schema.automations.id, params.id))
           .run();
-        clearAuthor(tx, params.id);
+        claimAutomation(tx, params.id, ctx?.caller);
       });
       return { id: params.id, codeLength: params.code.length };
     },
@@ -567,7 +572,7 @@ export function registerAllTools(
     context: ['automations'],
     requiredScope: 'core.automations:edit',
     requiresConfirmation: true,
-    async execute(params: { id: number; oldText: string; newText: string }) {
+    async execute(params: { id: number; oldText: string; newText: string }, ctx?: ToolExecContext) {
       const existing = db.select().from(schema.automations).where(eq(schema.automations.id, params.id)).all()[0];
       if (!existing) return { error: 'Automation not found' };
       const code = existing.code;
@@ -584,7 +589,7 @@ export function registerAllTools(
           .set({ code: patched, updatedAt: new Date() })
           .where(eq(schema.automations.id, params.id))
           .run();
-        clearAuthor(tx, params.id);
+        claimAutomation(tx, params.id, ctx?.caller);
       });
       return { id: params.id, replacedAt: idx, newLength: patched.length };
     },
