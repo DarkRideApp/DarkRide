@@ -358,9 +358,17 @@ describe('diff report tools', () => {
   it('start_apk_diff starts the diff for that version and points at get_apk_diff_report', async () => {
     const spy = vi.spyOn(diffEngine, 'triggerDiffManual').mockReturnValue({ started: true });
     const out = await runRouteTool(tool('start_apk_diff'), { versionId: 7 }, MANAGE);
-    expect(spy).toHaveBeenCalledWith(7);
+    expect(spy).toHaveBeenCalledWith(7, { allowAiSummary: false });
     expect(out).toMatchObject({ started: true });
+    expect((out as any).aiSummarySkipped).toMatch(/may not start an AI run/);
     expect((out as any).next).toMatch(/get_apk_diff_report/);
+  });
+
+  it('start_apk_diff lets an admin caller run the AI summary', async () => {
+    const spy = vi.spyOn(diffEngine, 'triggerDiffManual').mockReturnValue({ started: true });
+    const out = await runRouteTool(tool('start_apk_diff'), { versionId: 7 }, caller(['core.apk:manage', 'core.admin:*']));
+    expect(spy).toHaveBeenCalledWith(7, { allowAiSummary: true });
+    expect((out as any).aiSummarySkipped).toBeUndefined();
   });
 
   it('start_apk_diff is refused to a read-only caller', async () => {

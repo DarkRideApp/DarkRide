@@ -363,6 +363,19 @@ describe('ProxiedRequestService', () => {
       ).rejects.toThrow('Max redirects (3) exceeded');
     });
 
+    it('clamps a redirect limit above the ceiling instead of following a loop for ever', async () => {
+      await expect(
+        service.makeRequest(
+          {
+            url: `http://127.0.0.1:${echoPort}/redirect-loop`,
+            maxRedirects: 1_000_000,
+            proxy: { type: 'inline', url: 'http://x' },
+          },
+          { agent: new http.Agent(), proxyUrl: 'direct' },
+        ),
+      ).rejects.toThrow('Max redirects (10) exceeded');
+    });
+
     it('should preserve method on 307 redirect', async () => {
       const result = await service.makeRequest(
         {

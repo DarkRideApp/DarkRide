@@ -122,6 +122,24 @@ export function dropAllHeld(): void {
   }
 }
 
+/**
+ * Forward every held flow the current armed config no longer matches, and
+ * return their ids. Called after the armed config changes: disarming releases
+ * everything, and narrowing the rules releases what falls outside them, so a
+ * device's traffic is never left waiting on a breakpoint nobody has set.
+ */
+export function releaseUnmatched(): string[] {
+  const released: string[] = [];
+  for (const [flowId, entry] of Array.from(heldFlows.entries())) {
+    if (holdMatches(entry.flow, entry.phase)) continue;
+    clearTimeout(entry.timer);
+    heldFlows.delete(flowId);
+    entry.resolve({ action: 'forward' });
+    released.push(flowId);
+  }
+  return released;
+}
+
 export function getArmed(): InterceptArmedConfig {
   return armed;
 }

@@ -377,8 +377,10 @@ export interface ProxiedHttpRequest {
   method?: string;
   headers?: Record<string, string>;
   body?: string | null;
+  /** Per-hop timeout in ms, 1000 to 60000. Default 30000. */
   timeout?: number;
   followRedirects?: boolean;
+  /** 0 to 10. Default 5. */
   maxRedirects?: number;
   proxy: ProxySource;
   /**

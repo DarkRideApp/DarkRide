@@ -102,6 +102,36 @@ describe('Proxied Request API Endpoints', () => {
       expect(privateHost.isPrivateHost).toHaveBeenCalledWith('[::1]');
     });
 
+    it.each([
+      [{ timeout: 600_000 }, /timeout must be an integer from 1000 to 60000/],
+      [{ timeout: 10 }, /timeout must be an integer/],
+      [{ timeout: 1500.5 }, /timeout must be an integer/],
+      [{ timeout: '30000' }, /timeout must be an integer/],
+      [{ maxRedirects: 1000 }, /maxRedirects must be an integer from 0 to 10/],
+      [{ maxRedirects: -1 }, /maxRedirects must be an integer/],
+    ])('refuses out-of-bounds limits %o before sending anything', async (limits, msg) => {
+      const submit = vi.spyOn(service, 'submitRequest');
+      const res = await request(app)
+        .post('/v1/proxied-request')
+        .send({ url: 'http://example.com', proxy: { type: 'direct' }, ...limits });
+      expect(res.status).toBe(400);
+      expect(res.body.error).toMatch(msg);
+      expect(submit).not.toHaveBeenCalled();
+    });
+
+    it('refuses a batch whose item has an out-of-bounds timeout', async () => {
+      const submit = vi.spyOn(service, 'submitRequest');
+      const res = await request(app)
+        .post('/v1/proxied-request/batch')
+        .send({ requests: [
+          { url: 'http://example.com/a', proxy: { type: 'direct' } },
+          { url: 'http://example.com/b', proxy: { type: 'direct' }, timeout: 3_600_000 },
+        ] });
+      expect(res.status).toBe(400);
+      expect(res.body.error).toMatch(/timeout must be an integer/);
+      expect(submit).not.toHaveBeenCalled();
+    });
+
     it('should reject invalid url', async () => {
       const res = await request(app)
         .post('/v1/proxied-request')

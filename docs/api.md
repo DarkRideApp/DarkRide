@@ -282,6 +282,8 @@ All need `core.traffic:manage`. No route returns the private key: each certifica
 | GET | /v1/proxied-request/status | Service status |
 | GET | /v1/proxied-request/history | Request history (?limit=N) |
 
+`timeout` is per hop, in ms, from 1000 to 60000 (default 30000). `maxRedirects` is from 0 to 10 (default 5). A value outside those bounds is refused with a 400, for each item of a batch too.
+
 ## AI Providers and Models
 
 Providers hold a type, an API key, and a Base URL. Models pick a provider, a model id, and a tier. Both are managed in Settings → AI. Reads need the `core.settings:read` scope; writes and tests need `core.settings:write`. Successful responses carry `"success": true` and usually `data`; errors are `{ "success": false, "error": "..." }` with the status shown below. See [ai-providers.md](ai-providers.md) for the provider types and their rules.

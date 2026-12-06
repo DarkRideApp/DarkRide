@@ -158,4 +158,74 @@ describe('Interactive Intercept API', () => {
       await holdPromise;
     });
   });
+
+  describe('changing the armed config releases held flows it no longer matches', () => {
+    it('disarming forwards every held flow and tells every UI', async () => {
+      await request(app).post('/v1/intercept/armed').send({ enabled: true });
+      const a = request(app).post('/v1/intercept/hold').send(holdBody({ flowId: 'a' })).then(r => r);
+      const b = request(app).post('/v1/intercept/hold').send(holdBody({ flowId: 'b', phase: 'response', statusCode: 200 })).then(r => r);
+      await vi.waitFor(() => expect(listHeld()).toHaveLength(2));
+      mockBroadcast.mockClear();
+
+      const res = await request(app).post('/v1/intercept/armed').send({ enabled: false });
+      expect(res.status).toBe(200);
+      expect(res.body.released).toBe(2);
+      expect(listHeld()).toHaveLength(0);
+
+      expect((await a).body).toEqual({ action: 'forward' });
+      expect((await b).body).toEqual({ action: 'forward' });
+      for (const flowId of ['a', 'b']) {
+        expect(mockBroadcast).toHaveBeenCalledWith(
+          expect.objectContaining({ type: 'intercept-resolved', flowId, action: 'forward' }),
+        );
+      }
+    });
+
+    it('narrowing the rules releases only the flows outside them', async () => {
+      await request(app).post('/v1/intercept/armed').send({ enabled: true });
+      const keep = request(app).post('/v1/intercept/hold')
+        .send(holdBody({ flowId: 'keep', url: 'https://api.example.com/v1/a' })).then(r => r);
+      const drop = request(app).post('/v1/intercept/hold')
+        .send(holdBody({ flowId: 'other', url: 'https://cdn.other.test/x' })).then(r => r);
+      await vi.waitFor(() => expect(listHeld()).toHaveLength(2));
+
+      const res = await request(app).post('/v1/intercept/armed')
+        .send({ enabled: true, rules: [{ hostname: '*.example.com' }] });
+      expect(res.body.released).toBe(1);
+      expect((await drop).body).toEqual({ action: 'forward' });
+      expect(listHeld().map(f => f.flowId)).toEqual(['keep']);
+
+      await request(app).post('/v1/intercept/resolve').send({ flowId: 'keep', action: 'drop' });
+      expect((await keep).body).toEqual({ action: 'drop' });
+    });
+
+    it('dropping the response phase releases held responses but keeps held requests', async () => {
+      await request(app).post('/v1/intercept/armed').send({ enabled: true });
+      const req = request(app).post('/v1/intercept/hold').send(holdBody({ flowId: 'req' })).then(r => r);
+      const resp = request(app).post('/v1/intercept/hold')
+        .send(holdBody({ flowId: 'resp', phase: 'response', statusCode: 200 })).then(r => r);
+      await vi.waitFor(() => expect(listHeld()).toHaveLength(2));
+
+      const res = await request(app).post('/v1/intercept/armed').send({ enabled: true, phases: ['request'] });
+      expect(res.body.released).toBe(1);
+      expect((await resp).body).toEqual({ action: 'forward' });
+      expect(listHeld().map(f => f.flowId)).toEqual(['req']);
+
+      await request(app).post('/v1/intercept/resolve').send({ flowId: 'req', action: 'forward' });
+      await req;
+    });
+
+    it('re-arming with the same config releases nothing', async () => {
+      await request(app).post('/v1/intercept/armed').send({ enabled: true });
+      const held = request(app).post('/v1/intercept/hold').send(holdBody()).then(r => r);
+      await vi.waitFor(() => expect(listHeld()).toHaveLength(1));
+
+      const res = await request(app).post('/v1/intercept/armed').send({ enabled: true });
+      expect(res.body.released).toBe(0);
+      expect(listHeld()).toHaveLength(1);
+
+      await request(app).post('/v1/intercept/resolve').send({ flowId: 'flow-1', action: 'forward' });
+      await held;
+    });
+  });
 });

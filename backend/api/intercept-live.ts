@@ -9,7 +9,8 @@
  *   POST /v1/intercept/hold     — called by the addon; long-polls until resolved
  *   POST /v1/intercept/resolve  — called by a UI; delivers the verdict
  *   GET  /v1/intercept/armed    — read the armed config
- *   POST /v1/intercept/armed    — set the armed config (writes the addon file + broadcasts)
+ *   POST /v1/intercept/armed    — set the armed config (writes the addon file + broadcasts,
+ *                                 and forwards held flows the new config no longer matches)
  *   GET  /v1/intercept/held     — snapshot of held flows (for a UI that just connected)
  */
 
@@ -21,6 +22,7 @@ import {
   getArmed,
   setArmed,
   holdMatches,
+  releaseUnmatched,
   type HoldResolution,
 } from '../services/intercept-hold-store';
 import type { HeldFlow, InterceptArmedConfig } from '../../shared/types/websocket';
@@ -125,8 +127,13 @@ export function registerInterceptLiveEndpoints(
       logError(`syncHoldConfig failed: ${err.message}`);
     }
 
+    // Flows held under the old config that the new one no longer matches are
+    // forwarded now. Each hold request then answers the addon and broadcasts
+    // intercept-resolved, so every UI drops them from its queue.
+    const released = releaseUnmatched();
+
     broadcastFn({ type: 'intercept-armed-changed', config });
-    res.json({ success: true, data: config });
+    res.json({ success: true, data: config, released: released.length });
   }, { requires: ['core.traffic:manage'] });
 
   // GET /v1/intercept/held — snapshot of held flows for a freshly-connected UI.

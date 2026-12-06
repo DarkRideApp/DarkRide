@@ -1,4 +1,5 @@
 import { registerEndpoint } from './api-service';
+import { mayStartAiRun } from '../auth/request-caller';
 import type { AppDatabase } from '../db/index';
 import type { ApkDiffEngine } from '../services/apk-diff-engine';
 
@@ -21,7 +22,17 @@ export function registerApkDiffEndpoints(db: AppDatabase, diffEngine: ApkDiffEng
       res.status(400).json({ error: 'Invalid versionId' });
       return;
     }
-    const result = diffEngine.triggerDiffManual(versionId);
-    res.json({ success: true, ...result });
+    // The diff itself needs only core.apk:manage. The AI summary that follows
+    // is a paid AI run, and starting one takes what ai-review takes
+    // (mayStartAiRun), so a narrower token gets the structural diff without it.
+    const allowAiSummary = mayStartAiRun((req as any).authUser);
+    const result = diffEngine.triggerDiffManual(versionId, { allowAiSummary });
+    res.json({
+      success: true,
+      ...result,
+      ...(result.started && !allowAiSummary
+        ? { aiSummarySkipped: 'This caller may not start an AI run, so the AI summary will not run.' }
+        : {}),
+    });
   }, { requires: ['core.apk:manage'] });
 }
