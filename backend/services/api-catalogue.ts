@@ -565,9 +565,11 @@ export function addGroupPattern(db: AppDatabase, groupId: number, pattern: strin
   return { id: Number(result.lastInsertRowid), groupId, pattern, patternType };
 }
 
-export function removeGroupPattern(db: AppDatabase, patternId: number): boolean {
+/** Delete a pattern. With `groupId`, only when the pattern belongs to that group. */
+export function removeGroupPattern(db: AppDatabase, patternId: number, groupId?: number): boolean {
+  const byId = eq(apiEndpointGroupPatterns.id, patternId);
   const result = db.delete(apiEndpointGroupPatterns)
-    .where(eq(apiEndpointGroupPatterns.id, patternId))
+    .where(groupId === undefined ? byId : and(byId, eq(apiEndpointGroupPatterns.groupId, groupId)))
     .run();
   if (result.changes > 0) {
     refreshPatternCache(db);

@@ -511,6 +511,10 @@ export class GoIosClient {
 
   /** Copy one crash report off the device and return its text. */
   async readCrashReport(udid: string, remotePath: string): Promise<string> {
+    // The path comes from a caller; a leading dash would be read by go-ios as a flag.
+    if (!remotePath || remotePath.startsWith('-') || /[\u0000-\u001f]/.test(remotePath)) {
+      throw new Error(`invalid crash report path: ${JSON.stringify(remotePath.slice(0, 100))}`);
+    }
     const dir = await mkdtemp(path.join(this.opts.scratchDir ?? tmpdir(), 'darkride-ios-crash-'));
     try {
       await this.run(['crash', 'cp', remotePath, dir], { udid, timeoutMs: 60_000 });

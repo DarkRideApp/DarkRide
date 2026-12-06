@@ -1,3 +1,4 @@
+import { RE2JS } from 're2js';
 import { eq, and } from 'drizzle-orm';
 import { savedTraffic } from '../db/schema';
 import type { AppDatabase } from '../db/index';
@@ -62,13 +63,14 @@ export class SavedTrafficStore {
     }
   }
 
-  /** Find saved traffic entries matching a URL pattern (substring or regex). */
+  /** Find saved traffic entries matching a URL pattern: an RE2 regex, or a substring when it is not one. */
   search(urlPattern: string): Array<typeof savedTraffic.$inferSelect> {
     const all = this.db.select().from(savedTraffic).all();
     try {
-      const regex = new RegExp(urlPattern);
+      // RE2 runs in linear time, so a pattern like (a+)+$ cannot stall the event loop.
+      const regex = RE2JS.compile(urlPattern);
       return all
-        .filter(r => regex.test(r.url))
+        .filter(r => regex.matcher(r.url).find())
         .sort((a, b) => {
           const timeA = a.savedAt ? new Date(a.savedAt).getTime() : 0;
           const timeB = b.savedAt ? new Date(b.savedAt).getTime() : 0;

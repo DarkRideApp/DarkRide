@@ -468,6 +468,22 @@ describe('Apps API', () => {
       expect(res.status).toBe(400);
     });
 
+    it.each([
+      'com.example.app; rm -rf /sdcard',
+      'com.example.app && id',
+      '$(id)',
+      'com.example.app`id`',
+      'com.example.app\nid',
+    ])('refuses a package name that is not a plain package (%s) before any adb call', async (packageName) => {
+      mockedAdbShell.mockClear();
+      const res = await request(app)
+        .post('/v1/device/pull-apk/DEV001')
+        .send({ packageName });
+      expect(res.status).toBe(400);
+      expect(res.body.error).toBe('Invalid package name');
+      expect(mockedAdbShell).not.toHaveBeenCalled();
+    });
+
     it('should return error if device offline', async () => {
       mockDeviceManager.isOnline.mockReturnValue(false);
       const res = await request(app)

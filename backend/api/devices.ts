@@ -678,6 +678,11 @@ export function registerDeviceEndpoints(deviceManager: DeviceManager, db?: AppDa
         res.status(400).json({ success: false, error: 'path is required' });
         return;
       }
+      // Passed to go-ios as an argument: a leading dash would be read as a flag.
+      if (typeof logPath !== 'string' || logPath.startsWith('-')) {
+        res.status(400).json({ success: false, error: 'Invalid crash report path' });
+        return;
+      }
       if (getDevicePlatform(deviceId) !== 'ios') {
         res.status(400).json({ success: false, error: 'iOS device required' });
         return;

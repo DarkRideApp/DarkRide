@@ -19,6 +19,8 @@ import type {
 import { getTlsProfile, tlsProfileToNodeOptions } from '../../shared/lib/tls-profiles';
 import { broadcastToAll } from '../websocket/index';
 import { createLoggers } from '../logs';
+import { guardedLookup, isPrivateHost } from '../utils/private-host';
+import type { LookupFunction } from 'net';
 
 const { log, error: logError } = createLoggers('proxied-request');
 
@@ -82,6 +84,19 @@ export interface ProxiedRequestServiceOptions {
   maxConcurrency?: number;
   /** Wired to CaptureSessionManager so `captureSession` replays can resolve egress. */
   egressResolver?: EgressResolver;
+  /**
+   * Decides whether a redirect target is private/internal and must not be
+   * followed. Defaults to a DNS lookup checked against private ranges; tests
+   * that redirect on a loopback server pass `async () => false`.
+   */
+  isPrivateHost?: (hostname: string) => Promise<boolean>;
+  /**
+   * DNS lookup used when connecting directly (no proxy). Defaults to
+   * `guardedLookup`, which refuses private addresses at connect time so DNS
+   * rebinding cannot slip past the earlier check. Tests that talk to a local
+   * server by name pass `null` to use Node's own lookup.
+   */
+  connectLookup?: LookupFunction | null;
 }
 
 export class ProxiedRequestService {
@@ -103,6 +118,8 @@ export class ProxiedRequestService {
   private readonly POOL_SWEEP_MS = 5 * 60 * 1000;     // sweep every 5 min
 
   private egressResolver?: EgressResolver;
+  private isPrivateHost: (hostname: string) => Promise<boolean>;
+  private connectLookup: LookupFunction | undefined;
 
   constructor(
     private db: AppDatabase,
@@ -110,6 +127,8 @@ export class ProxiedRequestService {
   ) {
     this.maxConcurrency = options?.maxConcurrency ?? 5;
     this.egressResolver = options?.egressResolver;
+    this.isPrivateHost = options?.isPrivateHost ?? isPrivateHost;
+    this.connectLookup = options?.connectLookup === null ? undefined : (options?.connectLookup ?? guardedLookup);
   }
 
   start(): void {
@@ -203,7 +222,7 @@ export class ProxiedRequestService {
     switch (proxy.type) {
       case 'proxyId': return `Proxy #${proxy.proxyId}`;
       case 'nordvpn': return `NordVPN ${proxy.country}`;
-      case 'inline': return proxy.url;
+      case 'inline': return withoutCredentials(proxy.url);
       case 'direct': return 'Direct';
       case 'captureSession': return `Capture session (${proxy.deviceId})`;
     }
@@ -266,7 +285,8 @@ export class ProxiedRequestService {
       case 'inline': {
         const parsed = new URL(source.url);
         const cacheKey = parsed.toString();
-        const displayUrl = source.url;
+        // The label goes out in responses and broadcasts, so it never carries a user name or password.
+        const displayUrl = withoutCredentials(source.url);
 
         return this.getOrCreateAgent(cacheKey, () => this.buildAgent(cacheKey), displayUrl);
       }
@@ -358,6 +378,10 @@ export class ProxiedRequestService {
 
         const location = result.headers.location;
         currentUrl = new URL(location, currentUrl).toString();
+        // The route checks only the first URL; a public URL must not be able to redirect us inward.
+        if (await this.isPrivateHost(new URL(currentUrl).hostname)) {
+          throw new Error('Redirect to a private/internal network address is not allowed');
+        }
 
         if ([301, 302, 303].includes(result.statusCode)) {
           currentMethod = 'GET';
@@ -508,6 +532,9 @@ export class ProxiedRequestService {
       headers: reqHeaders,
       agent: proxy.agent,
     };
+    // Direct connections resolve the name here, so pin them to a checked address.
+    // Through a proxy the proxy resolves the name, and this lookup is never called.
+    if (!proxy.agent && this.connectLookup) options.lookup = this.connectLookup;
 
     if (isHttps && parsed.hostname) {
       const clientCert = this.findClientCertForHostname(parsed.hostname);
@@ -723,5 +750,15 @@ export class ProxiedRequestService {
         this.jobs.delete(id);
       }
     }
+  }
+}
+
+/** A proxy URL fit to show: scheme and host only when it carries a user name or password. */
+export function withoutCredentials(url: string): string {
+  try {
+    const parsed = new URL(url);
+    return parsed.username || parsed.password ? `${parsed.protocol}//${parsed.host}` : url;
+  } catch {
+    return '[invalid proxy url]';
   }
 }

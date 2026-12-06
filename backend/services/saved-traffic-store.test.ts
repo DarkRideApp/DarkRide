@@ -100,6 +100,18 @@ describe('SavedTrafficStore', () => {
       expect(results).toHaveLength(2);
     });
 
+    it('runs a catastrophic-backtracking pattern in linear time', () => {
+      store.save({ url: `https://api.example.com/${'a'.repeat(30_000)}!`, method: 'GET', responseStatus: 200 });
+      const started = Date.now();
+      expect(store.search('(a+)+b$')).toHaveLength(0);
+      expect(Date.now() - started).toBeLessThan(1000);
+    });
+
+    it('falls back to a substring for a pattern RE2 does not accept', () => {
+      store.save({ url: 'https://api.example.com/(?<=x)', method: 'GET', responseStatus: 200 });
+      expect(store.search('(?<=x)')).toHaveLength(1);
+    });
+
     it('returns empty array for no matches', () => {
       const results = store.search('nonexistent');
       expect(results).toHaveLength(0);

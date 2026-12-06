@@ -2,20 +2,8 @@ import { registerEndpoint } from './api-service';
 import type { AppDatabase } from '../db/index';
 import type { ProxiedRequestService } from '../services/proxied-request-service';
 import type { ProxiedHttpRequest } from '../../shared/types/api';
-import { isValidCountryCode, isPrivateIp } from '../utils/validators';
-import { lookup } from 'dns';
-import { promisify } from 'util';
-
-const dnsLookup = promisify(lookup);
-
-async function isPrivateHost(hostname: string): Promise<boolean> {
-  try {
-    const { address } = await dnsLookup(hostname);
-    return isPrivateIp(address);
-  } catch {
-    return false; // DNS failure — let the request fail naturally
-  }
-}
+import { isValidCountryCode } from '../utils/validators';
+import { isPrivateHost } from '../utils/private-host';
 
 function validateProxiedRequest(body: any): { valid: true; request: ProxiedHttpRequest } | { valid: false; error: string } {
   if (!body.url || typeof body.url !== 'string') {
