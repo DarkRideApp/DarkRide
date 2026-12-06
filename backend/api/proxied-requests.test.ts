@@ -9,17 +9,10 @@ import { registerProxiedRequestEndpoints } from './proxied-requests';
 import { ProxiedRequestService } from '../services/proxied-request-service';
 import { createTestDb } from '../test-utils/create-test-db';
 
-// Mock DNS lookup so SSRF check doesn't block the loopback echo server used in tests
-vi.mock('dns', async (importOriginal) => {
-  const original = await importOriginal<typeof import('dns')>();
-  return {
-    ...original,
-    lookup: (_hostname: string, callback: (err: NodeJS.ErrnoException | null, address: string, family: number) => void) => {
-      // Return a public IP for all test lookups — avoids false-positive SSRF blocks
-      callback(null, '93.184.216.34', 4);
-    },
-  };
-});
+// The SSRF check would block the loopback echo server these tests use; treat every host as public here.
+// The check itself is tested in utils/private-host.test.ts and the service's redirect tests.
+const privateHost = vi.hoisted(() => ({ isPrivateHost: vi.fn(async (_h: string) => false) }));
+vi.mock('../utils/private-host', () => privateHost);
 
 let echoServer: http.Server;
 let echoPort: number;
@@ -97,6 +90,16 @@ describe('Proxied Request API Endpoints', () => {
       expect(res.status).toBe(400);
       expect(res.body.success).toBe(false);
       expect(res.body.error).toContain('url is required');
+    });
+
+    it('refuses a private or internal target before sending anything', async () => {
+      privateHost.isPrivateHost.mockResolvedValueOnce(true);
+      const res = await request(app)
+        .post('/v1/proxied-request')
+        .send({ url: 'http://[::1]:8080/admin', proxy: { type: 'direct' } });
+      expect(res.status).toBe(400);
+      expect(res.body.error).toMatch(/private\/internal/);
+      expect(privateHost.isPrivateHost).toHaveBeenCalledWith('[::1]');
     });
 
     it('should reject invalid url', async () => {

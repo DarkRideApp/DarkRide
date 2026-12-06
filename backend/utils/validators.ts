@@ -18,7 +18,29 @@ export function isValidCountryCode(code: string): boolean {
  * Returns true if the given IP address is private/internal (RFC-1918, loopback,
  * link-local, or IPv6 ULA/loopback). Used for SSRF protection.
  */
-export function isPrivateIp(ip: string): boolean {
+/** `[::1]` -> `::1`, and an IPv4-mapped IPv6 address (`::ffff:127.0.0.1`, `::ffff:7f00:1`) -> its IPv4 form. */
+export function normaliseIp(raw: string): string {
+  let ip = raw.trim().toLowerCase().replace(/^\[/, '').replace(/\]$/, '');
+  const mapped = ip.match(/^(?:0{0,4}:){0,5}:?ffff:(.+)$/);
+  if (mapped) {
+    const rest = mapped[1];
+    if (/^\d{1,3}(\.\d{1,3}){3}$/.test(rest)) {
+      ip = rest;
+    } else {
+      const hex = rest.split(':');
+      if (hex.length === 2 && hex.every((h) => /^[0-9a-f]{1,4}$/.test(h))) {
+        const n = ((parseInt(hex[0], 16) << 16) | parseInt(hex[1], 16)) >>> 0;
+        ip = [n >>> 24, (n >>> 16) & 255, (n >>> 8) & 255, n & 255].join('.');
+      }
+    }
+  }
+  return ip;
+}
+
+export function isPrivateIp(raw: string): boolean {
+  const ip = normaliseIp(raw);
+  if (ip === '::') return true;
+  if (ip.startsWith('0.')) return true;
   if (ip.startsWith('10.')) return true;
   if (ip.startsWith('172.')) {
     const second = parseInt(ip.split('.')[1], 10);
