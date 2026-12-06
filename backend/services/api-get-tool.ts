@@ -3,6 +3,7 @@ import { getRegisteredEndpoints, pathToRegex } from '../api/api-service';
 import { scopeMatches } from '../auth/scope-matcher';
 import { endpointAccessAllowed } from '../api/endpoint-scope-policy';
 import type { AiToolRegistry, ToolCaller } from './ai-tools';
+import { buildRequest, normaliseQuery, runHandler, shapeBody } from './in-process-route';
 
 /**
  * `darkride_api_get`: a read-only window onto DarkRide's own REST routes for
@@ -139,120 +140,6 @@ function isRoutePatternAllowed(pattern: string): boolean {
   return API_GET_ALLOWED_ROUTES.some((r) => pattern === r.path || (r.below && pattern.startsWith(r.path + '/')));
 }
 
-function normaliseQuery(query: unknown): Record<string, string> {
-  if (query === undefined || query === null) return {};
-  if (typeof query !== 'object' || Array.isArray(query)) {
-    throw new Error('query must be an object of string, number or boolean values');
-  }
-  const out: Record<string, string> = {};
-  for (const [key, value] of Object.entries(query as Record<string, unknown>)) {
-    if (key === '__proto__' || key === 'constructor' || key === 'prototype') {
-      throw new Error(`query key not allowed: ${key}`);
-    }
-    if (typeof value !== 'string' && typeof value !== 'number' && typeof value !== 'boolean') {
-      throw new Error(`query value for "${key}" must be a string, number or boolean`);
-    }
-    out[key] = String(value);
-  }
-  return out;
-}
-
-/** Cap a body for the caller. Binary is replaced; oversize text/JSON is cut. */
-function shapeBody(data: unknown): Pick<ApiGetResult, 'body' | 'truncated' | 'totalChars'> {
-  if (data === undefined || data === null) return { body: null };
-  if (Buffer.isBuffer(data)) return { body: `[binary body omitted: ${data.length} bytes]` };
-
-  let text: string;
-  if (typeof data === 'string') {
-    text = data;
-  } else {
-    try {
-      text = JSON.stringify(data);
-    } catch {
-      return { body: '[body could not be serialised]' };
-    }
-  }
-
-  if (text.length <= API_GET_MAX_CHARS) return { body: data };
-  return {
-    body: `${text.slice(0, API_GET_MAX_CHARS)}\n[truncated: showing ${API_GET_MAX_CHARS} of ${text.length} characters]`,
-    truncated: true,
-    totalChars: text.length,
-  };
-}
-
-/**
- * A Response stand-in that records status and body. Only the methods a plain
- * JSON/text handler needs exist; calling anything else (sendFile, write,
- * pipe, redirect, cookie) throws, which the caller reports as a 500 naming
- * the method, so a streaming or file route fails loudly instead of hanging.
- */
-function captureResponse(finish: (status: number, data: unknown) => void): Response {
-  let status = 200;
-  let finished = false;
-  const done = (data: unknown) => {
-    if (finished) return;
-    finished = true;
-    finish(status, data);
-  };
-
-  const res: Record<string | symbol, unknown> = {
-    locals: {},
-    get statusCode() { return status; },
-    set statusCode(v: number) { status = v; },
-    get headersSent() { return finished; },
-    status(code: number) { status = code; return proxy; },
-    sendStatus(code: number) { status = code; done(String(code)); return proxy; },
-    json(data: unknown) { done(data); return proxy; },
-    send(data: unknown) { done(data); return proxy; },
-    end(data?: unknown) { done(data); return proxy; },
-    set() { return proxy; },
-    setHeader() { return proxy; },
-    header() { return proxy; },
-    type() { return proxy; },
-    contentType() { return proxy; },
-    append() { return proxy; },
-    vary() { return proxy; },
-    get() { return undefined; },
-    getHeader() { return undefined; },
-  };
-
-  const proxy: Response = new Proxy(res, {
-    get(target, prop) {
-      if (prop in target) return target[prop];
-      if (typeof prop === 'symbol' || prop === 'then') return undefined;
-      return () => {
-        throw new Error(`res.${prop}() is not supported by darkride_api_get`);
-      };
-    },
-  }) as unknown as Response;
-  return proxy;
-}
-
-function buildRequest(path: string, query: Record<string, string>, params: Record<string, string>, caller: ToolCaller): Request {
-  const qs = new URLSearchParams(query).toString();
-  return {
-    method: 'GET',
-    path,
-    url: qs ? `${path}?${qs}` : path,
-    originalUrl: qs ? `${path}?${qs}` : path,
-    baseUrl: '',
-    params,
-    query,
-    body: {},
-    headers: {},
-    get: () => undefined,
-    header: () => undefined,
-    authUser: {
-      userId: caller.userId,
-      username: caller.username,
-      via: caller.via,
-      effectiveScopes: new Set(caller.effectiveScopes),
-      ...(caller.internal ? { internal: true } : {}),
-    },
-  } as unknown as Request;
-}
-
 function allowedSummary(): string {
   return API_GET_ALLOWED_ROUTES.map((r) => (r.below ? `${r.path}/*` : r.path)).join(', ');
 }
@@ -316,19 +203,11 @@ export async function runApiGet(
   }
 
   const timeoutMs = opts.timeoutMs ?? API_GET_TIMEOUT_MS;
-  let timer: NodeJS.Timeout | undefined;
-  try {
-    return await new Promise<ApiGetResult>((resolve) => {
-      timer = setTimeout(() => resolve(failure(504, `Handler did not respond within ${timeoutMs}ms`)), timeoutMs);
-      const res = captureResponse((status, data) => resolve({ status, ...shapeBody(data) }));
-      const req = buildRequest(path, query, matched!.params, caller);
-      Promise.resolve()
-        .then(() => matched!.handler(req, res))
-        .catch((err: any) => resolve(failure(500, err?.message || 'Internal Server Error')));
-    });
-  } finally {
-    if (timer) clearTimeout(timer);
-  }
+  const req = buildRequest({ method: 'GET', path, query, params: matched.params, caller });
+  const outcome = await runHandler(matched.handler, req, timeoutMs, 'darkride_api_get');
+  if (outcome.kind === 'timeout') return failure(504, `Handler did not respond within ${timeoutMs}ms`);
+  if (outcome.kind === 'threw') return failure(outcome.insufficientScope ? 403 : 500, outcome.message);
+  return { status: outcome.status, ...shapeBody(outcome.data, API_GET_MAX_CHARS) };
 }
 
 export function registerApiGetTool(registry: AiToolRegistry): void {
@@ -360,6 +239,7 @@ export function registerApiGetTool(registry: AiToolRegistry): void {
     context: ['api'],
     // MCP only: automations and scheduled runs have no caller to scope by.
     allowUnattended: false,
+    mcpOnly: true,
     async execute(params: ApiGetInput, ctx) {
       return runApiGet(params, ctx?.caller);
     },

@@ -340,7 +340,7 @@ describe('registerApiGetTool', () => {
     registerEndpoint('GET', '/disney-menus/status', (_req, res) => res.json({}));
     await expect(
       setup().executeTool('darkride_api_get', { path: '/disney-menus/status' }),
-    ).rejects.toThrow(/authenticated caller/i);
+    ).rejects.toThrow(/only available over MCP/i);
   });
 });
 

@@ -171,3 +171,65 @@ describe('MCP server — plugin tool visibility after a single restart', () => {
     expect(secondNames).toContain('maps.refresh_tiles');
   });
 });
+
+describe('MCP server — MCP-only tools', () => {
+  let app: express.Express;
+  let registry: AiToolRegistry;
+
+  beforeEach(() => {
+    const db = createTestDb([settingsSchema]);
+    registry = new AiToolRegistry();
+    registry.register({
+      name: 'whoami_mcp',
+      description: 'Echoes the caller; needs an MCP identity.',
+      inputSchema: { type: 'object', properties: {} },
+      context: ['test'],
+      requiredScope: 'core.test:read',
+      mcpOnly: true,
+      async execute(_params, ctx) {
+        return { user: ctx?.caller.username };
+      },
+    });
+    app = express();
+    app.use(express.json());
+    app.use(authStub(['core.test:read']));
+    mountMcpSseServer(app, registry, db);
+  });
+
+  it('lists an MCP-only tool over MCP while the in-app listing hides it', async () => {
+    const res = await callMcp(app, { jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} });
+    const names = parseSse(res.text).result.tools.map((t: any) => t.name);
+    expect(names).toContain('whoami_mcp');
+    expect(registry.getToolDefinitionsForContextsForUser(['test']).map((t) => t.name)).not.toContain('whoami_mcp');
+  });
+
+  it('sends tool annotations: explicit ones, destructiveHint for a confirmed tool, none otherwise', async () => {
+    registry.register({
+      name: 'risky', description: 'Asks first.', inputSchema: { type: 'object', properties: {} }, context: ['test'],
+      requiresConfirmation: true, async execute() { return 1; },
+    });
+    registry.register({
+      name: 'plain', description: 'Reads.', inputSchema: { type: 'object', properties: {} }, context: ['test'],
+      async execute() { return 1; },
+    });
+    registry.register({
+      name: 'hinted', description: 'Own hints.', inputSchema: { type: 'object', properties: {} }, context: ['test'],
+      requiresConfirmation: true, annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
+      async execute() { return 1; },
+    });
+    const res = await callMcp(app, { jsonrpc: '2.0', id: 3, method: 'tools/list', params: {} });
+    const byName = new Map(parseSse(res.text).result.tools.map((t: any) => [t.name, t]));
+    expect((byName.get('risky') as any).annotations).toEqual({ readOnlyHint: false, destructiveHint: true });
+    expect((byName.get('plain') as any).annotations).toBeUndefined();
+    expect((byName.get('hinted') as any).annotations).toEqual({ readOnlyHint: false, destructiveHint: true, openWorldHint: true });
+  });
+
+  it('runs an MCP-only tool with the MCP caller passed through', async () => {
+    const res = await callMcp(app, {
+      jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'whoami_mcp', arguments: {} },
+    });
+    const result = parseSse(res.text).result;
+    expect(result.isError).toBeFalsy();
+    expect(JSON.parse(result.content[0].text)).toEqual({ user: 'tester' });
+  });
+});

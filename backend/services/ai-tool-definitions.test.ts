@@ -5,9 +5,9 @@ import fs from 'fs';
 import path from 'path';
 import os from 'os';
 import * as schema from '../db/schema';
-import { AiToolRegistry } from './ai-tools';
+import { AiToolRegistry, type ToolCaller } from './ai-tools';
 import { registerAllTools } from './ai-tool-definitions';
-import { recordAuthor } from './automation-authors';
+import { recordAuthor, resolveToolAccess } from './automation-authors';
 import { createTestDb } from '../test-utils/create-test-db';
 
 const mockBroadcastToAll = vi.fn();
@@ -128,6 +128,28 @@ describe('registerAllTools', () => {
       'run_frida_script',
       'run_adb_command',
       'run_frida_and_collect',
+      // MCP-only route-backed tools: outbound requests, device installs, live traffic, catalogue and capture changes.
+      'send_proxied_request',
+      'send_proxied_request_batch',
+      'resolve_held_flow',
+      'set_intercept_armed',
+      'install_apk_version',
+      'pull_apk_from_device',
+      'start_apk_ai_review',
+      'start_apk_diff',
+      'create_api_group',
+      'update_api_group',
+      'add_api_group_pattern',
+      'remove_api_group_pattern',
+      'apply_api_group_patterns',
+      'assign_hostname_to_api_group',
+      'set_api_endpoint_group',
+      'infer_api_endpoint_spec',
+      'enable_ios_capture',
+      'disable_ios_capture',
+      'open_ios_setup_app',
+      'save_traffic',
+      'delete_saved_traffic',
     ];
 
     // Run without asking: Frida class inspection (spawns the app, writes nothing) and starting or stopping your own jobs.
@@ -138,6 +160,10 @@ describe('registerAllTools', () => {
       'cancel_automation_run',
       'trigger_apk_analysis',
       'fetch_app_from_source',
+      // MCP-only route-backed tools: cancelling your own job, and read-only element lookups sent as POST.
+      'cancel_apk_analysis_job',
+      'find_ios_element',
+      'find_ios_elements',
     ];
 
     const registered = () => {
@@ -2601,18 +2627,69 @@ class AuthManager {
         return created.id as number;
       }
 
-      it('create_automation leaves the script without an author', async () => {
+      // An OAuth token over MCP, owned by an admin but granted only two scopes.
+      function mcpCaller(userId: number): ToolCaller {
+        return { userId, username: 'admin', via: 'oauth', effectiveScopes: new Set(['core.automations:edit', 'core.traffic:read']) };
+      }
+      function addAdmin() {
+        const now = new Date();
+        db.insert(schema.users).values({ username: 'mcp-admin', providerId: 'core.local', scopes: ['core.admin:*'], createdAt: now, updatedAt: now }).run();
+        return db.select().from(schema.users).all().pop()!;
+      }
+
+      it('create_automation over MCP makes the caller the author, capped at the token scopes', async () => {
+        const user = addAdmin();
+        const caller = mcpCaller(user.id);
+        const created = await registry.executeTool('create_automation', { name: 'a', code: 'x' }, caller.effectiveScopes, undefined, caller, false) as any;
+        expect(authorOf(created.id)?.userId).toBe(user.id);
+        const access = resolveToolAccess(db as any, created.id);
+        expect(access.kind).toBe('scoped');
+        if (access.kind !== 'scoped') return;
+        // The script may use only what the token held, never the admin's full scopes,
+        // and (as a restricted token saved it) no tool that declares no scope.
+        expect([...access.snapshot].sort()).toEqual(['core.automations:edit', 'core.traffic:read']);
+        expect(access.mayUseUnscoped).toBe(false);
+      });
+
+      it('create_automation over MCP returns the row it inserted', async () => {
+        const user = addAdmin();
+        const caller = mcpCaller(user.id);
+        const first = await registry.executeTool('create_automation', { name: 'first', code: '1' }, caller.effectiveScopes, undefined, caller, false) as any;
+        const second = await registry.executeTool('create_automation', { name: 'second', code: '2' }, caller.effectiveScopes, undefined, caller, false) as any;
+        expect(first).toMatchObject({ name: 'first', code: '1', enabled: true });
+        expect(second).toMatchObject({ name: 'second', code: '2' });
+        expect(second.id).toBeGreaterThan(first.id);
+        expect(authorOf(first.id)?.userId).toBe(user.id);
+      });
+
+      it('update_automation_code over MCP hands authorship to the caller', async () => {
+        const id = await authoredScript();
+        const user = addAdmin();
+        const caller = mcpCaller(user.id);
+        await registry.executeTool('update_automation_code', { id, code: 'rewritten' }, caller.effectiveScopes, undefined, caller, false);
+        expect(authorOf(id)?.userId).toBe(user.id);
+      });
+
+      it('patch_automation_code over MCP hands authorship to the caller', async () => {
+        const id = await authoredScript();
+        const user = addAdmin();
+        const caller = mcpCaller(user.id);
+        await registry.executeTool('patch_automation_code', { id, oldText: 'line B', newText: 'line C' }, caller.effectiveScopes, undefined, caller, false);
+        expect(authorOf(id)?.userId).toBe(user.id);
+      });
+
+      it('create_automation without a caller leaves the script without an author', async () => {
         const created = await registry.executeTool('create_automation', { name: 'a', code: 'x' }) as any;
         expect(authorOf(created.id)).toBeUndefined();
       });
 
-      it('update_automation_code drops the author', async () => {
+      it('update_automation_code without a caller drops the author', async () => {
         const id = await authoredScript();
         await registry.executeTool('update_automation_code', { id, code: 'rewritten' });
         expect(authorOf(id)).toBeUndefined();
       });
 
-      it('patch_automation_code drops the author', async () => {
+      it('patch_automation_code without a caller drops the author', async () => {
         const id = await authoredScript();
         await registry.executeTool('patch_automation_code', { id, oldText: 'line B', newText: 'line C' });
         expect(authorOf(id)).toBeUndefined();
