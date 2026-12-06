@@ -3545,6 +3545,32 @@ class AuthManager {
       expect(result.jobId).toBe(42);
     });
 
+    function seedVersion(): number {
+      db.insert(schema.trackedApps).values({ packageName: 'com.example.gate', appName: 'Gate', createdAt: new Date(NOW * 1000) }).run();
+      const app = db.select().from(schema.trackedApps).all()[0];
+      db.insert(schema.apkVersions).values({
+        trackedAppId: app.id, versionCode: 5, filename: 'gate-5.apk', downloadedAt: new Date(NOW * 1000),
+      }).run();
+      return db.select().from(schema.apkVersions).all()[0].id;
+    }
+
+    it('queues a token caller without core.admin:* with no AI runs', async () => {
+      const versionId = seedVersion();
+      const caller = { userId: 3, username: 't', via: 'oauth', effectiveScopes: new Set(['core.apk:manage']) };
+      const result: any = await localRegistry.executeTool('trigger_apk_analysis', { versionId }, caller.effectiveScopes, false, caller);
+      expect(fakeAnalyzer.enqueue).toHaveBeenCalledWith(versionId, { skipAiReview: true });
+      expect(result).toMatchObject({ jobId: 42, versionId });
+      expect(result.aiSkipped).toMatch(/may not start an AI run/);
+    });
+
+    it('queues a token caller with core.admin:* with the AI runs', async () => {
+      const versionId = seedVersion();
+      const caller = { userId: 3, username: 't', via: 'oauth', effectiveScopes: new Set(['core.apk:manage', 'core.admin:*']) };
+      const result: any = await localRegistry.executeTool('trigger_apk_analysis', { versionId }, caller.effectiveScopes, false, caller);
+      expect(fakeAnalyzer.enqueue).toHaveBeenCalledWith(versionId);
+      expect(result.aiSkipped).toBeUndefined();
+    });
+
     it('returns an error when the version does not exist', async () => {
       const result: any = await localRegistry.executeTool('trigger_apk_analysis', { versionId: 9999 });
       expect(result.error).toBeTruthy();

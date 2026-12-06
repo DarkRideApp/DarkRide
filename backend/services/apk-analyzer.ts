@@ -98,9 +98,11 @@ export class ApkAnalyzerService {
    * Enqueue an APK version for analysis. Returns the job ID.
    * If a pending or running job already exists for this version, returns its ID.
    *
-   * @param opts.skipAiReview - When true, the AI review step at the end of the
-   *   pipeline is skipped. Used for regeneration after cloud re-download, since
-   *   the original AI notes are preserved in apk_notes.
+   * @param opts.skipAiReview - When true, no AI run follows the analysis: the
+   *   AI review is skipped, and so is the AI summary of the diff it triggers
+   *   (the existing summary is kept). Used for regeneration after cloud
+   *   re-download, since the original AI notes are preserved in apk_notes, and
+   *   for a re-analysis requested by a caller that may not start AI runs.
    */
   async enqueue(apkVersionId: number, opts: { skipAiReview?: boolean } = {}): Promise<number> {
     // Check for existing pending or running job
@@ -846,7 +848,7 @@ export class ApkAnalyzerService {
     } else {
       this.triggerAiAgentAuto(job.apkVersionId);
     }
-    this.diffEngine?.triggerDiff(job.apkVersionId);
+    this.diffEngine?.triggerDiff(job.apkVersionId, { allowAiSummary: !job.skipAiReview });
     // Plugins that want to inspect the freshly-analysed APK (e.g. SDK
     // detectors that scan the source.db for a specific BuildConfig) can
     // listen for the `apk:analyzed` hook bus event emitted earlier in the

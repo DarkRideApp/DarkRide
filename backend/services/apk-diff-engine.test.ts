@@ -395,3 +395,82 @@ describe('runDiff pre-check using availability', () => {
     expect(report.status).not.toBe('skipped');
   });
 });
+
+// ── AI summary gate for manual runs ───────────────────────────────────────────
+
+describe('AI summary gate', () => {
+  function stubStructuralDiff(engine: ApkDiffEngine) {
+    const e = engine as any;
+    vi.spyOn(e, 'resolveAnalysisDir').mockReturnValue({ dir: '/tmp/a', packageName: 'com.example' });
+    vi.spyOn(e, 'ensureDbLocal').mockResolvedValue('/tmp/source.db');
+    vi.spyOn(e, 'computeDiff').mockResolvedValue({ permissions: {} });
+    return vi.spyOn(e, 'runAiSummary').mockResolvedValue(undefined);
+  }
+
+  it('runs the structural diff but no AI summary when the caller may not start an AI run', async () => {
+    const { engine, db } = setupEngine();
+    const { oldVersionId, newVersionId, reportId } = seedPreCheckScenario(db, { newState: 'local', oldState: 'local' });
+    const aiSpy = stubStructuralDiff(engine);
+
+    await (engine as any).runDiff(newVersionId, oldVersionId, reportId, false);
+
+    const report = db.select().from(schema.apkDiffReports).where(eq(schema.apkDiffReports.id, reportId)).get()!;
+    expect(report.status).toBe('completed');
+    expect(aiSpy).not.toHaveBeenCalled();
+  });
+
+  it('runs the AI summary when the caller may start one', async () => {
+    const { engine, db } = setupEngine();
+    const { oldVersionId, newVersionId, reportId } = seedPreCheckScenario(db, { newState: 'local', oldState: 'local' });
+    const aiSpy = stubStructuralDiff(engine);
+
+    await (engine as any).runDiff(newVersionId, oldVersionId, reportId, true);
+
+    expect(aiSpy).toHaveBeenCalledWith(reportId, newVersionId);
+  });
+
+  it('triggerDiffManual passes the caller decision through to the run', async () => {
+    const { engine, db } = setupEngine();
+    const { oldVersionId, newVersionId } = seedPreCheckScenario(db, { newState: 'local', oldState: 'local' });
+    vi.spyOn(engine as any, 'findPreviousVersion').mockReturnValue({ id: oldVersionId });
+    const runSpy = vi.spyOn(engine as any, 'runDiff').mockResolvedValue(undefined);
+
+    expect(engine.triggerDiffManual(newVersionId, { allowAiSummary: false })).toEqual({ started: true });
+    expect(runSpy).toHaveBeenCalledWith(newVersionId, oldVersionId, expect.any(Number), false);
+  });
+
+  it.each([
+    [false, 'old summary'],
+    [true, null],
+  ])('a re-run with allowAiSummary=%s leaves aiSummary as %s', async (allow, expected) => {
+    const { engine, db } = setupEngine();
+    const { oldVersionId, newVersionId, reportId } = seedPreCheckScenario(db, { newState: 'local', oldState: 'local' });
+    db.update(schema.apkDiffReports).set({ aiSummary: 'old summary' }).where(eq(schema.apkDiffReports.id, reportId)).run();
+    vi.spyOn(engine as any, 'findPreviousVersion').mockReturnValue({ id: oldVersionId });
+    vi.spyOn(engine as any, 'runDiff').mockResolvedValue(undefined);
+
+    engine.triggerDiffManual(newVersionId, { allowAiSummary: allow });
+    const report = db.select().from(schema.apkDiffReports).where(eq(schema.apkDiffReports.id, reportId)).get()!;
+    expect(report.aiSummary).toBe(expected);
+  });
+
+  it('triggerDiff can be told not to run the AI summary', async () => {
+    const { engine, db } = setupEngine();
+    const { oldVersionId, newVersionId } = seedPreCheckScenario(db, { newState: 'local', oldState: 'local' });
+    vi.spyOn(engine as any, 'findPreviousVersion').mockReturnValue({ id: oldVersionId });
+    const runSpy = vi.spyOn(engine as any, 'runDiff').mockResolvedValue(undefined);
+
+    engine.triggerDiff(newVersionId, { allowAiSummary: false });
+    expect(runSpy).toHaveBeenCalledWith(newVersionId, oldVersionId, expect.any(Number), false);
+  });
+
+  it('the automatic trigger after analysis keeps the AI summary', async () => {
+    const { engine, db } = setupEngine();
+    const { oldVersionId, newVersionId } = seedPreCheckScenario(db, { newState: 'local', oldState: 'local' });
+    vi.spyOn(engine as any, 'findPreviousVersion').mockReturnValue({ id: oldVersionId });
+    const runSpy = vi.spyOn(engine as any, 'runDiff').mockResolvedValue(undefined);
+
+    engine.triggerDiff(newVersionId);
+    expect(runSpy).toHaveBeenCalledWith(newVersionId, oldVersionId, expect.any(Number), true);
+  });
+});

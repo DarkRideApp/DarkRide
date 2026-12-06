@@ -263,7 +263,8 @@ export const INTERCEPT_TOOLS: readonly RouteToolSpec[] = [
       'both). While enabled, every matching flow on a capturing device pauses until resolve_held_flow or the ~280s ' +
       'auto-forward, so the app stalls: arm with narrow rules (hostname and path), watch list_held_flows, and disarm ' +
       '(enabled=false) when done. rules empty or omitted means hold EVERY flow. Returns the config now in force. ' +
-      'Disarming does not release flows already held; resolve them or let them auto-forward.',
+      'Disarming forwards every flow already held, and narrowing rules or phases forwards the held flows the new ' +
+      'config no longer matches.',
     method: 'POST',
     route: '/v1/intercept/armed',
     requiredScope: 'core.traffic:manage',

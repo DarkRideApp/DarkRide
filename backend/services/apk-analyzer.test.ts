@@ -1202,4 +1202,31 @@ describe('ApkAnalyzerService', () => {
       expect(handleMessage).not.toHaveBeenCalled();
     });
   });
+
+  describe('handleJobCompleted — AI runs follow the job', () => {
+    function completeJob(skipAiReview: boolean) {
+      const appId = insertTrackedApp(db, `com.example.ai-gate-${skipAiReview}`);
+      const versionId = insertApkVersion(db, appId);
+      const jobId = Number(db.insert(schema.analysisJobs).values({
+        apkVersionId: versionId, status: 'running', skipAiReview, createdAt: new Date(),
+      }).run().lastInsertRowid);
+      const triggerDiff = vi.fn();
+      service.setDiffEngine({ triggerDiff } as any);
+      const auto = vi.spyOn(service as any, 'triggerAiAgentAuto').mockImplementation(() => {});
+      (service as any).handleJobCompleted(jobId, {});
+      return { versionId, triggerDiff, auto };
+    }
+
+    it('a job queued without AI runs starts neither the AI review nor the diff AI summary', () => {
+      const { versionId, triggerDiff, auto } = completeJob(true);
+      expect(auto).not.toHaveBeenCalled();
+      expect(triggerDiff).toHaveBeenCalledWith(versionId, { allowAiSummary: false });
+    });
+
+    it('a normal job starts both', () => {
+      const { versionId, triggerDiff, auto } = completeJob(false);
+      expect(auto).toHaveBeenCalledWith(versionId);
+      expect(triggerDiff).toHaveBeenCalledWith(versionId, { allowAiSummary: true });
+    });
+  });
 });

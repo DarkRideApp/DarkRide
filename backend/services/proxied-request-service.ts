@@ -21,6 +21,7 @@ import { broadcastToAll } from '../websocket/index';
 import { createLoggers } from '../logs';
 import { guardedLookup, isPrivateHost } from '../utils/private-host';
 import type { LookupFunction } from 'net';
+import { effectiveProxiedRequestLimits } from './proxied-request-limits';
 
 const { log, error: logError } = createLoggers('proxied-request');
 
@@ -341,8 +342,8 @@ export class ProxiedRequestService {
     const startTime = Date.now();
     const method = (req.method || 'GET').toUpperCase();
     const followRedirects = req.followRedirects !== false;
-    const maxRedirects = req.maxRedirects ?? 5;
-    const timeout = req.timeout ?? 30_000;
+    // Clamped here as well as refused at the route, so no caller can get round them.
+    const { timeout, maxRedirects } = effectiveProxiedRequestLimits(req);
 
     let currentUrl = req.url;
     let currentMethod = method;

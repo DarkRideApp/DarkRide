@@ -308,7 +308,8 @@ export const APK_TOOLS: readonly RouteToolSpec[] = [
       '{ started, reason }: started is false with a reason when a diff is already running or no earlier analysed ' +
       'version exists. It does NOT return the reportId: call get_apk_diff_report(versionId) to get it and to watch ' +
       'status go from in_progress to completed. If the host has diff AI summaries switched on, an AI summary then ' +
-      "runs on the host's configured AI provider.",
+      "runs on the host's configured AI provider, but only for a caller that may start AI runs (core.admin:*); " +
+      'for any other caller the result carries aiSummarySkipped and only the structural diff runs.',
     method: 'POST',
     route: '/v1/apps/diff/:versionId/run',
     requiredScope: 'core.apk:manage',
@@ -324,6 +325,7 @@ export const APK_TOOLS: readonly RouteToolSpec[] = [
       return {
         started,
         ...(d.reason ? { reason: d.reason } : {}),
+        ...(d.aiSummarySkipped ? { aiSummarySkipped: d.aiSummarySkipped } : {}),
         next: started
           ? 'Call get_apk_diff_report with this versionId for the reportId and status.'
           : 'Nothing was started.',

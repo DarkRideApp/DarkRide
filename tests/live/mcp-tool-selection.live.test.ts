@@ -40,6 +40,11 @@ export const CASES: Case[] = [
   { task: 'An intercept rule is holding requests right now. What is it holding?', accept: ['list_held_flows'] },
   { task: 'Let held flow f-7c2 through unchanged.', accept: ['resolve_held_flow', 'list_held_flows'] },
   { task: 'Turn live interception off.', accept: ['set_intercept_armed', 'get_intercept_armed'] },
+  {
+    // set_intercept_armed says disarming forwards everything held; before that, a model had to release each flow.
+    task: 'I am done with breakpoints. Stop intercepting and let every request that is stuck waiting go through.',
+    accept: ['set_intercept_armed'],
+  },
   { task: 'Install stored APK version 88 on device emulator-5554.', accept: ['install_apk_version'] },
   {
     task: 'Take the com.example.app APK off device emulator-5554 and bring it into DarkRide so it can be analysed.',

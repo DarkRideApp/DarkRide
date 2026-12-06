@@ -4,6 +4,7 @@ import type { ProxiedRequestService } from '../services/proxied-request-service'
 import type { ProxiedHttpRequest } from '../../shared/types/api';
 import { isValidCountryCode } from '../utils/validators';
 import { isPrivateHost } from '../utils/private-host';
+import { proxiedRequestLimitError } from '../services/proxied-request-limits';
 
 function validateProxiedRequest(body: any): { valid: true; request: ProxiedHttpRequest } | { valid: false; error: string } {
   if (!body.url || typeof body.url !== 'string') {
@@ -15,6 +16,9 @@ function validateProxiedRequest(body: any): { valid: true; request: ProxiedHttpR
   } catch {
     return { valid: false, error: 'url is not a valid URL' };
   }
+
+  const limitError = proxiedRequestLimitError(body);
+  if (limitError) return { valid: false, error: limitError };
 
   if (!body.proxy || typeof body.proxy !== 'object') {
     return { valid: false, error: 'proxy is required' };

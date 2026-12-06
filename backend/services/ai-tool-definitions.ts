@@ -8,6 +8,7 @@ import AdmZip from 'adm-zip';
 import type { AppDatabase } from '../db/index';
 import * as schema from '../db/schema';
 import type { AiToolRegistry, ToolExecContext } from './ai-tools';
+import { currentCaller, mayStartAiRun } from '../auth/request-caller';
 import type { ImageToolResult } from './mcp-server';
 import type { PythonBridgeManager } from './python-bridge';
 import type { DeviceManager } from './device-manager';
@@ -56,7 +57,7 @@ export interface AiToolServices {
    * `enqueue` method so the test seam can pass a minimal fake instead of
    * a full ApkAnalyzerService.
    */
-  apkAnalyzer?: { enqueue: (versionId: number) => Promise<number> };
+  apkAnalyzer?: { enqueue: (versionId: number, opts?: { skipAiReview?: boolean }) => Promise<number> };
   /**
    * Optional — the `fetch_app_from_source` tool drives a one-off remote fetch
    * through the tracker. Typed structurally on the single method it needs so
@@ -1267,7 +1268,7 @@ export function registerAllTools(
   registry.register({
     name: 'trigger_apk_analysis',
     description:
-      'Queue an APK version for analysis (or re-analysis). Use after get_app_versions reports analysisStatus: null for the version you care about, or to force a fresh run. Returns the new jobId; re-run get_app_versions to watch analysisStatus transition pending → running → completed.',
+      'Queue an APK version for analysis (or re-analysis). Use after get_app_versions reports analysisStatus: null for the version you care about, or to force a fresh run. Returns the new jobId; re-run get_app_versions to watch analysisStatus transition pending → running → completed. The AI review and diff summary that follow an analysis run only for a caller that may start AI runs (core.admin:*); otherwise the result says aiSkipped.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -1278,12 +1279,23 @@ export function registerAllTools(
     context: ['dashboard', 'apk-analysis'],
     requiredScope: 'core.apk:manage',
     allowUnattended: false,
-    async execute(params: { versionId: number }) {
+    async execute(params: { versionId: number }, ctx?: ToolExecContext) {
       const version = db.select().from(schema.apkVersions)
         .where(eq(schema.apkVersions.id, params.versionId))
         .all()[0];
       if (!version) return { error: 'APK version not found' };
       if (!apkAnalyzer) return { error: 'APK analyzer not wired into AI tools' };
+      // The AI review and diff summary at the end of an analysis are paid AI
+      // runs. A caller that may not start one directly (ai-review, diff run)
+      // must not start one by re-running an analysis either.
+      if (!mayStartAiRun(ctx?.caller ?? currentCaller())) {
+        const jobId = await apkAnalyzer.enqueue(params.versionId, { skipAiReview: true });
+        return {
+          jobId,
+          versionId: params.versionId,
+          aiSkipped: 'This caller may not start an AI run, so the AI review and diff summary will not run.',
+        };
+      }
       const jobId = await apkAnalyzer.enqueue(params.versionId);
       return { jobId, versionId: params.versionId };
     },

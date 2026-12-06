@@ -221,6 +221,13 @@ describe('get_intercept_armed / set_intercept_armed', () => {
     expect(getArmed().enabled).toBe(false);
   });
 
+  it('disarming forwards a flow that was already held', async () => {
+    setArmed({ enabled: true });
+    const pending: Promise<HoldResolution> = hold(flow({ flowId: 'held-on-disarm' }));
+    await runRouteTool(tool('set_intercept_armed'), { enabled: false }, MANAGE);
+    await expect(pending).resolves.toEqual({ action: 'forward' });
+  });
+
   it('refuses a read-only caller', async () => {
     await expect(runRouteTool(tool('set_intercept_armed'), { enabled: true }, READ)).rejects.toThrow(/missing core\.traffic:manage/);
     expect(getArmed().enabled).toBe(false);

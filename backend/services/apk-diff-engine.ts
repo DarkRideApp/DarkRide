@@ -401,7 +401,7 @@ export class ApkDiffEngine {
     }
   }
 
-  private async runDiff(newVersionId: number, oldVersionId: number, reportId: number): Promise<void> {
+  private async runDiff(newVersionId: number, oldVersionId: number, reportId: number, allowAiSummary = true): Promise<void> {
     // Pre-check: if either side isn't local, skip without fetching.
     const newAvail = computeVersionAvailability(this.db, newVersionId);
     const oldAvail = computeVersionAvailability(this.db, oldVersionId);
@@ -449,6 +449,11 @@ export class ApkDiffEngine {
       .run();
 
     broadcastToAll({ type: 'apk:diff-update', versionId: newVersionId, reportId, status: 'completed' });
+
+    if (!allowAiSummary) {
+      log(`Skipping AI diff summary for report ${reportId}: the caller may not start an AI run`);
+      return;
+    }
 
     // AI summary (fire-and-forget within the run — errors don't fail the structural diff)
     this.runAiSummary(reportId, newVersionId)
@@ -527,18 +532,28 @@ export class ApkDiffEngine {
     };
   }
 
-  /** Auto-trigger after analysis completes. Finds previous version automatically. */
-  triggerDiff(newVersionId: number): void {
+  /**
+   * Auto-trigger after analysis completes. Finds previous version automatically.
+   * `allowAiSummary` is false when the analysis job was queued without AI runs.
+   */
+  triggerDiff(newVersionId: number, opts: { allowAiSummary: boolean } = { allowAiSummary: true }): void {
     const prev = this.findPreviousVersion(newVersionId);
     if (!prev) {
       log(`No previous version found for ${newVersionId}, skipping diff`);
       return;
     }
-    this.triggerDiffForVersions(newVersionId, prev.id);
+    this.triggerDiffForVersions(newVersionId, prev.id, opts.allowAiSummary);
   }
 
-  /** Manual trigger for the rerun button. */
-  triggerDiffManual(newVersionId: number): { started: boolean; reason?: string } {
+  /**
+   * Manual trigger for the rerun button and the API. The AI summary is a paid
+   * AI run, so the caller says whether it may start one (`mayStartAiRun`).
+   * When it may not, only the structural diff runs and the old summary stays.
+   */
+  triggerDiffManual(
+    newVersionId: number,
+    opts: { allowAiSummary: boolean },
+  ): { started: boolean; reason?: string } {
     if (this.activeRuns.has(newVersionId)) {
       return { started: false, reason: 'Diff already running for this version' };
     }
@@ -546,11 +561,11 @@ export class ApkDiffEngine {
     if (!prev) {
       return { started: false, reason: 'No previous version with completed analysis found' };
     }
-    this.triggerDiffForVersions(newVersionId, prev.id);
+    this.triggerDiffForVersions(newVersionId, prev.id, opts.allowAiSummary);
     return { started: true };
   }
 
-  private triggerDiffForVersions(newVersionId: number, oldVersionId: number): void {
+  private triggerDiffForVersions(newVersionId: number, oldVersionId: number, allowAiSummary = true): void {
     if (this.activeRuns.has(newVersionId)) return;
 
     // Upsert the diff report row
@@ -565,8 +580,13 @@ export class ApkDiffEngine {
 
     let reportId: number;
     if (existing) {
+      // A run that will not write a new AI summary keeps the old one: the
+      // structural diff of the same two versions is the same diff.
       this.db.update(schema.apkDiffReports)
-        .set({ status: 'in_progress', error: null, diffJson: null, aiSummary: null, completedAt: null })
+        .set({
+          status: 'in_progress', error: null, diffJson: null, completedAt: null,
+          ...(allowAiSummary ? { aiSummary: null } : {}),
+        })
         .where(eq(schema.apkDiffReports.id, existing.id))
         .run();
       reportId = existing.id;
@@ -589,7 +609,7 @@ export class ApkDiffEngine {
     this.activeRuns.add(newVersionId);
     broadcastToAll({ type: 'apk:diff-update', versionId: newVersionId, reportId, status: 'running' });
 
-    this.runDiff(newVersionId, oldVersionId, reportId)
+    this.runDiff(newVersionId, oldVersionId, reportId, allowAiSummary)
       .then(() => {
         log(`Diff run complete for version ${newVersionId} (AI summary may still be running)`);
       })

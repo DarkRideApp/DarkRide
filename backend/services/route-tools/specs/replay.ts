@@ -14,6 +14,7 @@ import { MASKED_VALUE, maskProxyUrl } from '../../secret-masking';
 // Header masking lives in header-masking.ts, shared with intercept.ts and traffic.ts.
 export { isSecretHeader, maskHeaderValue, maskHeaderObject as maskHeaders } from './header-masking';
 import { maskHeaderObject as maskHeaders } from './header-masking';
+import { PROXIED_REQUEST_LIMITS } from '../../proxied-request-limits';
 
 /** Cap a text field. Returns the value and, when cut, the full length. */
 export function capText(value: unknown, max: number): { value: unknown; totalChars?: number } {
@@ -199,12 +200,17 @@ const REQUEST_PROPERTIES: Record<string, unknown> = {
   body: { type: 'string', description: 'Request body text. Omit for none.' },
   timeout: {
     type: 'integer',
-    minimum: 1000,
-    maximum: 60000,
-    description: 'Per-hop timeout in ms (each redirect hop gets its own). Default 30000.',
+    minimum: PROXIED_REQUEST_LIMITS.minTimeoutMs,
+    maximum: PROXIED_REQUEST_LIMITS.maxTimeoutMs,
+    description: `Per-hop timeout in ms (each redirect hop gets its own). Default ${PROXIED_REQUEST_LIMITS.defaultTimeoutMs}.`,
   },
   followRedirects: { type: 'boolean', description: 'Follow 3xx redirects. Default true.' },
-  maxRedirects: { type: 'integer', minimum: 0, maximum: 10, description: 'Redirect limit. Default 5.' },
+  maxRedirects: {
+    type: 'integer',
+    minimum: 0,
+    maximum: PROXIED_REQUEST_LIMITS.maxRedirects,
+    description: `Redirect limit. Default ${PROXIED_REQUEST_LIMITS.defaultMaxRedirects}.`,
+  },
   proxy: PROXY_SCHEMA,
   tlsProfile: {
     type: 'string',
