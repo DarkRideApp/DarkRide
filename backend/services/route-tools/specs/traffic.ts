@@ -11,7 +11,8 @@ import { MASKED_VALUE } from '../../secret-masking';
  * returned. WebSocket frame lists are capped in count and per-frame size.
  */
 
-export const UNREADABLE_HEADERS = '[headers could not be parsed; omitted]';
+export { UNREADABLE_HEADERS } from './header-masking';
+import { UNREADABLE_HEADERS } from './header-masking';
 
 function capValue(value: unknown, max: number): unknown {
   if (Array.isArray(value)) return value.map((v) => capValue(v, max));
@@ -159,7 +160,7 @@ export const TRAFFIC_TOOLS: readonly RouteToolSpec[] = [
       properties: {
         url: {
           type: 'string',
-          description: 'Optional URL filter (regex, or substring when not a valid regex). Omit to list everything.',
+          description: 'Optional URL filter: an RE2 regex (no lookaround or backreferences), or plain text when it is not one. Omit to list everything.',
         },
         limit: {
           type: 'number',

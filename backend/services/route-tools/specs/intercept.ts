@@ -1,6 +1,7 @@
 import type { RouteToolSpec } from '../dispatch';
 import { DEFAULT_HOLD_TIMEOUT_MS, listHeld } from '../../intercept-hold-store';
 import { capText, clampInt, maskHeaders, maskHeaderValue } from './replay';
+import { MASKED_VALUE } from '../../secret-masking';
 
 /**
  * Live interception ("breakpoints") tools. Wraps backend/api/intercept-live.ts.
@@ -56,6 +57,37 @@ function asStringRecord(v: unknown, label: string): Record<string, string> {
  * and removeHeaders are applied on top, starting from the real headers when
  * `modified.headers` is absent.
  */
+/** `a=1; b=2` -> Map(a -> 1, b -> 2). For Set-Cookie, each cookie's first pair. */
+function cookieValues(name: string, value: string): Map<string, string> {
+  const out = new Map<string, string>();
+  const pairs = name.toLowerCase() === 'set-cookie'
+    ? value.split(/,\s*(?=[^;,=\s]+=)/).map((c) => c.split(';')[0])
+    : value.split(';');
+  for (const p of pairs) {
+    const eq = p.indexOf('=');
+    if (eq > 0) out.set(p.slice(0, eq).trim(), p.slice(eq + 1));
+  }
+  return out;
+}
+
+/**
+ * Put real values back into a header the agent sent. A value sent back exactly
+ * as list_held_flows displayed it gets the original. For Cookie and Set-Cookie,
+ * each `name=********` pair gets that cookie's original value, so editing one
+ * cookie keeps the others.
+ */
+function restoreMasked(name: string, sent: string, original: string | undefined): string {
+  if (original === undefined || !sent.includes(MASKED_VALUE)) return sent;
+  if (sent === maskHeaderValue(name, original)) return original;
+  const lower = name.toLowerCase();
+  if (lower !== 'cookie' && lower !== 'set-cookie') return sent;
+  const real = cookieValues(name, original);
+  return sent.replace(/([^;,=\s]+)=\*{8}(?=;|,|$)/g, (whole, cookie: string) => {
+    const v = real.get(cookie);
+    return v === undefined ? whole : `${cookie}=${v}`;
+  });
+}
+
 export function buildResolveBody(args: Record<string, unknown>): Record<string, unknown> {
   const out: Record<string, unknown> = { flowId: args.flowId, action: args.action };
   if (args.action !== 'forward') return out;
@@ -80,8 +112,7 @@ export function buildResolveBody(args: Record<string, unknown>): Record<string, 
       for (const [k, v] of Object.entries(asStringRecord(raw.headers, 'modified.headers'))) {
         const origKey = findHeader(original, k);
         const origVal = origKey !== undefined ? original[origKey] : undefined;
-        // Sent back exactly as displayed: restore the real value.
-        headers[k] = origVal !== undefined && v === maskHeaderValue(origKey!, origVal) ? origVal : v;
+        headers[k] = restoreMasked(k, v, origVal);
       }
     } else {
       headers = { ...original };
@@ -97,6 +128,15 @@ export function buildResolveBody(args: Record<string, unknown>): Record<string, 
         const key = findHeader(headers, k);
         if (key !== undefined) delete headers[key];
         headers[k] = v;
+      }
+    }
+    for (const [k, v] of Object.entries(headers)) {
+      const origKey = findHeader(original, k);
+      if (v.includes(MASKED_VALUE) && (origKey === undefined || original[origKey] !== v)) {
+        throw new Error(
+          `header ${k} still contains the masked placeholder ${MASKED_VALUE}, which would be sent as is. ` +
+            'Send it back unchanged to keep the original, or omit it from modified.headers.',
+        );
       }
     }
     raw.headers = headers;

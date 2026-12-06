@@ -5,23 +5,20 @@
 // case, and scores the FIRST tool the model calls against the tools that are a right first step for that task.
 // Nothing is executed. A case passes when the first call is acceptable; the suite passes at PASS_THRESHOLD.
 //
-//   ANTHROPIC_API_KEY            runs the eval against Anthropic (model: AI_LIVE_ANTHROPIC_MODEL or the default)
-//   OPENROUTER_API_KEY           runs it against OpenRouter (set AI_LIVE_OPENROUTER_MODEL to a tool-capable model)
 //   AI_LIVE_CLAUDE_CODE=1        runs it through a local Claude Code install (`claude -p`), with no API key: the
 //                                tool list goes in the prompt and the model answers with the tool it would call.
 //                                AI_LIVE_CLAUDE_CODE_MODEL picks the model (default: opus).
+//
+// It deliberately has no hosted-API lane: it runs on the local Claude Code only.
 //
 // The point it measures: a new tool is only useful if its name and description make a model reach for it.
 // A drop below the threshold after a description change is a regression in the tool, not in the model.
 import { describe, it, expect } from 'vitest';
 import { spawn } from 'child_process';
 import { tmpdir } from 'os';
-import { createProvider } from '../../backend/services/ai/registry';
-import { getProviderDescriptor } from '../../shared/lib/ai-provider-catalog';
 import { AiToolRegistry } from '../../backend/services/ai-tools';
 import { registerAllTools } from '../../backend/services/ai-tool-definitions';
 import { createTestDb } from '../../backend/test-utils/create-test-db';
-import type { AiStreamEvent, AiStreamToolUseEvent } from '../../shared/types/ai-chat';
 
 const PASS_THRESHOLD = 0.8;
 
@@ -82,24 +79,12 @@ const SYSTEM =
 
 const env = (name: string): string | undefined => process.env[name]?.trim() || undefined;
 
-const TARGETS = [
-  { id: 'anthropic', key: env('ANTHROPIC_API_KEY'), model: env('AI_LIVE_ANTHROPIC_MODEL') },
-  { id: 'openrouter', key: env('OPENROUTER_API_KEY'), model: env('AI_LIVE_OPENROUTER_MODEL') },
-];
-
 function mcpToolList() {
   const registry = new AiToolRegistry();
   registerAllTools(registry, createTestDb() as any);
   return registry
     .getToolDefinitionsForContextsForUser(registry.listContexts(), undefined, undefined, true, true)
     .filter((t) => t.name !== 'request_tools');
-}
-
-async function firstToolCall(stream: AsyncIterable<AiStreamEvent>): Promise<string | null> {
-  for await (const e of stream) {
-    if (e.type === 'tool_use') return (e as AiStreamToolUseEvent).name;
-  }
-  return null;
 }
 
 describe('MCP tool list', () => {
@@ -159,27 +144,3 @@ describe.skipIf(env('AI_LIVE_CLAUDE_CODE') !== '1')('live eval: MCP tool selecti
     expect(score, misses.join('\n')).toBeGreaterThanOrEqual(PASS_THRESHOLD);
   }, 900_000);
 });
-
-for (const t of TARGETS) {
-  const d = getProviderDescriptor(t.id);
-  const enabled = !!t.key && (!!d?.defaultModel || !!t.model);
-
-  describe.skipIf(!enabled)(`live eval: MCP tool selection (${t.id})`, () => {
-    it(`picks an acceptable first tool in at least ${PASS_THRESHOLD * 100}% of cases`, async () => {
-      const tools = mcpToolList();
-      const provider = createProvider(t.id, { apiKey: t.key, model: t.model });
-      const misses: string[] = [];
-      for (const c of CASES) {
-        const name = await firstToolCall(
-          provider.createStreamingRequest([{ role: 'user', content: c.task }], SYSTEM, tools, { maxOutputTokens: 1024 }),
-        );
-        if (!name || !c.accept.includes(name)) misses.push(`${c.task} -> ${name ?? 'no tool'} (want ${c.accept.join(' | ')})`);
-      }
-      const score = (CASES.length - misses.length) / CASES.length;
-      // Misses name only our own fixture tasks and tool names, never provider output text.
-      console.log(`[mcp-tool-selection] ${t.id}: ${(score * 100).toFixed(0)}% (${CASES.length - misses.length}/${CASES.length})`);
-      for (const m of misses) console.log(`  miss: ${m}`);
-      expect(score, misses.join('\n')).toBeGreaterThanOrEqual(PASS_THRESHOLD);
-    }, 600_000);
-  });
-}

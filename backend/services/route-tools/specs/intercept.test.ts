@@ -126,6 +126,25 @@ describe('resolve_held_flow', () => {
     expect((await verdict).modified!.headers).toEqual({ Authorization: 'Bearer other' });
   });
 
+  it('keeps the other cookies when the agent edits one', async () => {
+    const verdict = holdFlow(flow());
+    await runRouteTool(tool('resolve_held_flow'), {
+      flowId: 'f1', action: 'forward', modified: { headers: { Cookie: 'sid=********; lang=fr' } },
+    }, MANAGE);
+    expect((await verdict).modified!.headers).toEqual({ Cookie: 'sid=s3cret; lang=fr' });
+  });
+
+  it('refuses a forward that would send the mask placeholder, and leaves the flow held', async () => {
+    holdFlow(flow());
+    await expect(runRouteTool(tool('resolve_held_flow'), {
+      flowId: 'f1', action: 'forward', modified: { headers: { Authorization: 'Token ********' } },
+    }, MANAGE)).rejects.toThrow(/masked placeholder/);
+    await expect(runRouteTool(tool('resolve_held_flow'), {
+      flowId: 'f1', action: 'forward', setHeaders: { 'X-Api-Key': '********' },
+    }, MANAGE)).rejects.toThrow(/masked placeholder/);
+    expect(await runRouteTool(tool('list_held_flows'), {}, READ)).toHaveLength(1);
+  });
+
   it('applies setHeaders and removeHeaders to the real headers', async () => {
     const verdict = holdFlow(flow());
     await runRouteTool(tool('resolve_held_flow'), {

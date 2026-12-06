@@ -196,6 +196,11 @@ describe('runRouteTool', () => {
     ).rejects.toThrow(/safe to try again/);
   });
 
+  it('says retry is safe when a read-only POST times out', async () => {
+    registerEndpoint('POST', '/v1/widgets/:widgetId/poke', () => new Promise<void>(() => {}), { requires: ['core.widgets:manage'] });
+    await expect(runRouteTool(spec({ readOnly: true, timeoutMs: 20 }), { widgetId: 1 }, OK)).rejects.toThrow(/safe to try again/);
+  });
+
   it('applies shape, then cuts an oversize result', async () => {
     registerEndpoint('POST', '/v1/widgets/:widgetId/poke', (_req, res) => res.json({ success: true, data: { secret: 's', text: 'y'.repeat(500) } }), { requires: ['core.widgets:manage'] });
     const out = await runRouteTool(

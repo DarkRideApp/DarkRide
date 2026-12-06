@@ -78,10 +78,33 @@ export function maskHeaderValue(name: string, value: unknown): unknown {
   return maskOne(name, value);
 }
 
-/** A header object with every secret value masked. Non-objects pass through. */
+export const UNREADABLE_HEADERS = '[headers could not be parsed; omitted]';
+
+/**
+ * Headers with every secret value masked. Accepts an object of name -> value,
+ * an array of [name, value] pairs, or either as a JSON string (as stored).
+ * null and undefined pass through; anything else that cannot be read as
+ * headers is replaced with UNREADABLE_HEADERS, never returned raw.
+ */
 export function maskHeaderObject(headers: unknown): unknown {
-  if (!headers || typeof headers !== 'object' || Array.isArray(headers)) return headers;
-  const out: Record<string, unknown> = {};
-  for (const [k, v] of Object.entries(headers as Record<string, unknown>)) out[k] = maskHeaderValue(k, v);
-  return out;
+  if (headers === null || headers === undefined) return headers;
+  let parsed = headers;
+  if (typeof headers === 'string') {
+    if (headers.trim() === '') return null;
+    try {
+      parsed = JSON.parse(headers);
+    } catch {
+      return UNREADABLE_HEADERS;
+    }
+  }
+  if (Array.isArray(parsed)) {
+    if (!parsed.every((p) => Array.isArray(p) && p.length === 2 && typeof p[0] === 'string')) return UNREADABLE_HEADERS;
+    return parsed.map(([k, v]) => [k, maskHeaderValue(k, v)]);
+  }
+  if (parsed && typeof parsed === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) out[k] = maskHeaderValue(k, v);
+    return out;
+  }
+  return UNREADABLE_HEADERS;
 }

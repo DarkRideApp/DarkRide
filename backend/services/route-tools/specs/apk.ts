@@ -127,8 +127,7 @@ export const APK_TOOLS: readonly RouteToolSpec[] = [
     // The route allows adb install 120s, after a possible cloud download.
     timeoutMs: 180_000,
     onTimeout:
-      'Check whether it landed with darkride_api_get on /v1/device/package-version/{deviceId}/{packageName} ' +
-      '(versionCode should match the version you installed), or with list_device_apps.',
+      'Check whether it landed with list_device_apps for that device: the package and its version should be listed.',
   },
   {
     name: 'pull_apk_from_device',
@@ -156,7 +155,7 @@ export const APK_TOOLS: readonly RouteToolSpec[] = [
       required: ['deviceId', 'packageName'],
     },
     bodyFrom: (a) => {
-      // The route puts packageName into a device shell command without checking it, so check it here.
+      // The route checks this too; refusing here gives the model a clearer message before any device call.
       if (typeof a.packageName !== 'string' || !isValidPackageName(a.packageName)) {
         throw new Error('packageName must be a reverse-DNS package name such as com.example.app');
       }

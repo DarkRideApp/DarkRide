@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import { MASKED_VALUE as M } from '../../secret-masking';
-import { isSecretHeader, maskHeaderObject, maskHeaderValue } from './header-masking';
+import { UNREADABLE_HEADERS, isSecretHeader, maskHeaderObject, maskHeaderValue } from './header-masking';
 
 describe('header masking', () => {
   it.each(['Authorization', 'proxy-authorization', 'Cookie', 'Set-Cookie', 'X-Api-Key', 'X-Auth-Token', 'X-Session-Id', 'X-Signature', 'X-Firebase-AppCheck', 'X-Password'])(
@@ -32,7 +32,15 @@ describe('header masking', () => {
 
   it('masks a whole header object and passes non-objects through', () => {
     expect(maskHeaderObject({ Authorization: 'Basic dXNlcjpwYXNz', Accept: '*/*' })).toEqual({ Authorization: `Basic ${M}`, Accept: '*/*' });
-    expect(maskHeaderObject('x')).toBe('x');
+    expect(maskHeaderObject(undefined)).toBeUndefined();
+  });
+
+  it('masks headers stored as a JSON string or as pairs, and never returns an unreadable string raw', () => {
+    expect(maskHeaderObject('{"Authorization":"Bearer abc"}')).toEqual({ Authorization: `Bearer ${M}` });
+    expect(maskHeaderObject([['Cookie', 'a=1'], ['Accept', '*/*']])).toEqual([['Cookie', `a=${M}`], ['Accept', '*/*']]);
+    expect(maskHeaderObject('Authorization: Bearer abc')).toBe(UNREADABLE_HEADERS);
+    expect(maskHeaderObject(42)).toBe(UNREADABLE_HEADERS);
+    expect(maskHeaderObject([1, 2])).toBe(UNREADABLE_HEADERS);
   });
 
   it('never leaks the secret text in any form', () => {

@@ -163,7 +163,7 @@ export async function runRouteTool(
 
   if (outcome.kind === 'timeout') {
     const secs = Math.round(timeoutMs / 1000);
-    if (spec.mutates) {
+    if (spec.mutates && !spec.readOnly) {
       throw new Error(
         `${spec.name} did not answer within ${secs}s. The action is still running on the server and may yet ` +
           `finish: do NOT call ${spec.name} again to retry.${spec.onTimeout ? ` ${spec.onTimeout}` : ''}`,
