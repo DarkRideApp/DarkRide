@@ -4,6 +4,7 @@ import { drizzle, BetterSQLite3Database } from 'drizzle-orm/better-sqlite3';
 import { eq } from 'drizzle-orm';
 import * as schema from '../db/schema';
 import { withoutCredentials, ProxiedRequestService } from './proxied-request-service';
+import { PRIVATE_ADDRESS_ERROR } from '../utils/private-host';
 import { createTestDb } from '../test-utils/create-test-db';
 import type { CaptureEgress } from '../../shared/types/api';
 import {
@@ -18,9 +19,11 @@ const { proxies, settings, clientCerts } = schema;
 
 let echoServer: http.Server;
 let echoPort: number;
+let echoHits = 0;
 
 beforeAll(async () => {
   echoServer = http.createServer((req, res) => {
+    echoHits++;
     // Special routes
     if (req.url === '/redirect') {
       res.writeHead(302, { Location: '/redirected' });
@@ -294,6 +297,48 @@ describe('ProxiedRequestService', () => {
         ),
       ).rejects.toThrow('Redirect to a private/internal network address is not allowed');
       expect(checked).toEqual(['127.0.0.1']);
+    });
+
+    it('refuses at connect time a name that resolves to a private address, even after the early check passed', async () => {
+      // The early check answered "public" (as a rebinding DNS server would the first time); the
+      // connect-time lookup sees localhost -> loopback and must refuse before any byte is sent.
+      const guarded = new ProxiedRequestService(db as any, { isPrivateHost: async () => false });
+      const before = echoHits;
+      await expect(
+        guarded.makeRequest(
+          { url: `http://localhost:${echoPort}/echo`, proxy: { type: 'direct' } as any },
+          { agent: undefined, proxyUrl: 'direct' },
+        ),
+      ).rejects.toThrow(PRIVATE_ADDRESS_ERROR);
+      expect(echoHits).toBe(before);
+    });
+
+    it('applies the connect-time check to a redirect hop too', async () => {
+      const guarded = new ProxiedRequestService(db as any, { isPrivateHost: async () => false });
+      await expect(
+        guarded.makeRequest(
+          { url: `http://localhost:${echoPort}/redirect`, proxy: { type: 'direct' } as any },
+          { agent: undefined, proxyUrl: 'direct' },
+        ),
+      ).rejects.toThrow(PRIVATE_ADDRESS_ERROR);
+    });
+
+    it('connects by name when the connect-time check is turned off (control)', async () => {
+      const open = new ProxiedRequestService(db as any, { isPrivateHost: async () => false, connectLookup: null });
+      const result = await open.makeRequest(
+        { url: `http://localhost:${echoPort}/echo`, proxy: { type: 'direct' } as any },
+        { agent: undefined, proxyUrl: 'direct' },
+      );
+      expect(result.status).toBe(200);
+    });
+
+    it('leaves name resolution to the proxy when one is used', async () => {
+      const guarded = new ProxiedRequestService(db as any, { isPrivateHost: async () => false });
+      const result = await guarded.makeRequest(
+        { url: `http://127.0.0.1:${echoPort}/echo`, proxy: { type: 'inline', url: 'http://x' } },
+        { agent: new http.Agent(), proxyUrl: 'direct' },
+      );
+      expect(result.status).toBe(200);
     });
 
     it('does not check anything when the response is not a redirect', async () => {

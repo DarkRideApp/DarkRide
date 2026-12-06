@@ -12,7 +12,7 @@ import { createTestDb } from '../test-utils/create-test-db';
 // The SSRF check would block the loopback echo server these tests use; treat every host as public here.
 // The check itself is tested in utils/private-host.test.ts and the service's redirect tests.
 const privateHost = vi.hoisted(() => ({ isPrivateHost: vi.fn(async (_h: string) => false) }));
-vi.mock('../utils/private-host', () => privateHost);
+vi.mock('../utils/private-host', async (orig) => ({ ...(await orig<typeof import('../utils/private-host')>()), ...privateHost }));
 
 let echoServer: http.Server;
 let echoPort: number;
