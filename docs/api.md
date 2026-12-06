@@ -472,59 +472,12 @@ Most MCP tools read the database or drive a service directly. The tools below in
 - **Inputs.** Path ids must be a single plain segment: `/`, `\`, `?`, `#`, `%`, dot segments and control characters are refused before the handler runs.
 - **Results.** A `{ success: true, data }` answer is returned as `data`; a non-2xx answer is a tool error carrying the route's message. Header values that carry secrets (Authorization, cookies, API keys and similar) are masked, password fields in UI dumps are masked, and long lists, bodies, crash reports and dumps are limited, with counts or paging offsets so nothing is silently lost. A result over 60,000 characters is cut and flagged `truncated`.
 - **Timeouts.** Each tool has its own timeout. A handler that runs past it is not cancelled. A state-changing tool that times out says the action is still running and must not be retried, and names the tool to check it with; a read that times out is safe to repeat.
-- **Annotations.** MCP `tools/list` carries the standard tool annotations, so a client can decide what to ask about: `readOnlyHint` for tools that only read, `destructiveHint` for the tools marked *Asks first* below (every tool that changes state, except cancelling your own analysis job), and `openWorldHint` for the two tools that send requests to the outside world. Any other MCP tool that asks for confirmation in the in-app agent is sent with `destructiveHint: true`. These are hints: whether a client prompts on them is up to the client. Your scopes are the control.
+- **Annotations.** MCP `tools/list` sends the standard tool annotations for these tools: `readOnlyHint: true` for tools that only read, `destructiveHint: true` for the tools marked *Asks first* below (every tool that changes state, except cancelling your own analysis job), `destructiveHint: false` otherwise, and `openWorldHint: true` only for the two tools that send requests to the outside world. Other MCP tools send `destructiveHint: true` if they ask for confirmation in the in-app agent, and no annotations otherwise; under the MCP spec, a tool with no annotations is assumed to be possibly destructive, so only the tools in this table tell a client that they are safe. These are hints: whether a client prompts on them is up to the client. Your scopes are the control.
 - **Not wrapped on purpose:** the capture addon's own routes (`/v1/traffic/ingest`, `ws-*`, `/v1/intercept/hold`), the iOS capture profile and WireGuard QR (they carry the tunnel's private key), bulk deletes, account, user, key and backup routes.
 
 A test (`route-tools.drift.test.ts`) fails when a tool's route no longer exists, changes method, or stops requiring the tool's scope, or when this table misses a tool.
 
 | Tool | Route | Scope | Asks first (`destructiveHint`) |
-|---|---|---|---|
-| `send_proxied_request` | `POST /v1/proxied-request` | `core.traffic:manage` | yes |
-| `send_proxied_request_batch` | `POST /v1/proxied-request/batch` | `core.traffic:manage` | yes |
-| `get_proxied_request_job` | `GET /v1/proxied-request/job/:id` | `core.traffic:read` | no |
-| `list_proxied_request_history` | `GET /v1/proxied-request/history` | `core.traffic:read` | no |
-| `get_proxied_request_queue_status` | `GET /v1/proxied-request/status` | `core.traffic:read` | no |
-| `list_held_flows` | `GET /v1/intercept/held` | `core.traffic:read` | no |
-| `resolve_held_flow` | `POST /v1/intercept/resolve` | `core.traffic:manage` | yes |
-| `get_intercept_armed` | `GET /v1/intercept/armed` | `core.traffic:read` | no |
-| `set_intercept_armed` | `POST /v1/intercept/armed` | `core.traffic:manage` | yes |
-| `install_apk_version` | `POST /v1/apps/install/:deviceId` | `core.apk:manage` | yes |
-| `pull_apk_from_device` | `POST /v1/device/pull-apk/:deviceId` | `core.apk:manage` | yes |
-| `get_apk_analysis_status` | `GET /v1/apps/analysis-status/:versionId` | `core.apk:read` | no |
-| `list_recent_analysis_jobs` | `GET /v1/apps/analysis-jobs/recent` | `core.apk:read` | no |
-| `cancel_apk_analysis_job` | `POST /v1/apps/analysis-jobs/:jobId/cancel` | `core.apk:manage` | no |
-| `start_apk_ai_review` | `POST /v1/apps/analysis/:versionId/ai-review` | `core.apk:manage` | yes |
-| `get_apk_diff_report` | `GET /v1/apps/diff/:versionId` | `core.apk:read` | no |
-| `start_apk_diff` | `POST /v1/apps/diff/:versionId/run` | `core.apk:manage` | yes |
-| `create_api_group` | `POST /v1/api-catalogue/groups` | `core.traffic:manage` | yes |
-| `update_api_group` | `PUT /v1/api-catalogue/groups/:id` | `core.traffic:manage` | yes |
-| `add_api_group_pattern` | `POST /v1/api-catalogue/groups/:id/patterns` | `core.traffic:manage` | yes |
-| `remove_api_group_pattern` | `DELETE /v1/api-catalogue/groups/:id/patterns/:patternId` | `core.traffic:manage` | yes |
-| `apply_api_group_patterns` | `POST /v1/api-catalogue/groups/:id/apply-patterns` | `core.traffic:manage` | yes |
-| `assign_hostname_to_api_group` | `POST /v1/api-catalogue/groups/:id/assign-hostname` | `core.traffic:manage` | yes |
-| `set_api_endpoint_group` | `PATCH /v1/api-catalogue/endpoints/:id` | `core.traffic:manage` | yes |
-| `infer_api_endpoint_spec` | `POST /v1/api-catalogue/endpoints/:id/infer-spec` | `core.traffic:manage` | yes |
-| `list_api_hostnames` | `GET /v1/api-catalogue/hostnames` | `core.traffic:read` | no |
-| `list_api_endpoint_sessions` | `GET /v1/api-catalogue/endpoints/:id/sessions` | `core.traffic:read` | no |
-| `get_device_ui_hierarchy` | `GET /v1/device/dom/:id` | `core.devices:read` | no |
-| `find_ios_element` | `POST /v1/device/find-element/:id` | `core.devices:read` | no |
-| `find_ios_elements` | `POST /v1/device/find-elements/:id` | `core.devices:read` | no |
-| `get_wda_status` | `GET /v1/device/wda/status/:id` | `core.devices:read` | no |
-| `list_ios_crash_reports` | `GET /v1/device/ios-crashes/:id` | `core.devices:read` | no |
-| `get_ios_crash_report` | `GET /v1/device/ios-crash/:id` | `core.devices:read` | no |
-| `list_ios_processes` | `GET /v1/device/ios-processes/:id` | `core.devices:read` | no |
-| `get_ios_capture_status` | `GET /v1/device/ios-capture/:id` | `core.devices:read` | no |
-| `enable_ios_capture` | `POST /v1/device/ios-capture/:id/enable` | `core.traffic:manage` | yes |
-| `disable_ios_capture` | `POST /v1/device/ios-capture/:id/disable` | `core.traffic:manage` | yes |
-| `open_ios_setup_app` | `POST /v1/device/ios-capture/:id/open` | `core.devices:manage` | yes |
-| `save_traffic` | `POST /v1/traffic/saved` | `core.traffic:manage` | yes |
-| `list_saved_traffic` | `GET /v1/traffic/saved` | `core.traffic:read` | no |
-| `get_latest_saved_traffic` | `GET /v1/traffic/saved/latest` | `core.traffic:read` | no |
-| `delete_saved_traffic` | `DELETE /v1/traffic/saved/:id` | `core.traffic:manage` | yes |
-| `get_capture_status` | `GET /v1/capture/status/:deviceId` | `core.traffic:read` | no |
-| `get_frida_status` | `GET /v1/frida/status/:deviceId` | `core.frida:read` | no |
-| `get_websocket_messages` | `GET /v1/traffic/ws-messages/:trafficId` | `core.traffic:read` | no |
-[console] | Tool | Route | Scope | Asks first (`destructiveHint`) |
 |---|---|---|---|
 | `send_proxied_request` | `POST /v1/proxied-request` | `core.traffic:manage` | yes |
 | `send_proxied_request_batch` | `POST /v1/proxied-request/batch` | `core.traffic:manage` | yes |

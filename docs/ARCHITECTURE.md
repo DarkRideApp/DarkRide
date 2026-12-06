@@ -45,6 +45,7 @@ A token socket re-runs `authenticateBearer()` every 60 s and is closed with `400
 
 - the HTTP and REST-over-WebSocket dispatchers (`endpointAccessAllowed`), the WebSocket action guard, channel subscription and broadcast delivery (`backend/websocket/index.ts`)
 - the tool registry (`backend/services/ai-tools.ts`, used by `/v1/tools`, MCP and `darkride_api_get`)
+- the route-backed MCP tools (`backend/services/route-tools/dispatch.ts`), which check the wrapped route's `requires` the same way before running its handler
 - plugin `ctx.routes` (wrapped by `guardedRouter`) and plugin file serving (`requireUnscopedAccess`)
 - starting an AI run as a user:
   - The core paths (`ai:message`, `ai:yolo`, APK AI review) check the caller explicitly.

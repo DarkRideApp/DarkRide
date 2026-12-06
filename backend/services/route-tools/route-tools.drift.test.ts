@@ -132,4 +132,14 @@ describe('docs', () => {
     const doc = fs.readFileSync(path.resolve(__dirname, '../../../docs/api.md'), 'utf8');
     for (const s of ROUTE_TOOL_SPECS) expect(doc, s.name).toContain(`| \`${s.name}\` | \`${s.method} ${s.route}\``);
   });
+
+  it('docs/api.md lists each route-backed tool once, in one clean table', () => {
+    const doc = fs.readFileSync(path.resolve(__dirname, '../../../docs/api.md'), 'utf8');
+    expect(doc).not.toMatch(/^\[console\]/m);
+    for (const s of ROUTE_TOOL_SPECS) {
+      expect(doc.split(`| \`${s.name}\` | \``).length - 1, s.name).toBe(1);
+      const asks = (s.requiresConfirmation ?? s.mutates) ? 'yes' : 'no';
+      expect(doc, s.name).toContain(`| \`${s.name}\` | \`${s.method} ${s.route}\` | \`${s.requiredScope}\` | ${asks} |`);
+    }
+  });
 });
