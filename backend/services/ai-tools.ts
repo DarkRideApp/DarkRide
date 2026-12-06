@@ -51,6 +51,19 @@ export interface AiToolRegistration extends AiToolDefinition {
    * unless asked with `includeMcpOnly`, and running it without a caller throws.
    */
   mcpOnly?: boolean;
+  /**
+   * MCP tool annotations (hints to the client, not enforced). When unset, MCP
+   * sends `destructiveHint: true` for a tool that `requiresConfirmation`.
+   */
+  annotations?: ToolAnnotations;
+}
+
+/** The MCP spec's tool annotation hints. */
+export interface ToolAnnotations {
+  readOnlyHint?: boolean;
+  destructiveHint?: boolean;
+  idempotentHint?: boolean;
+  openWorldHint?: boolean;
 }
 
 /**
@@ -118,6 +131,14 @@ export class AiToolRegistry implements IAiToolRegistry {
       tools.push({ name: tool.name, description: tool.description, contexts: tool.context });
     }
     return tools;
+  }
+
+  /** MCP annotations for a tool: its own, else `destructiveHint` when it asks first, else none. */
+  annotationsFor(name: string): ToolAnnotations | undefined {
+    const tool = this.tools.get(name);
+    if (!tool) return undefined;
+    if (tool.annotations) return tool.annotations;
+    return tool.requiresConfirmation ? { readOnlyHint: false, destructiveHint: true } : undefined;
   }
 
   /** Check if a tool requires user confirmation. */

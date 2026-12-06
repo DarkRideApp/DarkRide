@@ -472,12 +472,12 @@ Most MCP tools read the database or drive a service directly. The tools below in
 - **Inputs.** Path ids must be a single plain segment: `/`, `\`, `?`, `#`, `%`, dot segments and control characters are refused before the handler runs.
 - **Results.** A `{ success: true, data }` answer is returned as `data`; a non-2xx answer is a tool error carrying the route's message. Header values that carry secrets (Authorization, cookies, API keys and similar) are masked, password fields in UI dumps are masked, and long lists, bodies, crash reports and dumps are limited, with counts or paging offsets so nothing is silently lost. A result over 60,000 characters is cut and flagged `truncated`.
 - **Timeouts.** Each tool has its own timeout. A handler that runs past it is not cancelled. A state-changing tool that times out says the action is still running and must not be retried, and names the tool to check it with; a read that times out is safe to repeat.
-- **Asks first.** Tools marked below require confirmation in clients that honour it: every tool that changes state, except cancelling your own analysis job and the two iOS element lookups, which only read.
+- **Annotations.** MCP `tools/list` carries the standard tool annotations, so a client can decide what to ask about: `readOnlyHint` for tools that only read, `destructiveHint` for the tools marked *Asks first* below (every tool that changes state, except cancelling your own analysis job), and `openWorldHint` for the two tools that send requests to the outside world. Any other MCP tool that asks for confirmation in the in-app agent is sent with `destructiveHint: true`. These are hints: whether a client prompts on them is up to the client. Your scopes are the control.
 - **Not wrapped on purpose:** the capture addon's own routes (`/v1/traffic/ingest`, `ws-*`, `/v1/intercept/hold`), the iOS capture profile and WireGuard QR (they carry the tunnel's private key), bulk deletes, account, user, key and backup routes.
 
 A test (`route-tools.drift.test.ts`) fails when a tool's route no longer exists, changes method, or stops requiring the tool's scope, or when this table misses a tool.
 
-| Tool | Route | Scope | Asks first |
+| Tool | Route | Scope | Asks first (`destructiveHint`) |
 |---|---|---|---|
 | `send_proxied_request` | `POST /v1/proxied-request` | `core.traffic:manage` | yes |
 | `send_proxied_request_batch` | `POST /v1/proxied-request/batch` | `core.traffic:manage` | yes |
@@ -524,7 +524,7 @@ A test (`route-tools.drift.test.ts`) fails when a tool's route no longer exists,
 | `get_capture_status` | `GET /v1/capture/status/:deviceId` | `core.traffic:read` | no |
 | `get_frida_status` | `GET /v1/frida/status/:deviceId` | `core.frida:read` | no |
 | `get_websocket_messages` | `GET /v1/traffic/ws-messages/:trafficId` | `core.traffic:read` | no |
-[console] | Tool | Route | Scope | Asks first |
+[console] | Tool | Route | Scope | Asks first (`destructiveHint`) |
 |---|---|---|---|
 | `send_proxied_request` | `POST /v1/proxied-request` | `core.traffic:manage` | yes |
 | `send_proxied_request_batch` | `POST /v1/proxied-request/batch` | `core.traffic:manage` | yes |

@@ -118,11 +118,15 @@ export function mountMcpSseServer(app: Express, registry: AiToolRegistry, db: Ap
 
     // tools/list — return scope-filtered tools
     server.setRequestHandler(ListToolsRequestSchema, async () => ({
-      tools: toolDefs.map((t) => ({
-        name: t.name,
-        description: t.description,
-        inputSchema: t.inputSchema,
-      })),
+      tools: toolDefs.map((t) => {
+        const annotations = registry.annotationsFor(t.name);
+        return {
+          name: t.name,
+          description: t.description,
+          inputSchema: t.inputSchema,
+          ...(annotations ? { annotations } : {}),
+        };
+      }),
     }));
 
     // tools/call — execute with scope enforcement

@@ -1,5 +1,6 @@
 import type { Request, Response } from 'express';
 import type { ToolCaller } from './ai-tools';
+import { InsufficientScopeError, runWithCaller } from '../auth/request-caller';
 
 /**
  * Helpers for running a registered REST handler in process, on behalf of an
@@ -132,7 +133,7 @@ export function buildRequest(input: FakeRequestInput): Request {
 export type HandlerOutcome =
   | { kind: 'done'; status: number; data: unknown }
   | { kind: 'timeout' }
-  | { kind: 'threw'; message: string };
+  | { kind: 'threw'; message: string; insufficientScope: boolean };
 
 /**
  * Run a handler against a fake request and wait for its answer, at most
@@ -151,8 +152,14 @@ export async function runHandler(
       timer = setTimeout(() => resolve({ kind: 'timeout' }), timeoutMs);
       const res = captureResponse((status, data) => resolve({ kind: 'done', status, data }), label);
       Promise.resolve()
-        .then(() => handler(req, res))
-        .catch((err: any) => resolve({ kind: 'threw', message: err?.message || 'Internal Server Error' }));
+        // As the HTTP auth middleware does, so code that asks currentCaller() sees this caller.
+        .then(() => runWithCaller((req as any).authUser, () => handler(req, res)))
+        // The HTTP wrapper answers 403 for InsufficientScopeError and 500 for anything else; keep that split.
+        .catch((err: any) => resolve({
+          kind: 'threw',
+          message: err?.message || 'Internal Server Error',
+          insufficientScope: err instanceof InsufficientScopeError,
+        }));
     });
   } finally {
     if (timer) clearTimeout(timer);

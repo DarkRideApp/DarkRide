@@ -147,7 +147,7 @@ describe('traffic route tools: saved traffic', () => {
       expect(item.requestHeaders.cookie).toBe(`sid=${MASKED_VALUE}; theme=${MASKED_VALUE}`);
       expect(item.requestHeaders['X-Api-Key']).toBe(MASKED_VALUE);
       expect(item.requestHeaders['User-Agent']).toBe('ExampleApp/1.0');
-      expect(item.responseHeaders['Set-Cookie']).toEqual([`session=${MASKED_VALUE}`, `pref=${MASKED_VALUE}`]);
+      expect(item.responseHeaders['Set-Cookie']).toEqual([`session=${MASKED_VALUE}; Path=/; HttpOnly`, `pref=${MASKED_VALUE}`]);
       expect(item.responseHeaders['Content-Type']).toBe('application/json');
     });
 

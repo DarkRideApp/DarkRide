@@ -91,6 +91,16 @@ describe('route-backed tools match the routes they wrap', () => {
       if (spec.method !== 'GET') expect(spec.mutates).toBe(true);
     });
 
+    it('tells MCP clients the same thing the confirmation flag says', () => {
+      const registry = new AiToolRegistry();
+      registerAllTools(registry, createTestDb() as any);
+      const ann = registry.annotationsFor(spec.name)!;
+      const confirms = spec.requiresConfirmation ?? spec.mutates;
+      expect(ann.readOnlyHint).toBe(spec.readOnly ?? !spec.mutates);
+      if (ann.readOnlyHint) expect(ann.destructiveHint).toBe(false);
+      else expect(ann.destructiveHint).toBe(confirms);
+    });
+
     it('has a real description', () => {
       expect(spec.description.length).toBeGreaterThan(40);
     });

@@ -206,7 +206,7 @@ export async function runApiGet(
   const req = buildRequest({ method: 'GET', path, query, params: matched.params, caller });
   const outcome = await runHandler(matched.handler, req, timeoutMs, 'darkride_api_get');
   if (outcome.kind === 'timeout') return failure(504, `Handler did not respond within ${timeoutMs}ms`);
-  if (outcome.kind === 'threw') return failure(500, outcome.message);
+  if (outcome.kind === 'threw') return failure(outcome.insufficientScope ? 403 : 500, outcome.message);
   return { status: outcome.status, ...shapeBody(outcome.data, API_GET_MAX_CHARS) };
 }
 

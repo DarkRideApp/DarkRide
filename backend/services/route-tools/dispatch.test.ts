@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeEach } from 'vitest';
 import { clearEndpoints, registerEndpoint } from '../../api/api-service';
 import { AiToolRegistry, type ToolCaller } from '../ai-tools';
+import { InsufficientScopeError, currentCaller, runWithCaller } from '../../auth/request-caller';
 import { registerRouteTools, routeParams, runRouteTool, validatePathParam, type RouteToolSpec } from './dispatch';
 
 function caller(scopes: string[], extra: Partial<ToolCaller> = {}): ToolCaller {
@@ -150,6 +151,31 @@ describe('runRouteTool', () => {
   it('turns a thrown handler into a 500 error', async () => {
     registerEndpoint('POST', '/v1/widgets/:widgetId/poke', () => { throw new Error('boom'); }, { requires: ['core.widgets:manage'] });
     await expect(runRouteTool(spec(), { widgetId: 1 }, OK)).rejects.toThrow('do_thing: 500 boom');
+  });
+
+  it('runs the handler with the caller recorded for the async chain', async () => {
+    let seen: any;
+    registerEndpoint('POST', '/v1/widgets/:widgetId/poke', async (_req, res) => {
+      await Promise.resolve();
+      seen = currentCaller();
+      res.json({});
+    }, { requires: ['core.widgets:manage'] });
+    await runWithCaller(undefined, () => runRouteTool(spec(), { widgetId: 1 }, OK));
+    expect(seen?.userId).toBe(3);
+  });
+
+  it('maps a handler InsufficientScopeError to 403, as the HTTP wrapper does', async () => {
+    registerEndpoint('POST', '/v1/widgets/:widgetId/poke', () => { throw new InsufficientScopeError(); }, { requires: ['core.widgets:manage'] });
+    await expect(runRouteTool(spec(), { widgetId: 1 }, OK)).rejects.toThrow(/do_thing: 403/);
+  });
+
+  it('does not build the body for a caller the route refuses', async () => {
+    registerEndpoint('POST', '/v1/widgets/:widgetId/poke', (_req, res) => res.json({}), { requires: ['core.widgets:manage'] });
+    let built = false;
+    await expect(
+      runRouteTool(spec({ bodyFrom: () => { built = true; return {}; } }), { widgetId: 1 }, caller(['core.widgets:read'])),
+    ).rejects.toThrow(/insufficient scope/);
+    expect(built).toBe(false);
   });
 
   it('fails loudly on a handler that streams a file', async () => {

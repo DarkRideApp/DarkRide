@@ -11,79 +11,9 @@ import { MASKED_VALUE, maskProxyUrl } from '../../secret-masking';
  * Bodies are capped per field so one large response cannot fill the result.
  */
 
-// ── Header masking (shared with intercept.ts) ────────────────────────────
-
-/** Header names whose values are always secret. */
-const SECRET_HEADER_NAMES = new Set([
-  'authorization',
-  'proxy-authorization',
-  'cookie',
-  'set-cookie',
-  'x-api-key',
-  'api-key',
-  'apikey',
-]);
-
-/** Names that carry a secret by convention (tokens, sessions, signatures, keys). */
-const SECRET_HEADER_PATTERN = /auth|token|secret|passw|api[-_]?key|session|signature|credential|cookie|appcheck/i;
-
-/** Challenges name a scheme, not a secret; leave them readable. */
-const NOT_SECRET_HEADER_NAMES = new Set(['www-authenticate', 'proxy-authenticate']);
-
-export function isSecretHeader(name: string): boolean {
-  const n = name.toLowerCase();
-  if (NOT_SECRET_HEADER_NAMES.has(n)) return false;
-  return SECRET_HEADER_NAMES.has(n) || SECRET_HEADER_PATTERN.test(n);
-}
-
-/** `a=1; b=2` becomes `a=********; b=********`: cookie names stay visible. */
-function maskCookiePairs(value: string): string {
-  return value
-    .split(';')
-    .map((part) => {
-      const eq = part.indexOf('=');
-      return eq < 0 ? MASKED_VALUE : `${part.slice(0, eq)}=${MASKED_VALUE}`;
-    })
-    .join(';');
-}
-
-/** `sid=abc; Path=/; HttpOnly` becomes `sid=********; Path=/; HttpOnly`. Comma-joined lists are handled per cookie. */
-function maskSetCookie(value: string): string {
-  // The service joins repeated Set-Cookie headers with ", ". Split only where a
-  // new `name=` follows, so an Expires date's comma is left alone.
-  return value
-    .split(/,\s*(?=[^;,=\s]+=)/)
-    .map((cookie) => {
-      const semi = cookie.indexOf(';');
-      const first = semi < 0 ? cookie : cookie.slice(0, semi);
-      const rest = semi < 0 ? '' : cookie.slice(semi);
-      const eq = first.indexOf('=');
-      return (eq < 0 ? MASKED_VALUE : `${first.slice(0, eq)}=${MASKED_VALUE}`) + rest;
-    })
-    .join(', ');
-}
-
-/** Mask one header value, keeping what is safe to show (cookie names, auth scheme). */
-export function maskHeaderValue(name: string, value: unknown): unknown {
-  if (!isSecretHeader(name)) return value;
-  if (typeof value !== 'string') return MASKED_VALUE;
-  const n = name.toLowerCase();
-  if (n === 'cookie') return maskCookiePairs(value);
-  if (n === 'set-cookie') return maskSetCookie(value);
-  if (n === 'authorization' || n === 'proxy-authorization') {
-    const scheme = value.match(/^([A-Za-z][\w-]*)\s+\S/);
-    return scheme ? `${scheme[1]} ${MASKED_VALUE}` : MASKED_VALUE;
-  }
-  return MASKED_VALUE;
-}
-
-/** A header object with every secret value masked. Non-objects pass through. */
-export function maskHeaders(headers: unknown): unknown {
-  if (!headers || typeof headers !== 'object' || Array.isArray(headers)) return headers;
-  const out: Record<string, unknown> = {};
-  for (const [k, v] of Object.entries(headers as Record<string, unknown>)) out[k] = maskHeaderValue(k, v);
-  return out;
-}
+// Header masking lives in header-masking.ts, shared with intercept.ts and traffic.ts.
+export { isSecretHeader, maskHeaderValue, maskHeaderObject as maskHeaders } from './header-masking';
+import { maskHeaderObject as maskHeaders } from './header-masking';
 
 /** Cap a text field. Returns the value and, when cut, the full length. */
 export function capText(value: unknown, max: number): { value: unknown; totalChars?: number } {
@@ -324,6 +254,7 @@ export const REPLAY_TOOLS: readonly RouteToolSpec[] = [
     query: ['async'],
     bodyFrom: buildReplayRequest,
     mutates: true,
+    openWorld: true,
     timeoutMs: 150_000,
     onTimeout:
       'Its response will appear in list_proxied_request_history when it finishes. For slow targets pass async=true and poll get_proxied_request_job.',
@@ -377,6 +308,7 @@ export const REPLAY_TOOLS: readonly RouteToolSpec[] = [
       ...(args.concurrency !== undefined ? { concurrency: args.concurrency } : {}),
     }),
     mutates: true,
+    openWorld: true,
     timeoutMs: 180_000,
     onTimeout: 'Finished requests appear in list_proxied_request_history. Use async=true (the default) for large batches.',
     shape: (data, args) => {

@@ -1,4 +1,5 @@
 import type { RouteToolSpec } from '../dispatch';
+import { isSecretHeader, maskHeaderValue } from './header-masking';
 import { MASKED_VALUE } from '../../secret-masking';
 
 /**
@@ -10,55 +11,7 @@ import { MASKED_VALUE } from '../../secret-masking';
  * returned. WebSocket frame lists are capped in count and per-frame size.
  */
 
-/** Header names whose values are always masked (compared lower-cased). */
-const SECRET_HEADER_NAMES = new Set([
-  'authorization',
-  'proxy-authorization',
-  'cookie',
-  'set-cookie',
-  'x-api-key',
-  'api-key',
-  'apikey',
-]);
-
-/** Any header name matching this is masked too (tokens, sessions, signatures). */
-const SECRET_HEADER_PATTERN = /auth|token|secret|session|cookie|api[-_]?key|password|signature|credential/i;
-
-const AUTH_SCHEME = /^(Bearer|Basic|Digest|Token|Negotiate|NTLM|AWS4-HMAC-SHA256|HMAC)\s+/i;
-
 export const UNREADABLE_HEADERS = '[headers could not be parsed; omitted]';
-
-function isSecretHeader(name: string): boolean {
-  return SECRET_HEADER_NAMES.has(name.toLowerCase()) || SECRET_HEADER_PATTERN.test(name);
-}
-
-/** Cookie pairs keep their names, values are masked: `a=********; b=********`. */
-function maskCookieValue(value: string): string {
-  return value
-    .split(';')
-    .map((part) => part.trim())
-    .filter((part) => part.length > 0)
-    .map((part) => {
-      const eq = part.indexOf('=');
-      return eq > 0 ? `${part.slice(0, eq)}=${MASKED_VALUE}` : MASKED_VALUE;
-    })
-    .join('; ');
-}
-
-/** Set-Cookie keeps only the cookie name: attributes are dropped with the value. */
-function maskSetCookieValue(value: string): string {
-  const first = value.split(';')[0] ?? '';
-  const eq = first.indexOf('=');
-  return eq > 0 ? `${first.slice(0, eq).trim()}=${MASKED_VALUE}` : MASKED_VALUE;
-}
-
-function maskOne(name: string, value: string): string {
-  const lower = name.toLowerCase();
-  if (lower === 'cookie') return maskCookieValue(value);
-  if (lower === 'set-cookie') return maskSetCookieValue(value);
-  const scheme = value.match(AUTH_SCHEME);
-  return scheme ? `${scheme[1]} ${MASKED_VALUE}` : MASKED_VALUE;
-}
 
 function capValue(value: unknown, max: number): unknown {
   if (Array.isArray(value)) return value.map((v) => capValue(v, max));
@@ -67,9 +20,7 @@ function capValue(value: unknown, max: number): unknown {
 
 function maskValue(name: string, value: unknown, maxValueChars: number): unknown {
   if (!isSecretHeader(name)) return capValue(value, maxValueChars);
-  if (Array.isArray(value)) return value.map((v) => maskOne(name, String(v ?? '')));
-  if (value === null || value === undefined) return value;
-  return maskOne(name, String(value));
+  return maskHeaderValue(name, value);
 }
 
 /**

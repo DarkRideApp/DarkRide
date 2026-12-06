@@ -402,6 +402,7 @@ export const DEVICE_TOOLS: readonly RouteToolSpec[] = [
     },
     bodyFrom: selectorBody,
     mutates: true,
+    readOnly: true,
     // Policy: cancelling your own job / a read-only lookup does not ask (see the confirmation policy test).
     requiresConfirmation: false,
     timeoutMs: 45_000,
@@ -434,6 +435,7 @@ export const DEVICE_TOOLS: readonly RouteToolSpec[] = [
     },
     bodyFrom: selectorBody,
     mutates: true,
+    readOnly: true,
     // Policy: cancelling your own job / a read-only lookup does not ask (see the confirmation policy test).
     requiresConfirmation: false,
     timeoutMs: 90_000,

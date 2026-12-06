@@ -50,6 +50,10 @@ export interface RouteToolSpec {
   mutates: boolean;
   /** Ask the user before running. Defaults to `mutates`. */
   requiresConfirmation?: boolean;
+  /** Only reads, though the route is not a GET (e.g. a search sent as POST). Sets MCP `readOnlyHint`. */
+  readOnly?: boolean;
+  /** Reaches hosts outside DarkRide (e.g. sends a request to the internet). Sets MCP `openWorldHint`. */
+  openWorld?: boolean;
   /** How long to wait for the handler. Default 30s. */
   timeoutMs?: number;
   /** Shown after a timeout: how to find out whether the action finished. */
@@ -136,7 +140,6 @@ export async function runRouteTool(
   }
 
   const query = { ...normaliseQuery(pick(args, spec.query)), ...(spec.fixedQuery ?? {}) };
-  const body = spec.bodyFrom ? spec.bodyFrom(args) : pick(args, spec.body);
 
   const endpoint = getRegisteredEndpoints().find((e) => e.method === spec.method && e.path === spec.route);
   if (!endpoint) {
@@ -150,6 +153,9 @@ export async function runRouteTool(
   if (missing.length > 0) {
     throw new Error(`${spec.name}: insufficient scope, missing ${missing.join(', ')}`);
   }
+
+  // Built only after the scope checks: some bodyFrom functions read server state.
+  const body = spec.bodyFrom ? spec.bodyFrom(args) : pick(args, spec.body);
 
   const timeoutMs = spec.timeoutMs ?? ROUTE_TOOL_DEFAULT_TIMEOUT_MS;
   const req = buildRequest({ method: spec.method, path, query, params, body, caller });
@@ -165,7 +171,7 @@ export async function runRouteTool(
     }
     throw new Error(`${spec.name} did not answer within ${secs}s; it only reads, so it is safe to try again.`);
   }
-  if (outcome.kind === 'threw') throw new Error(`${spec.name}: 500 ${outcome.message}`);
+  if (outcome.kind === 'threw') throw new Error(`${spec.name}: ${outcome.insufficientScope ? 403 : 500} ${outcome.message}`);
   if (outcome.status >= 400) throw new Error(`${spec.name}: ${outcome.status} ${errorText(outcome.data)}`);
 
   let data = unwrap(outcome.data);
@@ -185,6 +191,11 @@ export function registerRouteTools(registry: AiToolRegistry, specs: readonly Rou
       requiresConfirmation: spec.requiresConfirmation ?? spec.mutates,
       allowUnattended: false,
       mcpOnly: true,
+      annotations: {
+        readOnlyHint: spec.readOnly ?? !spec.mutates,
+        destructiveHint: !(spec.readOnly ?? !spec.mutates) && (spec.requiresConfirmation ?? spec.mutates),
+        openWorldHint: spec.openWorld ?? false,
+      },
       async execute(params, ctx) {
         return runRouteTool(spec, params, ctx?.caller);
       },
