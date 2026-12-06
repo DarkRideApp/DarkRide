@@ -624,6 +624,11 @@ export function registerAppEndpoints(
       res.status(400).json({ success: false, error: 'packageName is required' });
       return;
     }
+    // packageName is interpolated into an adb shell command below.
+    if (!isValidPackageName(packageName)) {
+      res.status(400).json({ success: false, error: 'Invalid package name' });
+      return;
+    }
 
     if (!deviceManager.isOnline(deviceId)) {
       res.status(400).json({ success: false, error: 'Device is not online' });

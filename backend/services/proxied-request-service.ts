@@ -19,6 +19,7 @@ import type {
 import { getTlsProfile, tlsProfileToNodeOptions } from '../../shared/lib/tls-profiles';
 import { broadcastToAll } from '../websocket/index';
 import { createLoggers } from '../logs';
+import { isPrivateHost } from '../utils/private-host';
 
 const { log, error: logError } = createLoggers('proxied-request');
 
@@ -82,6 +83,12 @@ export interface ProxiedRequestServiceOptions {
   maxConcurrency?: number;
   /** Wired to CaptureSessionManager so `captureSession` replays can resolve egress. */
   egressResolver?: EgressResolver;
+  /**
+   * Decides whether a redirect target is private/internal and must not be
+   * followed. Defaults to a DNS lookup checked against private ranges; tests
+   * that redirect on a loopback server pass `async () => false`.
+   */
+  isPrivateHost?: (hostname: string) => Promise<boolean>;
 }
 
 export class ProxiedRequestService {
@@ -103,6 +110,7 @@ export class ProxiedRequestService {
   private readonly POOL_SWEEP_MS = 5 * 60 * 1000;     // sweep every 5 min
 
   private egressResolver?: EgressResolver;
+  private isPrivateHost: (hostname: string) => Promise<boolean>;
 
   constructor(
     private db: AppDatabase,
@@ -110,6 +118,7 @@ export class ProxiedRequestService {
   ) {
     this.maxConcurrency = options?.maxConcurrency ?? 5;
     this.egressResolver = options?.egressResolver;
+    this.isPrivateHost = options?.isPrivateHost ?? isPrivateHost;
   }
 
   start(): void {
@@ -203,7 +212,7 @@ export class ProxiedRequestService {
     switch (proxy.type) {
       case 'proxyId': return `Proxy #${proxy.proxyId}`;
       case 'nordvpn': return `NordVPN ${proxy.country}`;
-      case 'inline': return proxy.url;
+      case 'inline': return withoutCredentials(proxy.url);
       case 'direct': return 'Direct';
       case 'captureSession': return `Capture session (${proxy.deviceId})`;
     }
@@ -266,7 +275,8 @@ export class ProxiedRequestService {
       case 'inline': {
         const parsed = new URL(source.url);
         const cacheKey = parsed.toString();
-        const displayUrl = source.url;
+        // The label goes out in responses and broadcasts, so it never carries a user name or password.
+        const displayUrl = withoutCredentials(source.url);
 
         return this.getOrCreateAgent(cacheKey, () => this.buildAgent(cacheKey), displayUrl);
       }
@@ -358,6 +368,10 @@ export class ProxiedRequestService {
 
         const location = result.headers.location;
         currentUrl = new URL(location, currentUrl).toString();
+        // The route checks only the first URL; a public URL must not be able to redirect us inward.
+        if (await this.isPrivateHost(new URL(currentUrl).hostname)) {
+          throw new Error('Redirect to a private/internal network address is not allowed');
+        }
 
         if ([301, 302, 303].includes(result.statusCode)) {
           currentMethod = 'GET';
@@ -723,5 +737,15 @@ export class ProxiedRequestService {
         this.jobs.delete(id);
       }
     }
+  }
+}
+
+/** A proxy URL fit to show: scheme and host only when it carries a user name or password. */
+export function withoutCredentials(url: string): string {
+  try {
+    const parsed = new URL(url);
+    return parsed.username || parsed.password ? `${parsed.protocol}//${parsed.host}` : url;
+  } catch {
+    return '[invalid proxy url]';
   }
 }

@@ -407,6 +407,12 @@ describe('GoIosClient commands', () => {
     expect(await client(cpSpawn).readCrashReport('u', 'a.ips')).toBe('{"bug_type":"309"}');
   });
 
+  it.each(['-h', '--udid=other', 'a\nb'])('refuses a crash report path that go-ios could read as a flag (%j)', async (p) => {
+    const { spawn, calls } = fakeSpawn({ stdout: '' });
+    await expect(client(spawn).readCrashReport('u', p)).rejects.toThrow(/invalid crash report path/);
+    expect(calls).toHaveLength(0);
+  });
+
   it('treats a null crash list as empty', async () => {
     const { spawn } = fakeSpawn({ stdout: '{"files":null,"length":0}\n' });
     expect(await client(spawn).listCrashReports('u')).toEqual([]);

@@ -252,12 +252,14 @@ export function registerApiCatalogueEndpoints(db: AppDatabase): void {
 
   // DELETE /v1/api-catalogue/groups/:id/patterns/:patternId — remove pattern
   registerEndpoint('DELETE', '/v1/api-catalogue/groups/:id/patterns/:patternId', (req, res) => {
+    const groupId = parseInt(req.params.id, 10);
     const patternId = parseInt(req.params.patternId, 10);
-    if (isNaN(patternId)) {
-      res.status(400).json({ success: false, error: 'Invalid pattern id' });
+    if (isNaN(groupId) || isNaN(patternId)) {
+      res.status(400).json({ success: false, error: 'Invalid group or pattern id' });
       return;
     }
-    if (removeGroupPattern(db, patternId)) {
+    // Scoped to the group in the URL, so a stale or wrong group id cannot delete another group's pattern.
+    if (removeGroupPattern(db, patternId, groupId)) {
       res.json({ success: true });
     } else {
       res.status(404).json({ success: false, error: 'Pattern not found' });

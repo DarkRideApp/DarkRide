@@ -3,7 +3,7 @@ import * as http from 'http';
 import { drizzle, BetterSQLite3Database } from 'drizzle-orm/better-sqlite3';
 import { eq } from 'drizzle-orm';
 import * as schema from '../db/schema';
-import { ProxiedRequestService } from './proxied-request-service';
+import { withoutCredentials, ProxiedRequestService } from './proxied-request-service';
 import { createTestDb } from '../test-utils/create-test-db';
 import type { CaptureEgress } from '../../shared/types/api';
 import {
@@ -93,7 +93,8 @@ describe('ProxiedRequestService', () => {
 
   beforeEach(() => {
     db = createTestDb();
-    service = new ProxiedRequestService(db as any, { maxConcurrency: 3 });
+    // The fixture server is on loopback, so redirects within it are allowed here; the block is tested below.
+    service = new ProxiedRequestService(db as any, { maxConcurrency: 3, isPrivateHost: async () => false });
     service.start();
   });
 
@@ -166,6 +167,18 @@ describe('ProxiedRequestService', () => {
       const result = service.resolveProxy({ type: 'inline', url: 'socks5://myproxy.com:1080' });
       expect(result.agent).toBeDefined();
       expect(result.proxyUrl).toBe('socks5://myproxy.com:1080');
+    });
+
+    it('never shows the user name or password of an inline proxy', () => {
+      const result = service.resolveProxy({ type: 'inline', url: 'http://user:hunter2@myproxy.com:3128' });
+      expect(result.proxyUrl).toBe('http://myproxy.com:3128');
+      expect((service as any).getProxyLabel({ type: 'inline', url: 'socks5://user:hunter2@myproxy.com:1080' }))
+        .toBe('socks5://myproxy.com:1080');
+    });
+
+    it('keeps an inline proxy URL without credentials as given', () => {
+      expect(withoutCredentials('http://myproxy.com:3128')).toBe('http://myproxy.com:3128');
+      expect(withoutCredentials('not a url')).toBe('[invalid proxy url]');
     });
 
     it('should throw for unknown proxy type', () => {
@@ -267,6 +280,29 @@ describe('ProxiedRequestService', () => {
 
       expect(result.status).toBe(302);
       expect(result.headers['location']).toBe('/redirected');
+    });
+
+    it('refuses to follow a redirect to a private address', async () => {
+      const checked: string[] = [];
+      const guarded = new ProxiedRequestService(db as any, {
+        isPrivateHost: async (h) => { checked.push(h); return true; },
+      });
+      await expect(
+        guarded.makeRequest(
+          { url: `http://127.0.0.1:${echoPort}/redirect`, proxy: { type: 'inline', url: 'http://x' } },
+          { agent: new http.Agent(), proxyUrl: 'direct' },
+        ),
+      ).rejects.toThrow('Redirect to a private/internal network address is not allowed');
+      expect(checked).toEqual(['127.0.0.1']);
+    });
+
+    it('does not check anything when the response is not a redirect', async () => {
+      const guarded = new ProxiedRequestService(db as any, { isPrivateHost: async () => { throw new Error('called'); } });
+      const result = await guarded.makeRequest(
+        { url: `http://127.0.0.1:${echoPort}/echo`, proxy: { type: 'inline', url: 'http://x' } },
+        { agent: new http.Agent(), proxyUrl: 'direct' },
+      );
+      expect(result.status).toBe(200);
     });
 
     it('should throw on max redirects exceeded', async () => {
