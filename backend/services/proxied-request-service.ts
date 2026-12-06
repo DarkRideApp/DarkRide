@@ -19,7 +19,8 @@ import type {
 import { getTlsProfile, tlsProfileToNodeOptions } from '../../shared/lib/tls-profiles';
 import { broadcastToAll } from '../websocket/index';
 import { createLoggers } from '../logs';
-import { isPrivateHost } from '../utils/private-host';
+import { guardedLookup, isPrivateHost } from '../utils/private-host';
+import type { LookupFunction } from 'net';
 
 const { log, error: logError } = createLoggers('proxied-request');
 
@@ -89,6 +90,13 @@ export interface ProxiedRequestServiceOptions {
    * that redirect on a loopback server pass `async () => false`.
    */
   isPrivateHost?: (hostname: string) => Promise<boolean>;
+  /**
+   * DNS lookup used when connecting directly (no proxy). Defaults to
+   * `guardedLookup`, which refuses private addresses at connect time so DNS
+   * rebinding cannot slip past the earlier check. Tests that talk to a local
+   * server by name pass `null` to use Node's own lookup.
+   */
+  connectLookup?: LookupFunction | null;
 }
 
 export class ProxiedRequestService {
@@ -111,6 +119,7 @@ export class ProxiedRequestService {
 
   private egressResolver?: EgressResolver;
   private isPrivateHost: (hostname: string) => Promise<boolean>;
+  private connectLookup: LookupFunction | undefined;
 
   constructor(
     private db: AppDatabase,
@@ -119,6 +128,7 @@ export class ProxiedRequestService {
     this.maxConcurrency = options?.maxConcurrency ?? 5;
     this.egressResolver = options?.egressResolver;
     this.isPrivateHost = options?.isPrivateHost ?? isPrivateHost;
+    this.connectLookup = options?.connectLookup === null ? undefined : (options?.connectLookup ?? guardedLookup);
   }
 
   start(): void {
@@ -522,6 +532,9 @@ export class ProxiedRequestService {
       headers: reqHeaders,
       agent: proxy.agent,
     };
+    // Direct connections resolve the name here, so pin them to a checked address.
+    // Through a proxy the proxy resolves the name, and this lookup is never called.
+    if (!proxy.agent && this.connectLookup) options.lookup = this.connectLookup;
 
     if (isHttps && parsed.hostname) {
       const clientCert = this.findClientCertForHostname(parsed.hostname);
