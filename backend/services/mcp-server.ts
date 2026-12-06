@@ -113,7 +113,7 @@ export function mountMcpSseServer(app: Express, registry: AiToolRegistry, db: Ap
 
     // Build scope-filtered tool list (exclude request_tools meta-tool)
     const allContexts = registry.listContexts();
-    const toolDefs = registry.getToolDefinitionsForContextsForUser(allContexts, userScopes, undefined, mayUseUnscoped)
+    const toolDefs = registry.getToolDefinitionsForContextsForUser(allContexts, userScopes, undefined, mayUseUnscoped, true)
       .filter(t => t.name !== 'request_tools');
 
     // tools/list — return scope-filtered tools

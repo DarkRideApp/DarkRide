@@ -1,0 +1,397 @@
+import type { RouteToolSpec } from '../dispatch';
+import { MASKED_VALUE } from '../../secret-masking';
+
+/**
+ * Route-backed tools for saved traffic, capture and Frida status, and the
+ * frames of a captured WebSocket connection.
+ *
+ * Saved traffic holds whole requests and responses, so header values that
+ * carry credentials are masked and bodies are capped before anything is
+ * returned. WebSocket frame lists are capped in count and per-frame size.
+ */
+
+/** Header names whose values are always masked (compared lower-cased). */
+const SECRET_HEADER_NAMES = new Set([
+  'authorization',
+  'proxy-authorization',
+  'cookie',
+  'set-cookie',
+  'x-api-key',
+  'api-key',
+  'apikey',
+]);
+
+/** Any header name matching this is masked too (tokens, sessions, signatures). */
+const SECRET_HEADER_PATTERN = /auth|token|secret|session|cookie|api[-_]?key|password|signature|credential/i;
+
+const AUTH_SCHEME = /^(Bearer|Basic|Digest|Token|Negotiate|NTLM|AWS4-HMAC-SHA256|HMAC)\s+/i;
+
+export const UNREADABLE_HEADERS = '[headers could not be parsed; omitted]';
+
+function isSecretHeader(name: string): boolean {
+  return SECRET_HEADER_NAMES.has(name.toLowerCase()) || SECRET_HEADER_PATTERN.test(name);
+}
+
+/** Cookie pairs keep their names, values are masked: `a=********; b=********`. */
+function maskCookieValue(value: string): string {
+  return value
+    .split(';')
+    .map((part) => part.trim())
+    .filter((part) => part.length > 0)
+    .map((part) => {
+      const eq = part.indexOf('=');
+      return eq > 0 ? `${part.slice(0, eq)}=${MASKED_VALUE}` : MASKED_VALUE;
+    })
+    .join('; ');
+}
+
+/** Set-Cookie keeps only the cookie name: attributes are dropped with the value. */
+function maskSetCookieValue(value: string): string {
+  const first = value.split(';')[0] ?? '';
+  const eq = first.indexOf('=');
+  return eq > 0 ? `${first.slice(0, eq).trim()}=${MASKED_VALUE}` : MASKED_VALUE;
+}
+
+function maskOne(name: string, value: string): string {
+  const lower = name.toLowerCase();
+  if (lower === 'cookie') return maskCookieValue(value);
+  if (lower === 'set-cookie') return maskSetCookieValue(value);
+  const scheme = value.match(AUTH_SCHEME);
+  return scheme ? `${scheme[1]} ${MASKED_VALUE}` : MASKED_VALUE;
+}
+
+function capValue(value: unknown, max: number): unknown {
+  if (Array.isArray(value)) return value.map((v) => capValue(v, max));
+  return typeof value === 'string' && value.length > max ? `${value.slice(0, max)}[+${value.length - max} chars]` : value;
+}
+
+function maskValue(name: string, value: unknown, maxValueChars: number): unknown {
+  if (!isSecretHeader(name)) return capValue(value, maxValueChars);
+  if (Array.isArray(value)) return value.map((v) => maskOne(name, String(v ?? '')));
+  if (value === null || value === undefined) return value;
+  return maskOne(name, String(value));
+}
+
+/**
+ * Stored headers (a JSON string, as the capture pipeline writes them) with
+ * credential-bearing values masked. Accepts an object of name -> value (or
+ * value array) and an array of [name, value] pairs. Anything that does not
+ * parse into one of those is omitted, never returned raw. Other values are
+ * cut to `maxValueChars`.
+ */
+export function maskHeaders(raw: unknown, maxValueChars = 2000): unknown {
+  if (raw === null || raw === undefined || raw === '') return null;
+  let parsed: unknown = raw;
+  if (typeof raw === 'string') {
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      return UNREADABLE_HEADERS;
+    }
+  }
+  if (Array.isArray(parsed)) {
+    if (!parsed.every((p) => Array.isArray(p) && p.length === 2 && typeof p[0] === 'string')) return UNREADABLE_HEADERS;
+    return parsed.map(([name, value]) => [name, maskValue(name, value, maxValueChars)]);
+  }
+  if (parsed && typeof parsed === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [name, value] of Object.entries(parsed as Record<string, unknown>)) out[name] = maskValue(name, value, maxValueChars);
+    return out;
+  }
+  return UNREADABLE_HEADERS;
+}
+
+/** A body cut to `max` characters, with a note saying how much was dropped. */
+export function capText(value: unknown, max: number): unknown {
+  if (typeof value !== 'string') return value ?? null;
+  if (value.length <= max) return value;
+  return `${value.slice(0, max)}\n[truncated: showing ${max} of ${value.length} characters]`;
+}
+
+function clampInt(value: unknown, fallback: number, min: number, max: number): number {
+  const n = typeof value === 'number' ? value : typeof value === 'string' && value !== '' ? Number(value) : NaN;
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(max, Math.max(min, Math.trunc(n)));
+}
+
+/** A saved traffic row as a caller sees it: headers masked, bodies capped. */
+function formatSavedEntry(row: unknown, bodyChars: number, headerValueChars: number): unknown {
+  if (!row || typeof row !== 'object') return row;
+  const r = row as Record<string, unknown>;
+  return {
+    ...r,
+    requestHeaders: maskHeaders(r.requestHeaders, headerValueChars),
+    responseHeaders: maskHeaders(r.responseHeaders, headerValueChars),
+    requestBody: capText(r.requestBody, bodyChars),
+    responseBody: capText(r.responseBody, bodyChars),
+  };
+}
+
+/**
+ * Leading items whose serialised size fits `budget` characters (at least one),
+ * so a long list stays a structured page instead of hitting the generic cut.
+ */
+export function takeWithinBudget<T>(items: T[], budget: number): T[] {
+  const out: T[] = [];
+  let used = 2;
+  for (const item of items) {
+    const size = (JSON.stringify(item) ?? '').length + 1;
+    if (out.length > 0 && used + size > budget) break;
+    out.push(item);
+    used += size;
+  }
+  return out;
+}
+
+/** Room left for items under the 60k result cut, after the page's own fields. */
+export const PAGE_BUDGET_CHARS = 50_000;
+
+export const SAVED_LIST_DEFAULT_LIMIT = 20;
+export const SAVED_LIST_MAX_LIMIT = 50;
+export const SAVED_LIST_DEFAULT_BODY_CHARS = 300;
+export const SAVED_LIST_MAX_BODY_CHARS = 500;
+export const SAVED_LIST_HEADER_VALUE_CHARS = 200;
+export const SAVED_LATEST_BODY_CHARS = 20_000;
+export const SAVED_LATEST_HEADER_VALUE_CHARS = 1000;
+
+export const WS_DEFAULT_LIMIT = 50;
+export const WS_MAX_LIMIT = 200;
+export const WS_DEFAULT_PAYLOAD_CHARS = 1000;
+export const WS_MAX_PAYLOAD_CHARS = 4000;
+
+const SAVED_URL_CAVEAT =
+  'The url filter is tried as a regular expression first and falls back to a plain substring only when it is not ' +
+  'a valid regex, so escape regex characters such as ? and . or pass a short distinctive fragment such as a path.';
+
+export const TRAFFIC_TOOLS: readonly RouteToolSpec[] = [
+  {
+    name: 'save_traffic',
+    description:
+      'Save (bookmark) one captured request into saved traffic, so automations and later sessions can reuse it. ' +
+      'trafficId is a captured traffic entry id from search_traffic or query_session_traffic. The saved copy keeps ' +
+      'the URL, method, headers, bodies, status and device. Saved traffic keeps one entry per method + URL: saving ' +
+      'a request whose method and URL are already saved replaces that entry. Returns { saved: true } with no saved ' +
+      'id; use list_saved_traffic with a url filter to find the entry afterwards.',
+    method: 'POST',
+    route: '/v1/traffic/saved',
+    requiredScope: 'core.traffic:manage',
+    context: ['traffic'],
+    inputSchema: {
+      type: 'object',
+      properties: {
+        trafficId: {
+          type: 'number',
+          description: 'Captured traffic entry id to save (the id field from search_traffic).',
+        },
+      },
+      required: ['trafficId'],
+    },
+    bodyFrom: (args) => ({ id: args.trafficId }),
+    mutates: true,
+  },
+  {
+    name: 'list_saved_traffic',
+    description:
+      'List saved (bookmarked) traffic entries, newest first, optionally filtered by URL. Each entry has id (use ' +
+      'with delete_saved_traffic), url, method, responseStatus, deviceId, savedAt, request/response headers and ' +
+      'short body previews. Header values that carry credentials (Authorization, Cookie, Set-Cookie, tokens, API ' +
+      'keys, sessions) are masked; header names are kept. For a full body use get_latest_saved_traffic. ' +
+      `${SAVED_URL_CAVEAT} A url filter that matches nothing fails with "404 No matching saved traffic", which ` +
+      'only means there were no matches. Returns { items, total, returned, dropped }; stoppedForSize: true means ' +
+      'the page was cut short to stay readable, so lower limit or bodyChars to see the rest.',
+    method: 'GET',
+    route: '/v1/traffic/saved',
+    requiredScope: 'core.traffic:read',
+    context: ['traffic'],
+    inputSchema: {
+      type: 'object',
+      properties: {
+        url: {
+          type: 'string',
+          description: 'Optional URL filter (regex, or substring when not a valid regex). Omit to list everything.',
+        },
+        limit: {
+          type: 'number',
+          description: `Most entries to return (default ${SAVED_LIST_DEFAULT_LIMIT}, max ${SAVED_LIST_MAX_LIMIT}).`,
+        },
+        bodyChars: {
+          type: 'number',
+          description: `Characters of each request/response body to include (default ${SAVED_LIST_DEFAULT_BODY_CHARS}, max ${SAVED_LIST_MAX_BODY_CHARS}).`,
+        },
+      },
+    },
+    query: ['url'],
+    mutates: false,
+    // The route has no limit; trim here.
+    shape: (data, args) => {
+      const rows = Array.isArray(data) ? data : [];
+      const limit = clampInt(args.limit, SAVED_LIST_DEFAULT_LIMIT, 1, SAVED_LIST_MAX_LIMIT);
+      const bodyChars = clampInt(args.bodyChars, SAVED_LIST_DEFAULT_BODY_CHARS, 0, SAVED_LIST_MAX_BODY_CHARS);
+      const wanted = rows.slice(0, limit).map((r) => formatSavedEntry(r, bodyChars, SAVED_LIST_HEADER_VALUE_CHARS));
+      const items = takeWithinBudget(wanted, PAGE_BUDGET_CHARS);
+      return {
+        items,
+        total: rows.length,
+        returned: items.length,
+        dropped: rows.length - items.length,
+        ...(items.length < wanted.length ? { stoppedForSize: true } : {}),
+      };
+    },
+  },
+  {
+    name: 'get_latest_saved_traffic',
+    description:
+      'Get the most recently saved traffic entry whose URL matches a pattern, with its headers and bodies. ' +
+      'Header values that carry credentials (Authorization, Cookie, Set-Cookie, tokens, API keys, sessions) are ' +
+      `masked; bodies are capped at ${SAVED_LATEST_BODY_CHARS} characters each with a note when cut. ` +
+      `${SAVED_URL_CAVEAT} No match fails with "404 No matching saved traffic". Find candidate URLs with ` +
+      'list_saved_traffic.',
+    method: 'GET',
+    route: '/v1/traffic/saved/latest',
+    requiredScope: 'core.traffic:read',
+    context: ['traffic'],
+    inputSchema: {
+      type: 'object',
+      properties: {
+        url: {
+          type: 'string',
+          description: 'URL pattern to match (regex, or substring when not a valid regex). Required.',
+        },
+      },
+      required: ['url'],
+    },
+    query: ['url'],
+    mutates: false,
+    shape: (data) => formatSavedEntry(data, SAVED_LATEST_BODY_CHARS, SAVED_LATEST_HEADER_VALUE_CHARS),
+  },
+  {
+    name: 'delete_saved_traffic',
+    description:
+      'Delete one saved traffic entry by its saved id (the id field from list_saved_traffic, not a captured ' +
+      'traffic id from search_traffic). The captured traffic itself is not touched. Fails with 404 when no saved ' +
+      'entry has that id. Returns { success: true }.',
+    method: 'DELETE',
+    route: '/v1/traffic/saved/:id',
+    requiredScope: 'core.traffic:manage',
+    context: ['traffic'],
+    inputSchema: {
+      type: 'object',
+      properties: {
+        id: { type: 'number', description: 'Saved traffic entry id from list_saved_traffic.' },
+      },
+      required: ['id'],
+    },
+    mutates: true,
+  },
+  {
+    name: 'get_capture_status',
+    description:
+      'Check whether traffic capture is running on a device. deviceId comes from list_devices. Returns ' +
+      '{ capturing, sessionId, subsystems }: sessionId is the active capture session (null when not capturing), ' +
+      'and subsystems gives the state of mitmproxy, certInjection, wireguard and connectivity (pending, ok, error, ' +
+      'warning or skipped), or null when not capturing. Use it before start_capture, after stop_capture, or to see ' +
+      'why a capture is not seeing traffic.',
+    method: 'GET',
+    route: '/v1/capture/status/:deviceId',
+    requiredScope: 'core.traffic:read',
+    context: ['devices', 'traffic'],
+    inputSchema: {
+      type: 'object',
+      properties: {
+        deviceId: { type: 'string', description: 'Device id from list_devices.' },
+      },
+      required: ['deviceId'],
+    },
+    mutates: false,
+  },
+  {
+    name: 'get_frida_status',
+    description:
+      'Check whether the Frida server on a device answers. deviceId comes from list_devices. It asks the device ' +
+      'for its app list through Frida: { status: "running", appCount } means Frida is reachable and ready for ' +
+      'run_frida_script; { status: "stopped" } means it did not answer. "stopped" is also returned for an unknown ' +
+      'deviceId, an offline device, or a device bridge that failed to start, so it is not proof that Frida is ' +
+      'installed but stopped. It does not say whether a script is currently attached; use get_frida_messages for ' +
+      'script output. The first call for a device may take several seconds while its bridge starts.',
+    method: 'GET',
+    route: '/v1/frida/status/:deviceId',
+    requiredScope: 'core.frida:read',
+    context: ['frida', 'devices'],
+    inputSchema: {
+      type: 'object',
+      properties: {
+        deviceId: { type: 'string', description: 'Device id from list_devices.' },
+      },
+      required: ['deviceId'],
+    },
+    mutates: false,
+    // A cold bridge waits up to ~10s for its health check before Frida is asked anything.
+    timeoutMs: 45_000,
+  },
+  {
+    name: 'get_websocket_messages',
+    description:
+      'List the frames of one captured WebSocket connection, oldest first. trafficId is the captured traffic id ' +
+      'of the connection from search_traffic (WebSocket connections show responseStatus 101 there). Each frame has ' +
+      'id, direction (send = app to server, receive = server to app), opcode, payload, isBinary, payloadSize and ' +
+      'timestamp. Page with limit and offset; filter with direction. Payloads are cut to payloadChars each, with ' +
+      'a note when cut. Returns { items, total, offset, returned, nextOffset }: nextOffset is null on the last page, ' +
+      'and stoppedForSize: true means the page was cut short to stay readable (page on from nextOffset). ' +
+      'An id that is not a WebSocket connection, or not found, returns total 0.',
+    method: 'GET',
+    route: '/v1/traffic/ws-messages/:trafficId',
+    requiredScope: 'core.traffic:read',
+    context: ['traffic'],
+    inputSchema: {
+      type: 'object',
+      properties: {
+        trafficId: { type: 'number', description: 'Captured traffic id of the WebSocket connection, from search_traffic.' },
+        limit: {
+          type: 'number',
+          description: `Most frames to return (default ${WS_DEFAULT_LIMIT}, max ${WS_MAX_LIMIT}).`,
+        },
+        offset: { type: 'number', description: 'Frames to skip, for paging (default 0).' },
+        direction: {
+          type: 'string',
+          enum: ['send', 'receive'],
+          description: 'Only frames in this direction: send (app to server) or receive (server to app).',
+        },
+        payloadChars: {
+          type: 'number',
+          description: `Characters of each frame payload to include (default ${WS_DEFAULT_PAYLOAD_CHARS}, max ${WS_MAX_PAYLOAD_CHARS}).`,
+        },
+      },
+      required: ['trafficId'],
+    },
+    // The route takes any limit it is given (a negative one reads every frame), so the tool always asks for
+    // the max page and applies the caller's limit in `shape`.
+    query: ['offset', 'direction'],
+    fixedQuery: { limit: String(WS_MAX_LIMIT) },
+    mutates: false,
+    shape: (data, args) => {
+      // The route answers { data: { items, total, limit, offset } } without `success`, so it is not unwrapped.
+      const outer = data && typeof data === 'object' ? (data as Record<string, unknown>) : {};
+      const inner = (outer.data && typeof outer.data === 'object' ? outer.data : outer) as Record<string, unknown>;
+      const frames = Array.isArray(inner.items) ? inner.items : [];
+      const limit = clampInt(args.limit, WS_DEFAULT_LIMIT, 1, WS_MAX_LIMIT);
+      const payloadChars = clampInt(args.payloadChars, WS_DEFAULT_PAYLOAD_CHARS, 0, WS_MAX_PAYLOAD_CHARS);
+      const offset = typeof inner.offset === 'number' ? Math.max(0, inner.offset) : 0;
+      const total = typeof inner.total === 'number' ? inner.total : frames.length;
+      const wanted = frames.slice(0, limit).map((f) => {
+        if (!f || typeof f !== 'object') return f;
+        const frame = f as Record<string, unknown>;
+        return { ...frame, payload: capText(frame.payload, payloadChars) };
+      });
+      const items = takeWithinBudget(wanted, PAGE_BUDGET_CHARS);
+      const next = offset + items.length;
+      return {
+        items,
+        total,
+        offset,
+        returned: items.length,
+        nextOffset: next < total ? next : null,
+        ...(items.length < wanted.length ? { stoppedForSize: true } : {}),
+      };
+    },
+  },
+];

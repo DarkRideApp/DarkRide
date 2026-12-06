@@ -44,6 +44,13 @@ export interface AiToolRegistration extends AiToolDefinition {
    * on devices — those should only be available in interactive user chat sessions.
    */
   allowUnattended?: boolean;
+  /**
+   * Offered only over MCP. Such a tool needs a caller identity (it acts as the
+   * caller, through the caller's own scopes), which the in-app agent,
+   * automations and POST /v1/tools/:name do not supply. Listings leave it out
+   * unless asked with `includeMcpOnly`, and running it without a caller throws.
+   */
+  mcpOnly?: boolean;
 }
 
 /**
@@ -104,10 +111,10 @@ export class AiToolRegistry implements IAiToolRegistry {
   }
 
   /** Every distinct tool the given scopes may run (all tools when `userScopes` is unset), without `execute`. */
-  listTools(userScopes?: Set<string>, mayUseUnscoped = true): Array<{ name: string; description: string; contexts: string[] }> {
+  listTools(userScopes?: Set<string>, mayUseUnscoped = true, includeMcpOnly = false): Array<{ name: string; description: string; contexts: string[] }> {
     const tools: Array<{ name: string; description: string; contexts: string[] }> = [];
     for (const tool of this.tools.values()) {
-      if (!this.toolPassesFilter(tool, userScopes, undefined, mayUseUnscoped)) continue;
+      if (!this.toolPassesFilter(tool, userScopes, undefined, mayUseUnscoped, includeMcpOnly)) continue;
       tools.push({ name: tool.name, description: tool.description, contexts: tool.context });
     }
     return tools;
@@ -161,6 +168,9 @@ export class AiToolRegistry implements IAiToolRegistry {
     if (unattended && tool.allowUnattended === false) {
       throw new Error(`Tool ${name} is not available in unattended mode`);
     }
+    if (tool.mcpOnly && !caller) {
+      throw new Error(`Tool ${name} is only available over MCP: it acts as the calling user and needs their identity`);
+    }
     return caller ? tool.execute(params, { caller }) : tool.execute(params);
   }
 
@@ -178,10 +188,10 @@ export class AiToolRegistry implements IAiToolRegistry {
   /**
    * Return contexts that have at least one tool accessible given the filter options.
    */
-  listAccessibleContexts(userScopes?: Set<string>, unattended?: boolean, mayUseUnscoped = true): string[] {
+  listAccessibleContexts(userScopes?: Set<string>, unattended?: boolean, mayUseUnscoped = true, includeMcpOnly = false): string[] {
     const contexts = new Set<string>();
     for (const tool of this.tools.values()) {
-      if (!this.toolPassesFilter(tool, userScopes, unattended, mayUseUnscoped)) continue;
+      if (!this.toolPassesFilter(tool, userScopes, unattended, mayUseUnscoped, includeMcpOnly)) continue;
       for (const ctx of tool.context) {
         contexts.add(ctx);
       }
@@ -195,7 +205,7 @@ export class AiToolRegistry implements IAiToolRegistry {
    */
   getToolDefinitionsForUser(context: string, userScopes?: Set<string>, unattended?: boolean, mayUseUnscoped = true): AiToolDefinition[] {
     const tools = this.getToolsForContext(context);
-    const filtered = tools.filter(t => this.toolPassesFilter(t, userScopes, unattended, mayUseUnscoped));
+    const filtered = tools.filter(t => this.toolPassesFilter(t, userScopes, unattended, mayUseUnscoped, false));
     const defs = filtered.map(stripExecute);
     defs.push(this.buildRequestToolsDef(userScopes, unattended, mayUseUnscoped));
     return defs;
@@ -205,25 +215,26 @@ export class AiToolRegistry implements IAiToolRegistry {
    * Return deduplicated schema-only definitions for multiple contexts,
    * filtered by user scopes and unattended mode, plus the `request_tools` meta-tool.
    */
-  getToolDefinitionsForContextsForUser(contexts: string[], userScopes?: Set<string>, unattended?: boolean, mayUseUnscoped = true): AiToolDefinition[] {
+  getToolDefinitionsForContextsForUser(contexts: string[], userScopes?: Set<string>, unattended?: boolean, mayUseUnscoped = true, includeMcpOnly = false): AiToolDefinition[] {
     const seen = new Set<string>();
     const defs: AiToolDefinition[] = [];
 
     for (const ctx of contexts) {
       for (const tool of this.getToolsForContext(ctx)) {
         if (seen.has(tool.name)) continue;
-        if (!this.toolPassesFilter(tool, userScopes, unattended, mayUseUnscoped)) continue;
+        if (!this.toolPassesFilter(tool, userScopes, unattended, mayUseUnscoped, includeMcpOnly)) continue;
         seen.add(tool.name);
         defs.push(stripExecute(tool));
       }
     }
 
-    defs.push(this.buildRequestToolsDef(userScopes, unattended, mayUseUnscoped));
+    defs.push(this.buildRequestToolsDef(userScopes, unattended, mayUseUnscoped, includeMcpOnly));
     return defs;
   }
 
-  /** Check if a tool passes scope + unattended filters. */
-  private toolPassesFilter(tool: AiToolRegistration, userScopes?: Set<string>, unattended?: boolean, mayUseUnscoped = true): boolean {
+  /** Check if a tool passes scope, unattended and MCP-only filters. */
+  private toolPassesFilter(tool: AiToolRegistration, userScopes?: Set<string>, unattended?: boolean, mayUseUnscoped = true, includeMcpOnly = false): boolean {
+    if (tool.mcpOnly && !includeMcpOnly) return false;
     if (userScopes && tool.requiredScope && !scopeMatches(userScopes, tool.requiredScope)) return false;
     if (!tool.requiredScope && !tool.checksScopeItself && !mayUseUnscoped) return false;
     if (unattended && tool.allowUnattended === false) return false;
@@ -232,8 +243,8 @@ export class AiToolRegistry implements IAiToolRegistry {
 
   // ── private ──────────────────────────────────────────────────────
 
-  private buildRequestToolsDef(userScopes?: Set<string>, unattended?: boolean, mayUseUnscoped = true): AiToolDefinition {
-    const contexts = this.listAccessibleContexts(userScopes, unattended, mayUseUnscoped);
+  private buildRequestToolsDef(userScopes?: Set<string>, unattended?: boolean, mayUseUnscoped = true, includeMcpOnly = false): AiToolDefinition {
+    const contexts = this.listAccessibleContexts(userScopes, unattended, mayUseUnscoped, includeMcpOnly);
     return {
       name: 'request_tools',
       description:

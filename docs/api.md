@@ -463,6 +463,115 @@ MCP clients get one read-only tool, `darkride_api_get`, for GET requests against
 - **Path rules.** At most 512 characters; must start with `/`; no scheme, host, `?`, `#`, backslash, empty segment, or dot segment (raw, percent-encoded or double-encoded). A bad path is a tool error (`Invalid path: ...`), not a 403. Pass query parameters in `query`; values must be strings, numbers or booleans.
 - **Limits.** A body over 60,000 characters (UTF-16 code units of the JSON text) is cut and the result carries `truncated: true` and `totalChars`. Binary bodies are replaced by a size note. A handler that does not answer within 15 s returns 504; the handler is not cancelled and keeps running. Routes that stream or send files are unsupported and return 500.
 
+### Route-backed MCP tools
+
+Most MCP tools read the database or drive a service directly. The tools below instead each wrap **one** REST route: the route is fixed in the tool (`backend/services/route-tools/specs/`), never taken from the model, and the tool runs that route's own handler in process as the MCP caller. So a tool does exactly what the route does, and only for a caller the route would accept:
+
+- **Same scope check as HTTP.** The tool is listed only to a caller holding its scope, and every scope in the route's `requires` is checked again on each call. A route-backed tool needs an authenticated MCP caller.
+- **MCP only.** These tools act as the caller, so they are hidden from the in-app agent, automations and `POST /v1/tools/{name}`, which have no caller identity. `darkride_api_get` is MCP only in the same way.
+- **Inputs.** Path ids must be a single plain segment: `/`, `\`, `?`, `#`, `%`, dot segments and control characters are refused before the handler runs.
+- **Results.** A `{ success: true, data }` answer is returned as `data`; a non-2xx answer is a tool error carrying the route's message. Header values that carry secrets (Authorization, cookies, API keys and similar) are masked, password fields in UI dumps are masked, and long lists, bodies, crash reports and dumps are limited, with counts or paging offsets so nothing is silently lost. A result over 60,000 characters is cut and flagged `truncated`.
+- **Timeouts.** Each tool has its own timeout. A handler that runs past it is not cancelled. A state-changing tool that times out says the action is still running and must not be retried, and names the tool to check it with; a read that times out is safe to repeat.
+- **Asks first.** Tools marked below require confirmation in clients that honour it: every tool that changes state, except cancelling your own analysis job and the two iOS element lookups, which only read.
+- **Not wrapped on purpose:** the capture addon's own routes (`/v1/traffic/ingest`, `ws-*`, `/v1/intercept/hold`), the iOS capture profile and WireGuard QR (they carry the tunnel's private key), bulk deletes, account, user, key and backup routes.
+
+A test (`route-tools.drift.test.ts`) fails when a tool's route no longer exists, changes method, or stops requiring the tool's scope, or when this table misses a tool.
+
+| Tool | Route | Scope | Asks first |
+|---|---|---|---|
+| `send_proxied_request` | `POST /v1/proxied-request` | `core.traffic:manage` | yes |
+| `send_proxied_request_batch` | `POST /v1/proxied-request/batch` | `core.traffic:manage` | yes |
+| `get_proxied_request_job` | `GET /v1/proxied-request/job/:id` | `core.traffic:read` | no |
+| `list_proxied_request_history` | `GET /v1/proxied-request/history` | `core.traffic:read` | no |
+| `get_proxied_request_queue_status` | `GET /v1/proxied-request/status` | `core.traffic:read` | no |
+| `list_held_flows` | `GET /v1/intercept/held` | `core.traffic:read` | no |
+| `resolve_held_flow` | `POST /v1/intercept/resolve` | `core.traffic:manage` | yes |
+| `get_intercept_armed` | `GET /v1/intercept/armed` | `core.traffic:read` | no |
+| `set_intercept_armed` | `POST /v1/intercept/armed` | `core.traffic:manage` | yes |
+| `install_apk_version` | `POST /v1/apps/install/:deviceId` | `core.apk:manage` | yes |
+| `pull_apk_from_device` | `POST /v1/device/pull-apk/:deviceId` | `core.apk:manage` | yes |
+| `get_apk_analysis_status` | `GET /v1/apps/analysis-status/:versionId` | `core.apk:read` | no |
+| `list_recent_analysis_jobs` | `GET /v1/apps/analysis-jobs/recent` | `core.apk:read` | no |
+| `cancel_apk_analysis_job` | `POST /v1/apps/analysis-jobs/:jobId/cancel` | `core.apk:manage` | no |
+| `start_apk_ai_review` | `POST /v1/apps/analysis/:versionId/ai-review` | `core.apk:manage` | yes |
+| `get_apk_diff_report` | `GET /v1/apps/diff/:versionId` | `core.apk:read` | no |
+| `start_apk_diff` | `POST /v1/apps/diff/:versionId/run` | `core.apk:manage` | yes |
+| `create_api_group` | `POST /v1/api-catalogue/groups` | `core.traffic:manage` | yes |
+| `update_api_group` | `PUT /v1/api-catalogue/groups/:id` | `core.traffic:manage` | yes |
+| `add_api_group_pattern` | `POST /v1/api-catalogue/groups/:id/patterns` | `core.traffic:manage` | yes |
+| `remove_api_group_pattern` | `DELETE /v1/api-catalogue/groups/:id/patterns/:patternId` | `core.traffic:manage` | yes |
+| `apply_api_group_patterns` | `POST /v1/api-catalogue/groups/:id/apply-patterns` | `core.traffic:manage` | yes |
+| `assign_hostname_to_api_group` | `POST /v1/api-catalogue/groups/:id/assign-hostname` | `core.traffic:manage` | yes |
+| `set_api_endpoint_group` | `PATCH /v1/api-catalogue/endpoints/:id` | `core.traffic:manage` | yes |
+| `infer_api_endpoint_spec` | `POST /v1/api-catalogue/endpoints/:id/infer-spec` | `core.traffic:manage` | yes |
+| `list_api_hostnames` | `GET /v1/api-catalogue/hostnames` | `core.traffic:read` | no |
+| `list_api_endpoint_sessions` | `GET /v1/api-catalogue/endpoints/:id/sessions` | `core.traffic:read` | no |
+| `get_device_ui_hierarchy` | `GET /v1/device/dom/:id` | `core.devices:read` | no |
+| `find_ios_element` | `POST /v1/device/find-element/:id` | `core.devices:read` | no |
+| `find_ios_elements` | `POST /v1/device/find-elements/:id` | `core.devices:read` | no |
+| `get_wda_status` | `GET /v1/device/wda/status/:id` | `core.devices:read` | no |
+| `list_ios_crash_reports` | `GET /v1/device/ios-crashes/:id` | `core.devices:read` | no |
+| `get_ios_crash_report` | `GET /v1/device/ios-crash/:id` | `core.devices:read` | no |
+| `list_ios_processes` | `GET /v1/device/ios-processes/:id` | `core.devices:read` | no |
+| `get_ios_capture_status` | `GET /v1/device/ios-capture/:id` | `core.devices:read` | no |
+| `enable_ios_capture` | `POST /v1/device/ios-capture/:id/enable` | `core.traffic:manage` | yes |
+| `disable_ios_capture` | `POST /v1/device/ios-capture/:id/disable` | `core.traffic:manage` | yes |
+| `open_ios_setup_app` | `POST /v1/device/ios-capture/:id/open` | `core.devices:manage` | yes |
+| `save_traffic` | `POST /v1/traffic/saved` | `core.traffic:manage` | yes |
+| `list_saved_traffic` | `GET /v1/traffic/saved` | `core.traffic:read` | no |
+| `get_latest_saved_traffic` | `GET /v1/traffic/saved/latest` | `core.traffic:read` | no |
+| `delete_saved_traffic` | `DELETE /v1/traffic/saved/:id` | `core.traffic:manage` | yes |
+| `get_capture_status` | `GET /v1/capture/status/:deviceId` | `core.traffic:read` | no |
+| `get_frida_status` | `GET /v1/frida/status/:deviceId` | `core.frida:read` | no |
+| `get_websocket_messages` | `GET /v1/traffic/ws-messages/:trafficId` | `core.traffic:read` | no |
+[console] | Tool | Route | Scope | Asks first |
+|---|---|---|---|
+| `send_proxied_request` | `POST /v1/proxied-request` | `core.traffic:manage` | yes |
+| `send_proxied_request_batch` | `POST /v1/proxied-request/batch` | `core.traffic:manage` | yes |
+| `get_proxied_request_job` | `GET /v1/proxied-request/job/:id` | `core.traffic:read` | no |
+| `list_proxied_request_history` | `GET /v1/proxied-request/history` | `core.traffic:read` | no |
+| `get_proxied_request_queue_status` | `GET /v1/proxied-request/status` | `core.traffic:read` | no |
+| `list_held_flows` | `GET /v1/intercept/held` | `core.traffic:read` | no |
+| `resolve_held_flow` | `POST /v1/intercept/resolve` | `core.traffic:manage` | yes |
+| `get_intercept_armed` | `GET /v1/intercept/armed` | `core.traffic:read` | no |
+| `set_intercept_armed` | `POST /v1/intercept/armed` | `core.traffic:manage` | yes |
+| `install_apk_version` | `POST /v1/apps/install/:deviceId` | `core.apk:manage` | yes |
+| `pull_apk_from_device` | `POST /v1/device/pull-apk/:deviceId` | `core.apk:manage` | yes |
+| `get_apk_analysis_status` | `GET /v1/apps/analysis-status/:versionId` | `core.apk:read` | no |
+| `list_recent_analysis_jobs` | `GET /v1/apps/analysis-jobs/recent` | `core.apk:read` | no |
+| `cancel_apk_analysis_job` | `POST /v1/apps/analysis-jobs/:jobId/cancel` | `core.apk:manage` | no |
+| `start_apk_ai_review` | `POST /v1/apps/analysis/:versionId/ai-review` | `core.apk:manage` | yes |
+| `get_apk_diff_report` | `GET /v1/apps/diff/:versionId` | `core.apk:read` | no |
+| `start_apk_diff` | `POST /v1/apps/diff/:versionId/run` | `core.apk:manage` | yes |
+| `create_api_group` | `POST /v1/api-catalogue/groups` | `core.traffic:manage` | yes |
+| `update_api_group` | `PUT /v1/api-catalogue/groups/:id` | `core.traffic:manage` | yes |
+| `add_api_group_pattern` | `POST /v1/api-catalogue/groups/:id/patterns` | `core.traffic:manage` | yes |
+| `remove_api_group_pattern` | `DELETE /v1/api-catalogue/groups/:id/patterns/:patternId` | `core.traffic:manage` | yes |
+| `apply_api_group_patterns` | `POST /v1/api-catalogue/groups/:id/apply-patterns` | `core.traffic:manage` | yes |
+| `assign_hostname_to_api_group` | `POST /v1/api-catalogue/groups/:id/assign-hostname` | `core.traffic:manage` | yes |
+| `set_api_endpoint_group` | `PATCH /v1/api-catalogue/endpoints/:id` | `core.traffic:manage` | yes |
+| `infer_api_endpoint_spec` | `POST /v1/api-catalogue/endpoints/:id/infer-spec` | `core.traffic:manage` | yes |
+| `list_api_hostnames` | `GET /v1/api-catalogue/hostnames` | `core.traffic:read` | no |
+| `list_api_endpoint_sessions` | `GET /v1/api-catalogue/endpoints/:id/sessions` | `core.traffic:read` | no |
+| `get_device_ui_hierarchy` | `GET /v1/device/dom/:id` | `core.devices:read` | no |
+| `find_ios_element` | `POST /v1/device/find-element/:id` | `core.devices:read` | no |
+| `find_ios_elements` | `POST /v1/device/find-elements/:id` | `core.devices:read` | no |
+| `get_wda_status` | `GET /v1/device/wda/status/:id` | `core.devices:read` | no |
+| `list_ios_crash_reports` | `GET /v1/device/ios-crashes/:id` | `core.devices:read` | no |
+| `get_ios_crash_report` | `GET /v1/device/ios-crash/:id` | `core.devices:read` | no |
+| `list_ios_processes` | `GET /v1/device/ios-processes/:id` | `core.devices:read` | no |
+| `get_ios_capture_status` | `GET /v1/device/ios-capture/:id` | `core.devices:read` | no |
+| `enable_ios_capture` | `POST /v1/device/ios-capture/:id/enable` | `core.traffic:manage` | yes |
+| `disable_ios_capture` | `POST /v1/device/ios-capture/:id/disable` | `core.traffic:manage` | yes |
+| `open_ios_setup_app` | `POST /v1/device/ios-capture/:id/open` | `core.devices:manage` | yes |
+| `save_traffic` | `POST /v1/traffic/saved` | `core.traffic:manage` | yes |
+| `list_saved_traffic` | `GET /v1/traffic/saved` | `core.traffic:read` | no |
+| `get_latest_saved_traffic` | `GET /v1/traffic/saved/latest` | `core.traffic:read` | no |
+| `delete_saved_traffic` | `DELETE /v1/traffic/saved/:id` | `core.traffic:manage` | yes |
+| `get_capture_status` | `GET /v1/capture/status/:deviceId` | `core.traffic:read` | no |
+| `get_frida_status` | `GET /v1/frida/status/:deviceId` | `core.frida:read` | no |
+| `get_websocket_messages` | `GET /v1/traffic/ws-messages/:trafficId` | `core.traffic:read` | no |
+
 ## WebSocket
 
 Connect to `ws://localhost:3000/ws`. Messages use JSON with an `action` field.

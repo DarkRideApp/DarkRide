@@ -171,3 +171,44 @@ describe('MCP server — plugin tool visibility after a single restart', () => {
     expect(secondNames).toContain('maps.refresh_tiles');
   });
 });
+
+describe('MCP server — MCP-only tools', () => {
+  let app: express.Express;
+  let registry: AiToolRegistry;
+
+  beforeEach(() => {
+    const db = createTestDb([settingsSchema]);
+    registry = new AiToolRegistry();
+    registry.register({
+      name: 'whoami_mcp',
+      description: 'Echoes the caller; needs an MCP identity.',
+      inputSchema: { type: 'object', properties: {} },
+      context: ['test'],
+      requiredScope: 'core.test:read',
+      mcpOnly: true,
+      async execute(_params, ctx) {
+        return { user: ctx?.caller.username };
+      },
+    });
+    app = express();
+    app.use(express.json());
+    app.use(authStub(['core.test:read']));
+    mountMcpSseServer(app, registry, db);
+  });
+
+  it('lists an MCP-only tool over MCP while the in-app listing hides it', async () => {
+    const res = await callMcp(app, { jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} });
+    const names = parseSse(res.text).result.tools.map((t: any) => t.name);
+    expect(names).toContain('whoami_mcp');
+    expect(registry.getToolDefinitionsForContextsForUser(['test']).map((t) => t.name)).not.toContain('whoami_mcp');
+  });
+
+  it('runs an MCP-only tool with the MCP caller passed through', async () => {
+    const res = await callMcp(app, {
+      jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'whoami_mcp', arguments: {} },
+    });
+    const result = parseSse(res.text).result;
+    expect(result.isError).toBeFalsy();
+    expect(JSON.parse(result.content[0].text)).toEqual({ user: 'tester' });
+  });
+});
