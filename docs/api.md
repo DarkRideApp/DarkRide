@@ -14,7 +14,7 @@ All endpoints are available via HTTP REST and via WebSocket (using the `restapi`
 | GET | /v1/device/screenshot/:id | Take screenshot, return as base64 |
 | POST | /v1/device/screenshot/:id | Take screenshot and save to session |
 | POST | /v1/device/shell/:id | Execute ADB shell command |
-| GET | /v1/device/dom/:id | Capture UI hierarchy |
+| GET | /v1/device/dom/:id | Capture UI hierarchy. `format`: `json` (iOS default, parsed tree) or `xml`; Android always answers uiautomator XML with `format: "xml"` and refuses `format=json` |
 
 ## Proxies
 

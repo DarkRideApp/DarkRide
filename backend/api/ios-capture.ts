@@ -23,6 +23,11 @@ export interface IosCaptureApiDeps {
 }
 
 /** Always-on HTTPS capture for iPhones: status, setup, profile download, removal. See ios-capture-tunnel.ts. */
+/** A query flag: 1, true or yes (any case) turn it on; anything else leaves it off. */
+export function isTruthyFlag(value: unknown): boolean {
+  return typeof value === 'string' && ['1', 'true', 'yes'].includes(value.trim().toLowerCase());
+}
+
 export function registerIosCaptureEndpoints(deps: IosCaptureApiDeps): void {
   const isIos = (id: string): boolean => deps.db.select().from(devices).where(eq(devices.id, id)).all()[0]?.platform === 'ios';
   const guard = (id: string, res: { status(c: number): { json(b: unknown): void } }): boolean => {
@@ -35,8 +40,8 @@ export function registerIosCaptureEndpoints(deps: IosCaptureApiDeps): void {
   registerEndpoint('GET', '/v1/device/ios-capture/:id', async (req, res) => {
     if (!guard(req.params.id, res)) return;
     try {
-      // ?refresh=1 asks the phone now; otherwise its answer from the last minute is reused.
-      res.json({ success: true, data: await deps.tunnel.status(req.params.id, { refresh: req.query.refresh === '1' }) });
+      // ?refresh=1 (or true/yes) asks the phone now; otherwise its answer from the last minute is reused.
+      res.json({ success: true, data: await deps.tunnel.status(req.params.id, { refresh: isTruthyFlag(req.query.refresh) }) });
     } catch (err: any) {
       error(`iOS capture status for ${req.params.id} failed: ${err.message}`);
       res.status(500).json({ success: false, error: err.message });

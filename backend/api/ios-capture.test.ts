@@ -47,6 +47,14 @@ describe('iOS always-on capture API', () => {
     expect(tunnel.disable).toHaveBeenCalledWith('IPHONE1', { force: true });
   });
 
+  it.each([['1', true], ['true', true], ['TRUE', true], ['yes', true], ['0', false], ['false', false], ['', false]])(
+    'reads refresh=%s as %s',
+    async (value, expected) => {
+      await request(app).get(`/v1/device/ios-capture/IPHONE1?refresh=${value}`);
+      expect(tunnel.status).toHaveBeenLastCalledWith('IPHONE1', { refresh: expected });
+    },
+  );
+
   it('serves the profile as a .mobileconfig download that is never cached', async () => {
     const res = await request(app).get('/v1/device/ios-capture/IPHONE1/profile');
     expect(res.status).toBe(200);

@@ -590,7 +590,7 @@ export const DEVICE_TOOLS: readonly RouteToolSpec[] = [
       type: 'object',
       properties: {
         id: DEVICE_ID,
-        // The route checks `refresh === '1'`, so a boolean (sent as 'true') would do nothing.
+        // The route reads 1, true or yes as on.
         refresh: { type: 'integer', enum: [0, 1], description: '1 asks the phone now instead of reusing an answer under a minute old.' },
       },
       required: ['id'],

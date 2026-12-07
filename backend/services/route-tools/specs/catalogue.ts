@@ -236,8 +236,8 @@ export const CATALOGUE_TOOLS: readonly RouteToolSpec[] = [
     description:
       'Infer a response schema for a catalogue endpoint from up to 100 captured JSON responses and store it as the ' +
       "endpoint's responseSpec (overwriting any previous one; it is set to null when no JSON response was captured). " +
-      'Caveat: the server pools every captured response with the same method and HOSTNAME, not just this path, so on a ' +
-      'host with many endpoints the schema mixes their fields; treat it as a hint. Returns { endpointId, responseCount, ' +
+      'Only responses to requests that file under this exact endpoint (method, hostname and path pattern, or the ' +
+      'GraphQL operation) are used, newest first. Returns { endpointId, responseCount, ' +
       'spec }, where spec is a tree of { type, required, examples, min, max, properties, items }. Example values that ' +
       `look like secrets are shown as ${MASKED_VALUE}; the tree is cut at ${SPEC_MAX_DEPTH} levels and ` +
       `${SPEC_MAX_PROPERTIES} properties per object.`,

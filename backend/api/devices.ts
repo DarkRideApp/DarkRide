@@ -45,6 +45,8 @@ export function sendWdaFindError(res: any, err: unknown): void {
 export function registerDeviceEndpoints(deviceManager: DeviceManager, db?: AppDatabase, iosDeviceManager?: IosDeviceManager): void {
   // Helper to look up device platform from DB
   function getDevicePlatform(deviceId: string): 'android' | 'ios' {
+    // A connected iPhone counts as iOS even before its devices row is written.
+    if (iosDeviceManager?.isOnline(deviceId)) return 'ios';
     if (!db) return 'android';
     const device = db.select().from(devices).where(eq(devices.id, deviceId)).all()[0];
     return (device?.platform as 'android' | 'ios') ?? 'android';
@@ -513,13 +515,17 @@ export function registerDeviceEndpoints(deviceManager: DeviceManager, db?: AppDa
   registerEndpoint('GET', '/v1/device/dom/:id', async (req, res) => {
     try {
       const deviceId = req.params.id;
+      const format = req.query.format;
+      if (format !== undefined && format !== 'xml' && format !== 'json') {
+        res.status(400).json({ success: false, error: 'format must be xml or json' });
+        return;
+      }
       if (getDevicePlatform(deviceId) === 'ios') {
         if (!iosDeviceManager) {
           res.status(400).json({ success: false, error: 'iOS support not available' });
           return;
         }
         try {
-          const format = req.query.format as string | undefined;
           if (format === 'xml') {
             // Raw XML source (backwards compat)
             const { source } = await iosDeviceManager.wdaDom(deviceId);
@@ -533,6 +539,11 @@ export function registerDeviceEndpoints(deviceManager: DeviceManager, db?: AppDa
           error(`iOS DOM capture failed for ${req.params.id}: ${err.message}`);
           res.status(400).json({ success: false, error: 'iOS DOM capture failed' });
         }
+        return;
+      }
+      // Android has only the uiautomator XML; say so instead of answering XML to a request for JSON.
+      if (format === 'json') {
+        res.status(400).json({ success: false, error: 'format=json is only available for iOS; Android returns the uiautomator XML (format=xml)' });
         return;
       }
       const status = await deviceManager.getDeviceStatus(deviceId);
@@ -576,7 +587,7 @@ export function registerDeviceEndpoints(deviceManager: DeviceManager, db?: AppDa
             throw new Error(lastError);
           }
 
-          res.json({ success: true, data: { deviceId, dom } });
+          res.json({ success: true, data: { deviceId, dom, format: 'xml' } });
           return;
         } catch (err: any) {
           lastError = err.message;
