@@ -16,7 +16,16 @@ import { maskHeaderObject } from './route-tools/specs/header-masking';
 
 /** A field name that looks like it holds a secret. Everything under it is masked too. */
 export const SECRET_KEY =
-  /cred|secret|token|passw|passphrase|pwd|auth|cert|jw[kt]|bearer|cookie|session|signature|api[-_]?key|private[-_]?key|signing[-_]?key|^(keys?|sig|otp|pin|nonce)$/i;
+  /cred|secret|token|passw|passphrase|pwd|auth|cert|jw[kt]|bearer|cookie|session|signature|api[-_]?key|private[-_]?key|signing[-_]?key|code[-_]?verifier|^(keys?|sig|otp|pin|nonce|device[-_]?code)$/i;
+
+/**
+ * A query or form parameter name that holds a secret. Adds `code`, the OAuth
+ * authorization code, which can be traded for tokens. In JSON a `code` field
+ * is usually an error or status code, so it stays readable there.
+ */
+export function isSecretParamName(name: string): boolean {
+  return SECRET_KEY.test(name) || /^code$/i.test(name);
+}
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -106,7 +115,7 @@ function maskText(text: string): string {
     .replace(JSON_PAIR_IN_TEXT, (all, name: string, sep: string, value: string, close: string) =>
       SECRET_KEY.test(name) || looksLikeToken(value) ? `"${name}"${sep}"${MASKED_VALUE}${close}` : all)
     .replace(FORM_PAIR_IN_TEXT, (all, name: string, value: string) =>
-      value && (SECRET_KEY.test(name) || looksLikeToken(value)) ? `${name}=${MASKED_VALUE}` : all);
+      value && (isSecretParamName(name) || looksLikeToken(value)) ? `${name}=${MASKED_VALUE}` : all);
 }
 
 function maskFormBody(body: string): string {
@@ -120,7 +129,7 @@ function maskFormBody(body: string): string {
       try { value = decodeURIComponent(value.replace(/\+/g, ' ')); } catch { /* keep raw */ }
       let decodedName = name;
       try { decodedName = decodeURIComponent(name); } catch { /* keep raw */ }
-      return SECRET_KEY.test(decodedName) || looksLikeToken(value) ? `${name}=${MASKED_VALUE}` : pair;
+      return isSecretParamName(decodedName) || looksLikeToken(value) ? `${name}=${MASKED_VALUE}` : pair;
     })
     .join('&');
 }
@@ -176,7 +185,7 @@ export function maskQuerySamples(paramName: string, samples: unknown): unknown[]
     try { list = JSON.parse(samples); } catch { return []; }
   }
   if (!Array.isArray(list)) return [];
-  const secretName = SECRET_KEY.test(paramName);
+  const secretName = isSecretParamName(paramName);
   return list.map((v) => (secretName || (typeof v === 'string' && looksLikeToken(v)) ? MASKED_VALUE : v));
 }
 
@@ -221,7 +230,7 @@ export function maskCapturedUrl(url: unknown): unknown {
       let value = pair.slice(eq + 1);
       try { name = decodeURIComponent(rawName.replace(/\+/g, ' ')); } catch { /* keep raw */ }
       try { value = decodeURIComponent(value.replace(/\+/g, ' ')); } catch { /* keep raw */ }
-      return SECRET_KEY.test(name) || looksLikeToken(value) ? `${rawName}=${MASKED_VALUE}` : pair;
+      return isSecretParamName(name) || looksLikeToken(value) ? `${rawName}=${MASKED_VALUE}` : pair;
     });
     u.search = `?${pairs.join('&')}`;
   }

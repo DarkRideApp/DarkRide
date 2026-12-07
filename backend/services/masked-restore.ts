@@ -1,5 +1,5 @@
 import { MASKED_VALUE } from './secret-masking';
-import { maskHeaderValue } from './route-tools/specs/header-masking';
+import { URL_HEADER_NAMES, maskHeaderValue } from './route-tools/specs/header-masking';
 import { maskCapturedUrl, maskSampleBody } from './captured-sample-masking';
 
 /**
@@ -95,6 +95,7 @@ export function restoreHeaderValue(name: string, sent: string, originals: readon
   const exact = originals.find((o) => sent === maskHeaderValue(name, o));
   if (exact !== undefined) return exact;
   const lower = name.toLowerCase();
+  if (URL_HEADER_NAMES.has(lower)) return restoreUrl(sent, originals[0]);
   if (lower !== 'cookie' && lower !== 'set-cookie') return sent;
   const real = cookieValues(name, originals[0]);
   return sent.replace(/([^;,=\s]+)=\*{8}(?=;|,|$)/g, (whole, cookie: string) => {

@@ -267,8 +267,15 @@ describe('response, URL and history bodies are masked', () => {
     };
     const out = await runRouteTool(tool('send_proxied_request'), { url: TARGET, proxy: { type: 'direct' } }, MANAGE) as any;
     expect(JSON.parse(out.body)).toEqual({ access_token: '********', refresh_token: '********', user: { name: 'ann' } });
-    expect(out.url).toBe('http://203.0.113.10/cb?code=c0de&state=ok');
-    expect(JSON.stringify(out)).not.toMatch(/at-real|eyJhbGci/);
+    expect(out.url).toBe('http://203.0.113.10/cb?code=********&state=ok');
+    expect(JSON.stringify(out)).not.toMatch(/at-real|eyJhbGci|c0de/);
+  });
+
+  it('masks an OAuth code in a redirect Location header of the response', async () => {
+    svc.response = { ...svc.response, headers: { Location: 'app://cb?code=c0de&state=ok', 'Content-Type': 'text/html' } };
+    const out = await runRouteTool(tool('send_proxied_request'), { url: TARGET, proxy: { type: 'direct' } }, MANAGE) as any;
+    expect(out.headers.Location).toBe('app://cb?code=********&state=ok');
+    expect(out.headers['Content-Type']).toBe('text/html');
   });
 
   it('masks a token-like query value in the final url', async () => {

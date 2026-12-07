@@ -49,3 +49,18 @@ describe('header masking', () => {
     expect(out).not.toContain(secret);
   });
 });
+
+describe('headers that carry a URL', () => {
+  it('masks a code in an absolute or relative Location, and in a Referer', () => {
+    expect(maskHeaderValue('Location', 'https://app.example/cb?code=Sx9kQ2mPz7&state=xyz')).toBe(`https://app.example/cb?code=${M}&state=xyz`);
+    expect(maskHeaderValue('location', '/cb?code=Sx9kQ2mPz7&state=xyz')).toBe(`/cb?code=${M}&state=xyz`);
+    expect(maskHeaderValue('Referer', 'https://app.example/cb?code=Sx9kQ2mPz7')).toBe(`https://app.example/cb?code=${M}`);
+    expect(maskHeaderValue('Content-Location', ['https://a.example/x?access_token=t1'])).toEqual([`https://a.example/x?access_token=${M}`]);
+  });
+
+  it('leaves a URL header with nothing secret exactly as it was', () => {
+    expect(maskHeaderValue('Location', 'https://app.example')).toBe('https://app.example');
+    expect(maskHeaderValue('Referer', '/home?lang=en')).toBe('/home?lang=en');
+    expect(isSecretHeader('Location')).toBe(false);
+  });
+});

@@ -1,4 +1,5 @@
 import { MASKED_VALUE } from '../../secret-masking';
+import { maskCapturedUrl } from '../../captured-sample-masking';
 
 /**
  * Header masking for route-tool results (replay, intercept, saved traffic).
@@ -23,6 +24,19 @@ const SECRET_HEADER_PATTERN = /auth|token|secret|passw|api[-_]?key|session|signa
 
 /** Challenges name a scheme, not a secret; leave them readable. */
 const NOT_SECRET_HEADER_NAMES = new Set(['www-authenticate', 'proxy-authenticate']);
+
+/**
+ * Headers whose value is a URL. They are not secret, but a URL can carry one,
+ * such as an OAuth code in a redirect's Location, so their query values are
+ * masked as a captured URL's are.
+ */
+export const URL_HEADER_NAMES = new Set(['location', 'content-location', 'referer']);
+
+/** A URL header value with its secrets masked; returned exactly as it was when nothing is secret. */
+function maskUrlHeader(value: string): string {
+  const masked = String(maskCapturedUrl(value));
+  return masked.includes(MASKED_VALUE) ? masked : value;
+}
 
 const AUTH_SCHEME = /^(Bearer|Basic|Digest|Token|Negotiate|NTLM|AWS4-HMAC-SHA256|HMAC)\s+\S/i;
 
@@ -71,6 +85,11 @@ function maskOne(name: string, value: string): string {
 
 /** Mask one header value (a string or an array of strings); non-secret headers pass through. */
 export function maskHeaderValue(name: string, value: unknown): unknown {
+  if (URL_HEADER_NAMES.has(name.toLowerCase())) {
+    if (typeof value === 'string') return maskUrlHeader(value);
+    if (Array.isArray(value)) return value.map((v) => (typeof v === 'string' ? maskUrlHeader(v) : v));
+    return value;
+  }
   if (!isSecretHeader(name)) return value;
   if (value === null || value === undefined) return value;
   if (Array.isArray(value)) return value.map((v) => (typeof v === 'string' ? maskOne(name, v) : MASKED_VALUE));

@@ -131,6 +131,13 @@ describe('headers', () => {
     expect(restoreHeaders({ 'X-Api-Key': MASKED_VALUE }, [['x-api-key', 'k1']], '')).toEqual({ 'X-Api-Key': 'k1' });
     expect(() => restoreHeaders({ 'X-Token': MASKED_VALUE }, '{}', 'hint')).toThrow(/header X-Token .*hint/);
   });
+
+  it('restores a code in an edited Referer by query position', () => {
+    const original = 'https://app.example/cb?code=Sx9kQ2mPz7&state=xyz';
+    expect(restoreHeaderValue('Referer', `https://app.example/cb?code=${MASKED_VALUE}&state=other`, [original]))
+      .toBe('https://app.example/cb?code=Sx9kQ2mPz7&state=other');
+    expect(restoreHeaders({ referer: `https://app.example/cb?code=${MASKED_VALUE}&state=xyz` }, { Referer: original }, '')).toEqual({ referer: original });
+  });
 });
 
 describe('countPlaceholders', () => {
