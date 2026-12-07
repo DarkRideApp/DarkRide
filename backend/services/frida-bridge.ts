@@ -16,6 +16,14 @@ const { log, error: logError } = createLoggers('frida-bridge');
  * port, so this fetch is a legitimate process-to-process RPC — not a
  * loopback into the host's Express stack.
  */
+/** The bridge answered, and the Frida call itself failed (as opposed to the bridge being unreachable). */
+export class FridaRpcError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'FridaRpcError';
+  }
+}
+
 export async function callFridaBridge(
   bridgeManager: PythonBridgeManager,
   deviceId: string,
@@ -32,7 +40,7 @@ export async function callFridaBridge(
   const result = (await response.json()) as any;
   if (result.error) {
     logError(`${method} failed on ${deviceId}: ${result.error.message}`);
-    throw new Error(result.error.message);
+    throw new FridaRpcError(result.error.message);
   }
   return result.result;
 }

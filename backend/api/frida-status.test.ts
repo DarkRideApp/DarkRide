@@ -7,9 +7,10 @@ import { createTestDb } from '../test-utils/create-test-db';
 
 vi.mock('../logs', () => ({ createLoggers: () => ({ log: vi.fn(), error: vi.fn(), warn: vi.fn() }) }));
 
-function appWith(getBridge: (id: string) => Promise<{ port: number }>) {
+function appWith(getBridge: (id: string) => Promise<{ port: number }>, online?: (id: string) => boolean) {
   clearEndpoints();
-  registerFridaEndpoints(createTestDb() as any, null as any, { getBridge } as any);
+  const deviceManager = online ? ({ isOnline: online } as any) : undefined;
+  registerFridaEndpoints(createTestDb() as any, null as any, { getBridge } as any, deviceManager);
   const app = express();
   app.use(express.json());
   app.use(getApiRouter());
@@ -47,6 +48,25 @@ describe('GET /v1/frida/status/:deviceId', () => {
     expect(res.body.data.status).toBe('unavailable');
     expect(res.body.data.error).toContain('crashed recently');
     expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it('is unavailable for an offline device, without starting its bridge', async () => {
+    const getBridge = vi.fn(async () => ({ port: 1 }));
+    const res = await request(appWith(getBridge, () => false)).get('/v1/frida/status/gone');
+    expect(res.body.data).toEqual({ status: 'unavailable', error: 'Device is not online' });
+    expect(getBridge).not.toHaveBeenCalled();
+  });
+
+  it('is unavailable, not stopped, when the bridge process does not answer', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => { throw new TypeError('fetch failed'); }));
+    const res = await request(appWith(async () => ({ port: 1 }), () => true)).get('/v1/frida/status/pixel');
+    expect(res.body.data).toEqual({ status: 'unavailable', error: 'fetch failed' });
+  });
+
+  it('asks Frida when the device is online', async () => {
+    rpcAnswers({ result: [] });
+    const res = await request(appWith(async () => ({ port: 1 }), () => true)).get('/v1/frida/status/pixel');
+    expect(res.body.data).toEqual({ status: 'running', appCount: 0 });
   });
 
   it('cuts a long error short', async () => {

@@ -12,7 +12,7 @@ import type { DeviceManager } from '../services/device-manager';
 import type { GadgetInjector } from '../services/gadget-injector';
 import { createLoggers } from '../logs';
 import { CATEGORY_LABELS, seedFridaScriptLibrary } from '../services/frida-script-library';
-import { callFridaBridge as callFridaBridgeShared } from '../services/frida-bridge';
+import { FridaRpcError, callFridaBridge as callFridaBridgeShared } from '../services/frida-bridge';
 import { fridaServerNeedsRepush } from './frida-version';
 
 const execFileAsync = promisify(execFile);
@@ -160,21 +160,22 @@ export function registerFridaEndpoints(db: AppDatabase, releaseManager: FridaRel
   const callFridaBridge = (deviceId: string, method: string, params: Record<string, any> = {}) =>
     callFridaBridgeShared(bridgeManager, deviceId, method, params);
 
-  // status: 'running' (Frida answered), 'stopped' (the device bridge is up but Frida did not answer),
-  // or 'unavailable' (the device bridge could not be started or reached, so Frida was never asked).
+  // status: 'running' (Frida answered), 'stopped' (the device bridge answered but the Frida call
+  // failed), or 'unavailable' (the device is offline, or its bridge could not be started or reached,
+  // so Frida was never asked).
   registerEndpoint('GET', '/v1/frida/status/:deviceId', async (req, res) => {
     const deviceId = req.params.deviceId;
-    try {
-      await bridgeManager.getBridge(deviceId);
-    } catch (err: any) {
-      res.json({ success: true, data: { status: 'unavailable', error: shortError(err) } });
+    // The bridge starts whether or not the device is there, so check the device first.
+    if (deviceManager && !deviceManager.isOnline(deviceId)) {
+      res.json({ success: true, data: { status: 'unavailable', error: 'Device is not online' } });
       return;
     }
     try {
       const apps = await callFridaBridge(deviceId, 'frida_list_apps', {});
       res.json({ success: true, data: { status: 'running', appCount: Array.isArray(apps) ? apps.length : 0 } });
     } catch (err: any) {
-      res.json({ success: true, data: { status: 'stopped', error: shortError(err) } });
+      const status = err instanceof FridaRpcError ? 'stopped' : 'unavailable';
+      res.json({ success: true, data: { status, error: shortError(err) } });
     }
   }, { requires: ['core.frida:read'] });
 

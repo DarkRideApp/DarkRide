@@ -271,9 +271,9 @@ export const TRAFFIC_TOOLS: readonly RouteToolSpec[] = [
     description:
       'Check whether the Frida server on a device answers. deviceId comes from list_devices. It asks the device ' +
       'for its app list through Frida: { status: "running", appCount } means Frida is reachable and ready for ' +
-      'run_frida_script; { status: "stopped", error } means the device bridge is up but Frida did not answer ' +
-      '(not started, or crashed); { status: "unavailable", error } means the device bridge could not be started ' +
-      'or reached (unknown or offline device, bridge failure), so Frida was not asked. error says why. It does ' +
+      'run_frida_script; { status: "stopped", error } means the device bridge answered but the Frida call failed ' +
+      '(frida-server not started, or crashed); { status: "unavailable", error } means the device is offline or its ' +
+      'bridge could not be started or reached, so Frida was not asked. error says why. It does ' +
       'not say whether a script is currently attached; use get_frida_messages for script output. The first call ' +
       'for a device may take several seconds while its bridge starts.',
     method: 'GET',

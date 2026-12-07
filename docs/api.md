@@ -197,7 +197,7 @@ A script can call only the methods in the automation API reference (`shared/type
 
 | Method | Path | Description |
 |--------|------|-------------|
-| GET | /v1/frida/status/:deviceId | Frida server status: `running` (with `appCount`), `stopped` (bridge up, Frida not answering) or `unavailable` (bridge not reachable), with `error` |
+| GET | /v1/frida/status/:deviceId | Frida server status: `running` (with `appCount`), `stopped` (bridge answered, Frida call failed) or `unavailable` (device offline or bridge not reachable), with `error` |
 | POST | /v1/frida/start/:deviceId | Start frida-server on device |
 | POST | /v1/frida/stop/:deviceId | Stop frida-server |
 | POST | /v1/frida/spawn/:deviceId | Spawn/attach to app with script |
