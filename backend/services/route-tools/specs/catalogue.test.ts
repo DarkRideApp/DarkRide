@@ -398,18 +398,18 @@ describe('list_api_endpoint_sessions', () => {
   });
 });
 
-describe('nonexistent group ids (no route checks the group exists)', () => {
-  it('fail with the foreign key error when foreign keys are on, as in production', async () => {
-    db.$client.pragma('foreign_keys = ON');
+describe('nonexistent group ids', () => {
+  it.each(['ON', 'OFF'])('answer 404 Group not found, with foreign keys %s, and change nothing', async (fk) => {
+    db.$client.pragma(`foreign_keys = ${fk}`);
     const e = addEndpoint('api.example.com', '/a');
     await expect(
       runRouteTool(tool('add_api_group_pattern'), { id: 999, pattern: 'x.example.com' }, MANAGE),
-    ).rejects.toThrow(/500 FOREIGN KEY/);
+    ).rejects.toThrow(/404 Group not found/);
     await expect(
       runRouteTool(tool('assign_hostname_to_api_group'), { id: 999, hostname: 'api.example.com' }, MANAGE),
-    ).rejects.toThrow(/500 FOREIGN KEY/);
+    ).rejects.toThrow(/404 Group not found/);
     await expect(runRouteTool(tool('set_api_endpoint_group'), { id: e, groupId: 999 }, MANAGE)).rejects.toThrow(
-      /500 FOREIGN KEY/,
+      /404 Group not found/,
     );
     expect(endpointRow(e).groupId).toBeNull();
   });

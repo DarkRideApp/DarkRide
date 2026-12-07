@@ -281,4 +281,79 @@ describe('API Catalogue Endpoints', () => {
       expect(res.status).toBe(400);
     });
   });
+  describe('input checks', () => {
+    it('refuses a group name that is only spaces, on create and update', async () => {
+      const created = await request(app).post('/v1/api-catalogue/groups').send({ name: '   ' });
+      expect(created.status).toBe(400);
+      expect((await request(app).get('/v1/api-catalogue/groups')).body.data).toHaveLength(0);
+
+      await request(app).post('/v1/api-catalogue/groups').send({ name: 'Real' });
+      const updated = await request(app).put('/v1/api-catalogue/groups/1').send({ name: '  ' });
+      expect(updated.status).toBe(400);
+      expect((await request(app).get('/v1/api-catalogue/groups')).body.data[0].name).toBe('Real');
+    });
+
+    it('trims a group name on update', async () => {
+      await request(app).post('/v1/api-catalogue/groups').send({ name: 'Old' });
+      await request(app).put('/v1/api-catalogue/groups/1').send({ name: '  New  ' });
+      expect((await request(app).get('/v1/api-catalogue/groups')).body.data[0].name).toBe('New');
+    });
+
+    it('answers an update with no fields with 400, not 404', async () => {
+      await request(app).post('/v1/api-catalogue/groups').send({ name: 'G' });
+      const res = await request(app).put('/v1/api-catalogue/groups/1').send({});
+      expect(res.status).toBe(400);
+      expect(res.body.error).toContain('Nothing to update');
+    });
+
+    it('still answers 404 for an update to a group that does not exist', async () => {
+      const res = await request(app).put('/v1/api-catalogue/groups/99').send({ name: 'X' });
+      expect(res.status).toBe(404);
+    });
+
+    it('answers 404 when an endpoint is assigned to a group that does not exist', async () => {
+      seedEndpoint(db, 'GET', 'api.example.com', '/a');
+      const res = await request(app).patch('/v1/api-catalogue/endpoints/1').send({ groupId: 99 });
+      expect(res.status).toBe(404);
+      expect(res.body.error).toBe('Group not found');
+      expect((await request(app).get('/v1/api-catalogue/endpoints/1')).body.data.groupId).toBeNull();
+    });
+
+    it('refuses a groupId that is not a positive integer', async () => {
+      seedEndpoint(db, 'GET', 'api.example.com', '/a');
+      for (const groupId of ['abc', -1, 1.5, { id: 1 }]) {
+        const res = await request(app).patch('/v1/api-catalogue/endpoints/1').send({ groupId });
+        expect(res.status).toBe(400);
+      }
+    });
+
+    it('still ungroups an endpoint with groupId null or no groupId', async () => {
+      await request(app).post('/v1/api-catalogue/groups').send({ name: 'G' });
+      seedEndpoint(db, 'GET', 'api.example.com', '/a');
+      for (const body of [{ groupId: null }, {}]) {
+        await request(app).patch('/v1/api-catalogue/endpoints/1').send({ groupId: 1 });
+        const res = await request(app).patch('/v1/api-catalogue/endpoints/1').send(body);
+        expect(res.status).toBe(200);
+        expect((await request(app).get('/v1/api-catalogue/endpoints/1')).body.data.groupId).toBeNull();
+      }
+    });
+
+    it.each([
+      ['assign-hostname', { hostname: 'api.example.com' }],
+      ['patterns', { pattern: 'api.example.com' }],
+      ['apply-patterns', {}],
+    ])('answers 404 for POST groups/:id/%s on a missing group', async (route, body) => {
+      seedEndpoint(db, 'GET', 'api.example.com', '/a');
+      const res = await request(app).post(`/v1/api-catalogue/groups/99/${route}`).send(body);
+      expect(res.status).toBe(404);
+      expect(res.body.error).toBe('Group not found');
+      expect((await request(app).get('/v1/api-catalogue/endpoints/1')).body.data.groupId).toBeNull();
+    });
+
+    it('refuses a pattern that is only spaces', async () => {
+      await request(app).post('/v1/api-catalogue/groups').send({ name: 'G' });
+      const res = await request(app).post('/v1/api-catalogue/groups/1/patterns').send({ pattern: '   ' });
+      expect(res.status).toBe(400);
+    });
+  });
 });

@@ -3,7 +3,7 @@ import { eq } from 'drizzle-orm';
 import * as schema from '../db/schema';
 import { createTestDb } from '../test-utils/create-test-db';
 import type { AppDatabase } from '../db/index';
-import { IosDeviceManager, toSyslogEntry, pickWdaBundleId } from './ios-device-manager';
+import { CRASH_LIST_LIMIT, IosDeviceManager, toSyslogEntry, pickWdaBundleId } from './ios-device-manager';
 import type { GoIosClient, ManagedProcess, IosOsTraceEntry } from './ios/go-ios-client';
 import type { IosTunnelSupervisor } from './ios/ios-tunnel-supervisor';
 import type { WdaClient } from './ios/wda-client';
@@ -1068,15 +1068,49 @@ describe('IosDeviceManager', () => {
   describe('crash logs and processes', () => {
     it('lists crash reports with their file names', async () => {
       client.listCrashReports.mockResolvedValue(['Maps-2026.ips', 'Retired/old.ips']);
-      expect(await mgr.listCrashLogs(UDID)).toEqual([
-        { filename: 'Maps-2026.ips', path: 'Maps-2026.ips' },
-        { filename: 'old.ips', path: 'Retired/old.ips' },
+      expect(await mgr.listCrashLogs(UDID)).toEqual({
+        items: [
+          { filename: 'Maps-2026.ips', path: 'Maps-2026.ips' },
+          { filename: 'old.ips', path: 'Retired/old.ips' },
+        ],
+        total: 2,
+      });
+    });
+
+    it('sorts newest first by the date in the name, undated names last, before the cap', async () => {
+      // The device order puts the newest report last, past the 50 cap.
+      const old = Array.from({ length: 60 }, (_, i) => `Old-2025-01-01-${String(100000 + i)}.ips`);
+      client.listCrashReports.mockResolvedValue([
+        'JetsamEvent.ips',
+        ...old,
+        'Retired/ExampleApp-2026-12-01-101010.000.ips',
+        'ExampleApp-2026-11-30-090000.ips',
       ]);
+      const { items, total } = await mgr.listCrashLogs(UDID);
+      expect(total).toBe(63);
+      expect(items).toHaveLength(CRASH_LIST_LIMIT);
+      expect(items[0].path).toBe('Retired/ExampleApp-2026-12-01-101010.000.ips');
+      expect(items[1].path).toBe('ExampleApp-2026-11-30-090000.ips');
+      expect(items[2].path).toBe('Old-2025-01-01-100059.ips');
+      expect(items.map((c) => c.path)).not.toContain('JetsamEvent.ips');
+    });
+
+    it('filters by contains before the cap, case-insensitive, and counts matches in total', async () => {
+      client.listCrashReports.mockResolvedValue([
+        ...Array.from({ length: 80 }, (_, i) => `Other-2026-01-01-${String(100000 + i)}.ips`),
+        'ExampleApp-2025-06-01-101010.ips',
+      ]);
+      expect(await mgr.listCrashLogs(UDID, { contains: 'exampleapp' })).toEqual({
+        items: [{ filename: 'ExampleApp-2025-06-01-101010.ips', path: 'ExampleApp-2025-06-01-101010.ips' }],
+        total: 1,
+      });
     });
 
     it('caps the crash list at 50 like the old bridge did', async () => {
       client.listCrashReports.mockResolvedValue(Array.from({ length: 80 }, (_, i) => `c${i}.ips`));
-      expect(await mgr.listCrashLogs(UDID)).toHaveLength(50);
+      const { items, total } = await mgr.listCrashLogs(UDID);
+      expect(items).toHaveLength(50);
+      expect(total).toBe(80);
     });
 
     it('reads a crash report', async () => {

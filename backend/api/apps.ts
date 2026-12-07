@@ -1597,10 +1597,15 @@ export function registerAppEndpoints(
 
   // POST /v1/apps/install/:deviceId — Install an APK version onto a device
   registerEndpoint('POST', '/v1/apps/install/:deviceId', async (req, res) => {
-    const { apkVersionId } = req.body;
+    const apkVersionId = req.body?.apkVersionId;
     const deviceId = req.params.deviceId;
-    if (!apkVersionId) {
-      res.status(400).json({ success: false, error: 'apkVersionId is required' });
+    if (!Number.isInteger(apkVersionId) || apkVersionId <= 0) {
+      res.status(400).json({ success: false, error: 'apkVersionId must be a positive integer' });
+      return;
+    }
+    // Checked before any cloud download, so an offline device fails fast.
+    if (!deviceManager.isOnline(deviceId)) {
+      res.status(400).json({ success: false, error: 'Device is not online' });
       return;
     }
     const version = db.select().from(apkVersions).where(eq(apkVersions.id, apkVersionId)).all()[0];

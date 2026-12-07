@@ -26,6 +26,9 @@ export interface TrafficFilterRule {
 let nextRuleId = 1;
 const filterRules: TrafficFilterRule[] = [];
 
+/** Most WebSocket frames one ws-messages request returns (the UI asks for 500). */
+export const WS_MESSAGES_MAX_LIMIT = 1000;
+
 export function getFilterRules(): TrafficFilterRule[] {
   return filterRules;
 }
@@ -911,8 +914,11 @@ export function registerTrafficEndpoints(db: AppDatabase, hookRegistry?: Traffic
       return;
     }
 
-    const limit = parseInt(req.query.limit as string, 10) || 50;
-    const offset = parseInt(req.query.offset as string, 10) || 0;
+    // SQLite reads LIMIT -1 as "no limit", so both values are clamped.
+    const rawLimit = parseInt(req.query.limit as string, 10);
+    const rawOffset = parseInt(req.query.offset as string, 10);
+    const limit = Number.isFinite(rawLimit) ? Math.min(WS_MESSAGES_MAX_LIMIT, Math.max(1, rawLimit)) : 50;
+    const offset = Number.isFinite(rawOffset) ? Math.max(0, rawOffset) : 0;
     const directionFilter = req.query.direction as string | undefined;
 
     const conditions: any[] = [eq(websocketMessages.trafficId, trafficId)];
@@ -933,6 +939,7 @@ export function registerTrafficEndpoints(db: AppDatabase, hookRegistry?: Traffic
       .all();
 
     res.json({
+      success: true,
       data: {
         items: results,
         total,

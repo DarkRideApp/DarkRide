@@ -305,9 +305,9 @@ export const APK_TOOLS: readonly RouteToolSpec[] = [
     description:
       'Start (or re-run) the diff of an APK version against the most recent earlier version of the same app that ' +
       'has a completed analysis; both versions need completed analyses (trigger_apk_analysis). Returns ' +
-      '{ started, reason }: started is false with a reason when a diff is already running or no earlier analysed ' +
-      'version exists. It does NOT return the reportId: call get_apk_diff_report(versionId) to get it and to watch ' +
-      'status go from in_progress to completed. If the host has diff AI summaries switched on, an AI summary then ' +
+      '{ started, reason, reportId, compareVersionId }: started is false with a reason when a diff is already ' +
+      'running (reportId then names that run) or no earlier analysed version exists (no reportId). Watch status ' +
+      'go from in_progress to completed with get_apk_diff_report(versionId). If the host has diff AI summaries switched on, an AI summary then ' +
       "runs on the host's configured AI provider, but only for a caller that may start AI runs (core.admin:*); " +
       'for any other caller the result carries aiSummarySkipped and only the structural diff runs.',
     method: 'POST',
@@ -325,10 +325,14 @@ export const APK_TOOLS: readonly RouteToolSpec[] = [
       return {
         started,
         ...(d.reason ? { reason: d.reason } : {}),
+        ...(typeof d.reportId === 'number' ? { reportId: d.reportId } : {}),
+        ...(typeof d.compareVersionId === 'number' ? { compareVersionId: d.compareVersionId } : {}),
         ...(d.aiSummarySkipped ? { aiSummarySkipped: d.aiSummarySkipped } : {}),
         next: started
-          ? 'Call get_apk_diff_report with this versionId for the reportId and status.'
-          : 'Nothing was started.',
+          ? 'Call get_apk_diff_report with this versionId to watch status.'
+          : typeof d.reportId === 'number'
+            ? 'A diff is already running: call get_apk_diff_report with this versionId to watch it.'
+            : 'Nothing was started.',
       };
     },
     mutates: true,

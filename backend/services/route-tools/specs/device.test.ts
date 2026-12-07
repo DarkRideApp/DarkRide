@@ -1,3 +1,4 @@
+import { WdaError } from '../../ios/wda-client';
 import { describe, it, expect, beforeEach } from 'vitest';
 import { clearEndpoints } from '../../../api/api-service';
 import { registerDeviceEndpoints } from '../../../api/devices';
@@ -95,7 +96,12 @@ function fakeIos() {
       return { elementId: 'E1', bounds: [20, 300, 370, 344], text: 'Continue', className: 'XCUIElementTypeButton', enabled: true, clickable: true };
     },
     async wdaFindElements(id: string, selector: unknown) { rec('wdaFindElements', id, selector); return this.elements; },
-    async listCrashLogs(id: string) { rec('listCrashLogs', id); return this.crashes; },
+    async listCrashLogs(id: string, opts: { contains?: string } = {}) {
+      rec('listCrashLogs', id, opts);
+      const needle = opts.contains?.toLowerCase();
+      const items = needle ? this.crashes.filter((c) => c.path.toLowerCase().includes(needle)) : this.crashes;
+      return { items, total: items.length };
+    },
     async getCrashLog(id: string, p: string) { rec('getCrashLog', id, p); return { content: this.crashContent }; },
     async listProcesses(id: string) {
       rec('listProcesses', id);
@@ -323,6 +329,21 @@ describe('find_ios_element / find_ios_elements', () => {
     ).rejects.toThrow(/400 .*only available for iOS/);
   });
 
+  it.each([
+    ['no match', new WdaError('WebDriverAgent POST /session/s/element failed: unable to find', 'wda', 404, 'no such element'), /404 Element not found/],
+    ['WDA not running', new WdaError('WebDriverAgent is not running for this device. Launch it first.', 'unreachable'), /503 WebDriverAgent is not running/],
+    ['a selector WDA rejects', new WdaError('WebDriverAgent POST /session/s/element failed: bad xpath', 'wda', 400, 'invalid selector'), /400 .*bad xpath/],
+    ['another WDA error', new WdaError('WebDriverAgent POST /session/s/element failed: session gone', 'wda', 500, 'unknown error'), /502 .*session gone/],
+    ['a non-WDA error', new Error('boom'), /500 boom/],
+  ])('reports %s with its own status and message', async (_label, err, expected) => {
+    ios.wdaFindElement = async () => { throw err; };
+    ios.wdaFindElements = async () => { throw err; };
+    await expect(runRouteTool(tool('find_ios_element'), { id: IPHONE, selector: { text: 'x' } }, READ)).rejects.toThrow(expected);
+    if (!String(expected).includes('Element not found')) {
+      await expect(runRouteTool(tool('find_ios_elements'), { id: IPHONE, selector: { text: 'x' } }, READ)).rejects.toThrow(expected);
+    }
+  });
+
   it('caps the element list', async () => {
     ios.elements = Array.from({ length: 120 }, (_, i) => ({ elementId: `E${i}`, bounds: [0, 0, 1, 1], text: `t${i}`, className: 'XCUIElementTypeCell' }));
     const spec = tool('find_ios_elements');
@@ -356,7 +377,8 @@ describe('list_ios_crash_reports', () => {
     const all = (await runRouteTool(tool('list_ios_crash_reports'), { id: IPHONE }, READ)) as any;
     expect(all).toEqual({ total: 2, shown: 2, crashes: ios.crashes });
     const some = (await runRouteTool(tool('list_ios_crash_reports'), { id: IPHONE, contains: 'exampleapp' }, READ)) as any;
-    expect(some.total).toBe(2);
+    expect(ios.calls.at(-1)).toEqual({ method: 'listCrashLogs', args: [IPHONE, { contains: 'exampleapp' }] });
+    expect(some.total).toBe(1);
     expect(some.crashes.map((c: any) => c.filename)).toEqual(['ExampleApp-2026-12-01-101010.ips']);
   });
 });

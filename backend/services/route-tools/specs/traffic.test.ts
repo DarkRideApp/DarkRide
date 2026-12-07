@@ -159,11 +159,34 @@ describe('traffic route tools: saved traffic', () => {
       const out = (await runRouteTool(tool('list_saved_traffic'), { url: 'api.example.com', limit: 2 }, READ)) as any;
       expect(out.total).toBe(5);
       expect(out.returned).toBe(2);
-      expect(out.dropped).toBe(3);
+      expect(out.nextOffset).toBe(2);
       expect(out.items.map((i: any) => i.url)).toEqual([
         'https://api.example.com/v1/items/4',
         'https://api.example.com/v1/items/3',
       ]);
+    });
+
+    it('pages with offset and ends with nextOffset null', async () => {
+      for (let i = 0; i < 5; i++) {
+        seedSaved(db, { url: `https://api.example.com/v1/items/${i}`, savedAt: new Date(1_700_000_000_000 + i * 1000) });
+      }
+      const second = (await runRouteTool(tool('list_saved_traffic'), { limit: 2, offset: 2 }, READ)) as any;
+      expect(second.items.map((i: any) => i.url)).toEqual([
+        'https://api.example.com/v1/items/2',
+        'https://api.example.com/v1/items/1',
+      ]);
+      expect(second.nextOffset).toBe(4);
+      const last = (await runRouteTool(tool('list_saved_traffic'), { limit: 2, offset: 4 }, READ)) as any;
+      expect(last.returned).toBe(1);
+      expect(last.nextOffset).toBeNull();
+    });
+
+    it('filters by deviceId', async () => {
+      seedSaved(db, { deviceId: 'pixel-a' });
+      seedSaved(db, { deviceId: 'pixel-b' });
+      const out = (await runRouteTool(tool('list_saved_traffic'), { deviceId: 'pixel-b' }, READ)) as any;
+      expect(out.total).toBe(1);
+      expect(out.items[0].deviceId).toBe('pixel-b');
     });
 
     it('caps body previews and says how much was cut', async () => {
@@ -188,7 +211,7 @@ describe('traffic route tools: saved traffic', () => {
       expect(out.items.length).toBeGreaterThan(0);
       expect(out.items.length).toBeLessThanOrEqual(SAVED_LIST_MAX_LIMIT);
       expect(out.total).toBe(SAVED_LIST_MAX_LIMIT + 10);
-      expect(out.dropped).toBe(out.total - out.returned);
+      expect(out.nextOffset).toBe(out.returned);
       expect(JSON.stringify(out).length).toBeLessThan(60_000);
       expectNoSecrets(out);
     });
@@ -312,11 +335,11 @@ describe('traffic route tools: get_frida_status', () => {
     expect(body.method).toBe('frida_list_apps');
   });
 
-  it('reports stopped when the bridge cannot be reached', async () => {
+  it('reports unavailable, with the reason, when the bridge cannot be reached', async () => {
     const bridgeManager = { getBridge: vi.fn().mockRejectedValue(new Error('device offline')) };
     registerFridaEndpoints(db as any, null as any, bridgeManager as any);
     const out = await runRouteTool(tool('get_frida_status'), { deviceId: 'DEV001' }, FRIDA_READ);
-    expect(out).toEqual({ status: 'stopped' });
+    expect(out).toEqual({ status: 'unavailable', error: 'device offline' });
     expect(bridgeManager.getBridge).toHaveBeenCalledWith('DEV001');
   });
 

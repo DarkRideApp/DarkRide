@@ -46,7 +46,7 @@ Every proxy route needs `core.proxies:manage`. Each route that returns a proxy (
 | POST | /v1/traffic/ws-start | Open WebSocket connection entry |
 | POST | /v1/traffic/ws-message | Record a WebSocket frame |
 | POST | /v1/traffic/ws-end | Close WebSocket connection |
-| GET | /v1/traffic/ws-messages/:trafficId | List WebSocket frames for a connection |
+| GET | /v1/traffic/ws-messages/:trafficId | List WebSocket frames for a connection, oldest first (`limit` 1-1000, default 50; `offset`; `direction`) |
 
 `GET /v1/traffic/list` query parameters. All filters run in SQL and combine with AND; `total` counts every matching row.
 
@@ -69,10 +69,12 @@ Classification comes from `shared/lib/traffic-classify.ts`, the same code the Tr
 
 ### Saved Traffic
 
+Saved traffic keeps one entry per method, URL and device; saving the same request again from the same device replaces it.
+
 | Method | Path | Description |
 |--------|------|-------------|
-| GET | /v1/traffic/saved | List or search saved traffic (?url=pattern) |
-| GET | /v1/traffic/saved/latest | Get most recent match (?url=pattern required) |
+| GET | /v1/traffic/saved | List or search saved traffic, newest first (`url` pattern, `deviceId`, `limit` default 200 max 1000, `offset`); the answer carries `total` |
+| GET | /v1/traffic/saved/latest | Get most recent match (`url` pattern required, optional `deviceId`) |
 | DELETE | /v1/traffic/saved/:id | Delete saved entry |
 | DELETE | /v1/traffic/saved | Delete all saved traffic |
 
@@ -167,7 +169,7 @@ A script can call only the methods in the automation API reference (`shared/type
 | GET | /v1/apps/tracked | List tracked apps with latest version |
 | GET | /v1/apps/versions/:trackedAppId | List APK versions for tracked app |
 | GET | /v1/apps/download/:versionId | Download APK file |
-| POST | /v1/apps/install/:deviceId | Install APK version onto device |
+| POST | /v1/apps/install/:deviceId | Install APK version onto device (`apkVersionId` positive integer; device must be online) |
 | POST | /v1/apps/trigger-scan | Trigger APK version scan |
 
 ## Frida
@@ -195,7 +197,7 @@ A script can call only the methods in the automation API reference (`shared/type
 
 | Method | Path | Description |
 |--------|------|-------------|
-| GET | /v1/frida/status/:deviceId | Frida server status |
+| GET | /v1/frida/status/:deviceId | Frida server status: `running` (with `appCount`), `stopped` (bridge answered, Frida call failed) or `unavailable` (device offline or bridge not reachable), with `error` |
 | POST | /v1/frida/start/:deviceId | Start frida-server on device |
 | POST | /v1/frida/stop/:deviceId | Stop frida-server |
 | POST | /v1/frida/spawn/:deviceId | Spawn/attach to app with script |

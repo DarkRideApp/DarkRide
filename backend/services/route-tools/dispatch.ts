@@ -46,6 +46,8 @@ export interface RouteToolSpec {
   bodyFrom?: (args: Record<string, unknown>) => unknown;
   /** Fixed query values the route needs, e.g. `{ async: 'true' }`. */
   fixedQuery?: Record<string, string>;
+  /** Query values computed from the input (e.g. a clamped limit). Applied after `query`, before `fixedQuery`. */
+  queryFrom?: (args: Record<string, unknown>) => Record<string, string>;
   /** True when the route changes state or acts on the outside world. */
   mutates: boolean;
   /** Ask the user before running. Defaults to `mutates`. */
@@ -60,8 +62,11 @@ export interface RouteToolSpec {
   onTimeout?: string;
   /** Longest result returned, in characters. Default 60,000. */
   maxChars?: number;
-  /** Trim or mask the route's `data` (or whole body) before it is returned. */
-  shape?: (data: unknown, args: Record<string, unknown>) => unknown;
+  /**
+   * Trim or mask the route's `data` (or whole body) before it is returned.
+   * `body` is the whole response, for fields a route sends beside `data` (e.g. `total`).
+   */
+  shape?: (data: unknown, args: Record<string, unknown>, body?: unknown) => unknown;
 }
 
 export const ROUTE_TOOL_DEFAULT_TIMEOUT_MS = 30_000;
@@ -139,7 +144,7 @@ export async function runRouteTool(
     path = path.replace(`:${name}`, encodeURIComponent(value));
   }
 
-  const query = { ...normaliseQuery(pick(args, spec.query)), ...(spec.fixedQuery ?? {}) };
+  const query = { ...normaliseQuery(pick(args, spec.query)), ...(spec.queryFrom?.(args) ?? {}), ...(spec.fixedQuery ?? {}) };
 
   const endpoint = getRegisteredEndpoints().find((e) => e.method === spec.method && e.path === spec.route);
   if (!endpoint) {
@@ -175,7 +180,7 @@ export async function runRouteTool(
   if (outcome.status >= 400) throw new Error(`${spec.name}: ${outcome.status} ${errorText(outcome.data)}`);
 
   let data = unwrap(outcome.data);
-  if (spec.shape) data = spec.shape(data, args);
+  if (spec.shape) data = spec.shape(data, args, outcome.data);
   const shaped = shapeBody(data, spec.maxChars ?? ROUTE_TOOL_DEFAULT_MAX_CHARS);
   return shaped.truncated ? { data: shaped.body, truncated: true, totalChars: shaped.totalChars } : shaped.body;
 }

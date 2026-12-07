@@ -1,5 +1,5 @@
 import { RE2JS } from 're2js';
-import { eq, and } from 'drizzle-orm';
+import { eq, and, desc, inArray, isNull, sql, type SQL } from 'drizzle-orm';
 import { savedTraffic } from '../db/schema';
 import type { AppDatabase } from '../db/index';
 import { createLoggers } from '../logs';
@@ -17,10 +17,41 @@ export interface SavedTrafficEntry {
   deviceId?: string | null;
 }
 
+export type SavedTrafficRow = typeof savedTraffic.$inferSelect;
+
+export const SAVED_TRAFFIC_DEFAULT_LIMIT = 200;
+export const SAVED_TRAFFIC_MAX_LIMIT = 1000;
+
+export interface SavedTrafficQuery {
+  /** Most rows to return; clamped to 1..SAVED_TRAFFIC_MAX_LIMIT. */
+  limit?: number;
+  /** Rows to skip, newest first. */
+  offset?: number;
+  /** Only rows saved from this device. */
+  deviceId?: string;
+}
+
+export interface SavedTrafficPage {
+  items: SavedTrafficRow[];
+  /** Rows matching the filter, before limit and offset. */
+  total: number;
+  limit: number;
+  offset: number;
+}
+
+function pageBounds(q: SavedTrafficQuery): { limit: number; offset: number } {
+  const limit = Number.isFinite(q.limit) ? Math.min(SAVED_TRAFFIC_MAX_LIMIT, Math.max(1, Math.trunc(q.limit!))) : SAVED_TRAFFIC_DEFAULT_LIMIT;
+  const offset = Number.isFinite(q.offset) ? Math.max(0, Math.trunc(q.offset!)) : 0;
+  return { limit, offset };
+}
+
+/** Newest first; id breaks ties between saves in the same second. */
+const NEWEST_FIRST = [desc(savedTraffic.savedAt), desc(savedTraffic.id)] as const;
+
 export class SavedTrafficStore {
   constructor(private db: AppDatabase) {}
 
-  /** Upsert a saved traffic entry (latest wins per URL + method). */
+  /** Upsert a saved traffic entry (latest wins per URL + method + device). */
   save(entry: SavedTrafficEntry): void {
     const now = new Date();
     const existing = this.db.select({ id: savedTraffic.id })
@@ -28,6 +59,9 @@ export class SavedTrafficStore {
       .where(and(
         eq(savedTraffic.url, entry.url),
         eq(savedTraffic.method, entry.method),
+        // Per device: a save from one phone must not replace another phone's copy.
+        // SQL `= NULL` never matches, so a save with no device is matched with IS NULL.
+        entry.deviceId ? eq(savedTraffic.deviceId, entry.deviceId) : isNull(savedTraffic.deviceId),
       ))
       .all();
 
@@ -63,39 +97,55 @@ export class SavedTrafficStore {
     }
   }
 
-  /** Find saved traffic entries matching a URL pattern: an RE2 regex, or a substring when it is not one. */
-  search(urlPattern: string): Array<typeof savedTraffic.$inferSelect> {
-    const all = this.db.select().from(savedTraffic).all();
+  /**
+   * Saved entries whose URL matches a pattern (an RE2 regex, or a substring
+   * when it is not one), newest first, one page at a time.
+   */
+  searchPage(urlPattern: string, q: SavedTrafficQuery = {}): SavedTrafficPage {
+    const { limit, offset } = pageBounds(q);
+    // Match on URLs only, then load the full rows (bodies included) for the page alone.
+    const candidates = this.db.select({ id: savedTraffic.id, url: savedTraffic.url })
+      .from(savedTraffic)
+      .where(this.deviceFilter(q.deviceId))
+      .orderBy(...NEWEST_FIRST)
+      .all();
+    let matches: (url: string) => boolean;
     try {
       // RE2 runs in linear time, so a pattern like (a+)+$ cannot stall the event loop.
       const regex = RE2JS.compile(urlPattern);
-      return all
-        .filter(r => regex.matcher(r.url).find())
-        .sort((a, b) => {
-          const timeA = a.savedAt ? new Date(a.savedAt).getTime() : 0;
-          const timeB = b.savedAt ? new Date(b.savedAt).getTime() : 0;
-          return timeB - timeA;
-        });
+      matches = (url) => regex.matcher(url).find();
     } catch {
-      // Fall back to substring match
-      return all
-        .filter(r => r.url.includes(urlPattern))
-        .sort((a, b) => {
-          const timeA = a.savedAt ? new Date(a.savedAt).getTime() : 0;
-          const timeB = b.savedAt ? new Date(b.savedAt).getTime() : 0;
-          return timeB - timeA;
-        });
+      matches = (url) => url.includes(urlPattern);
     }
+    const ids = candidates.filter((r) => matches(r.url)).map((r) => r.id);
+    const pageIds = ids.slice(offset, offset + limit);
+    const items = pageIds.length === 0
+      ? []
+      : this.db.select().from(savedTraffic).where(inArray(savedTraffic.id, pageIds)).orderBy(...NEWEST_FIRST).all();
+    return { items, total: ids.length, limit, offset };
   }
 
-  /** Get all saved traffic entries. */
-  list(): Array<typeof savedTraffic.$inferSelect> {
-    return this.db.select().from(savedTraffic).all()
-      .sort((a, b) => {
-        const timeA = a.savedAt ? new Date(a.savedAt).getTime() : 0;
-        const timeB = b.savedAt ? new Date(b.savedAt).getTime() : 0;
-        return timeB - timeA;
-      });
+  /** Matching entries, newest first: the first page only (default limit). */
+  search(urlPattern: string, q: SavedTrafficQuery = {}): SavedTrafficRow[] {
+    return this.searchPage(urlPattern, q).items;
+  }
+
+  /** Saved entries, newest first: the first page only (default limit). */
+  list(q: SavedTrafficQuery = {}): SavedTrafficRow[] {
+    return this.listPage(q).items;
+  }
+
+  /** Saved entries, newest first, one page at a time. */
+  listPage(q: SavedTrafficQuery = {}): SavedTrafficPage {
+    const { limit, offset } = pageBounds(q);
+    const where = this.deviceFilter(q.deviceId);
+    const total = this.db.select({ n: sql<number>`count(*)` }).from(savedTraffic).where(where).all()[0]?.n ?? 0;
+    const items = this.db.select().from(savedTraffic).where(where).orderBy(...NEWEST_FIRST).limit(limit).offset(offset).all();
+    return { items, total, limit, offset };
+  }
+
+  private deviceFilter(deviceId: string | undefined): SQL | undefined {
+    return deviceId ? eq(savedTraffic.deviceId, deviceId) : undefined;
   }
 
   /** Delete a saved traffic entry by ID. */

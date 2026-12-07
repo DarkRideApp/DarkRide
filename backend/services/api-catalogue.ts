@@ -505,6 +505,11 @@ export function listGroups(db: AppDatabase) {
   }));
 }
 
+/** Whether a group with this id exists. */
+export function groupExists(db: AppDatabase, id: number): boolean {
+  return db.select({ id: apiEndpointGroups.id }).from(apiEndpointGroups).where(eq(apiEndpointGroups.id, id)).all().length > 0;
+}
+
 export function createGroup(db: AppDatabase, name: string, description?: string, notes?: string) {
   const result = db.insert(apiEndpointGroups)
     .values({ name, description: description || null, notes: notes || null, createdAt: new Date() })

@@ -5,7 +5,7 @@ import express from 'express';
 import { BetterSQLite3Database } from 'drizzle-orm/better-sqlite3';
 import * as schema from '../db/schema';
 import { clearEndpoints, getApiRouter } from './api-service';
-import { registerTrafficEndpoints, resetFilterRules, wsFlowMap } from './traffic';
+import { WS_MESSAGES_MAX_LIMIT, registerTrafficEndpoints, resetFilterRules, wsFlowMap } from './traffic';
 import { TrafficHookRegistry } from '../services/traffic-hook-registry';
 import { importSessionHar } from '../services/session-import';
 import { createTestDb } from '../test-utils/create-test-db';
@@ -725,6 +725,28 @@ describe('Traffic API Endpoints', () => {
         const res = await request(app).get(`/v1/traffic/ws-messages/${trafficId}?limit=1&offset=1`);
         expect(res.body.data.items).toHaveLength(1);
         expect(res.body.data.total).toBe(3);
+      });
+
+      it('answers success: true', async () => {
+        const trafficId = db.select().from(capturedTraffic).all()[0].id;
+        const res = await request(app).get(`/v1/traffic/ws-messages/${trafficId}`);
+        expect(res.body.success).toBe(true);
+      });
+
+      it('clamps limit: a negative limit does not read every frame, a huge one stops at the max', async () => {
+        const trafficId = db.select().from(capturedTraffic).all()[0].id;
+        const neg = await request(app).get(`/v1/traffic/ws-messages/${trafficId}?limit=-1`);
+        expect(neg.body.data.limit).toBe(1);
+        expect(neg.body.data.items).toHaveLength(1);
+        const huge = await request(app).get(`/v1/traffic/ws-messages/${trafficId}?limit=99999999`);
+        expect(huge.body.data.limit).toBe(WS_MESSAGES_MAX_LIMIT);
+      });
+
+      it('clamps a negative offset to 0', async () => {
+        const trafficId = db.select().from(capturedTraffic).all()[0].id;
+        const res = await request(app).get(`/v1/traffic/ws-messages/${trafficId}?offset=-5`);
+        expect(res.body.data.offset).toBe(0);
+        expect(res.body.data.items).toHaveLength(3);
       });
     });
 

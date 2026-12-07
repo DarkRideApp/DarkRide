@@ -8,6 +8,7 @@ import AdmZip from 'adm-zip';
 import type { AppDatabase } from '../db/index';
 import * as schema from '../db/schema';
 import type { AiToolRegistry, ToolExecContext } from './ai-tools';
+import { SAMPLE_BODY_MAX_CHARS, maskQuerySamples, maskSampleBody, maskSampleHeaders, maskStoredSpec } from './captured-sample-masking';
 import { currentCaller, mayStartAiRun } from '../auth/request-caller';
 import type { ImageToolResult } from './mcp-server';
 import type { PythonBridgeManager } from './python-bridge';
@@ -3012,7 +3013,11 @@ export function registerAllTools(
 
   registry.register({
     name: 'get_api_endpoint',
-    description: 'Get detailed info about a captured API endpoint including query params and response spec.',
+    description:
+      'Get detailed info about a captured API endpoint: sample request and response headers and bodies, query ' +
+      'params with sample values, and the inferred response spec. Values that look like credentials (secret-named ' +
+      'headers, fields and params, tokens, JWTs) are masked; names and shapes stay readable. Sample bodies are ' +
+      `cut to ${SAMPLE_BODY_MAX_CHARS} characters.`,
     inputSchema: {
       type: 'object',
       properties: {
@@ -3033,8 +3038,19 @@ export function registerAllTools(
         .select()
         .from(schema.apiEndpointQueryParams)
         .where(eq(schema.apiEndpointQueryParams.endpointId, params.endpointId))
-        .all();
-      return { ...rows[0], queryParams };
+        .all()
+        .map((p) => ({ ...p, sampleValues: maskQuerySamples(p.paramName, p.sampleValues) }));
+      // Samples are captured traffic: mask anything that looks like a credential before an agent sees it.
+      const row = rows[0];
+      return {
+        ...row,
+        sampleRequestHeaders: maskSampleHeaders(row.sampleRequestHeaders),
+        sampleRequestBody: maskSampleBody(row.sampleRequestBody),
+        sampleResponseHeaders: maskSampleHeaders(row.sampleResponseHeaders),
+        sampleResponseBody: maskSampleBody(row.sampleResponseBody),
+        responseSpec: maskStoredSpec(row.responseSpec),
+        queryParams,
+      };
     },
   });
 

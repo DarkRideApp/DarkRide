@@ -1,5 +1,4 @@
 import type { RouteToolSpec } from '../dispatch';
-import { MASKED_VALUE } from '../../secret-masking';
 
 /**
  * API catalogue write tools: let an agent that has worked out an app's API
@@ -8,62 +7,10 @@ import { MASKED_VALUE } from '../../secret-masking';
  * with its patterns, list_api_endpoints, get_api_endpoint) are not repeated.
  */
 
-// ── infer-spec output: mask captured example values, bound the tree ─────────
-
-/** A field name that looks like it holds a secret. Everything under it is masked too. */
-const SECRET_KEY =
-  /cred|secret|token|passw|passphrase|pwd|auth|cert|jw[kt]|bearer|cookie|session|signature|api[-_]?key|private[-_]?key|signing[-_]?key|^(keys?|sig|otp|pin|nonce)$/i;
-
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-
-/** A value that looks like a credential whatever its field is called. UUIDs are left readable. */
-export function looksLikeToken(value: string): boolean {
-  if (/^eyJ[\w-]+\.[\w-]+\./.test(value)) return true; // JWT
-  if (/^(bearer|basic)\s+\S/i.test(value)) return true;
-  if (UUID.test(value)) return false;
-  return value.length >= 32 && /^[A-Za-z0-9_\-+/=.]+$/.test(value) && /[A-Za-z]/.test(value) && /\d/.test(value);
-}
-
-export const SPEC_MAX_DEPTH = 8;
-export const SPEC_MAX_PROPERTIES = 100;
-
-interface SpecField {
-  type?: unknown;
-  required?: unknown;
-  examples?: unknown[];
-  min?: number;
-  max?: number;
-  properties?: Record<string, SpecField>;
-  items?: SpecField;
-}
-
-/** Copy an inferred spec field with secret examples masked and the tree cut to a fixed size. */
-export function sanitiseSpecField(field: SpecField, depth = 0, secret = false): Record<string, unknown> {
-  const out: Record<string, unknown> = { type: field.type, required: field.required };
-  if (Array.isArray(field.examples)) {
-    out.examples = field.examples.map((e) =>
-      secret || (typeof e === 'string' && looksLikeToken(e)) ? MASKED_VALUE : e,
-    );
-  }
-  if (field.min !== undefined) out.min = secret ? MASKED_VALUE : field.min;
-  if (field.max !== undefined) out.max = secret ? MASKED_VALUE : field.max;
-  const hasChildren = (field.properties && Object.keys(field.properties).length > 0) || field.items;
-  if (hasChildren && depth >= SPEC_MAX_DEPTH) {
-    out.truncated = `nested deeper than ${SPEC_MAX_DEPTH} levels; not shown`;
-    return out;
-  }
-  if (field.properties) {
-    const keys = Object.keys(field.properties);
-    const props: Record<string, unknown> = {};
-    for (const key of keys.slice(0, SPEC_MAX_PROPERTIES)) {
-      props[key] = sanitiseSpecField(field.properties[key], depth + 1, secret || SECRET_KEY.test(key));
-    }
-    out.properties = props;
-    if (keys.length > SPEC_MAX_PROPERTIES) out.omittedProperties = keys.length - SPEC_MAX_PROPERTIES;
-  }
-  if (field.items) out.items = sanitiseSpecField(field.items, depth + 1, secret);
-  return out;
-}
+// infer-spec output is masked with the same rules get_api_endpoint uses; they live in captured-sample-masking.
+export { SPEC_MAX_DEPTH, SPEC_MAX_PROPERTIES, looksLikeToken, sanitiseSpecField } from '../../captured-sample-masking';
+import { MASKED_VALUE } from '../../secret-masking';
+import { SPEC_MAX_DEPTH, SPEC_MAX_PROPERTIES, sanitiseSpecField, type SpecField } from '../../captured-sample-masking';
 
 // ── input checks the routes do not make ─────────────────────────────────────
 

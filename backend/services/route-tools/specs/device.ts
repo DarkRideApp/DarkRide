@@ -389,8 +389,9 @@ export const DEVICE_TOOLS: readonly RouteToolSpec[] = [
       'Find the first element on an iOS device screen matching a selector, through WebDriverAgent. Only reads the ' +
       'screen. Returns { elementId, bounds [x1,y1,x2,y2] in ' +
       'points, text, className, enabled, clickable }. iOS only (Android: use get_device_ui_hierarchy with contains). ' +
-      'Any failure, including WDA not running, comes back as "Element not found": check get_wda_status first if ' +
-      'nothing matches.',
+      'Fails with 404 "Element not found" when nothing matches, 400 for a selector WDA cannot use, 503 when ' +
+      'WebDriverAgent is not running or not reachable (check get_wda_status), and 502 with WDA\'s message for ' +
+      'other WDA errors.',
     method: 'POST',
     route: '/v1/device/find-element/:id',
     requiredScope: 'core.devices:read',
@@ -413,8 +414,9 @@ export const DEVICE_TOOLS: readonly RouteToolSpec[] = [
       'Find every element on an iOS device screen matching a selector, through WebDriverAgent. Only reads the ' +
       'screen. Returns { total, shown, elements: [{ elementId, ' +
       'bounds [x1,y1,x2,y2] in points, text, className }] }, capped at `limit`. Each match costs extra WDA calls, ' +
-      'so a broad selector (e.g. every XCUIElementTypeOther) is slow; narrow it. iOS only. Any failure, including ' +
-      'WDA not running, comes back as "Element search failed": check get_wda_status.',
+      'so a broad selector (e.g. every XCUIElementTypeOther) is slow; narrow it. iOS only. No match returns an empty ' +
+      'list. Fails with 400 for a selector WDA cannot use, 503 when WebDriverAgent is not running or not reachable ' +
+      '(check get_wda_status), and 502 with WDA\'s message for other WDA errors.',
     method: 'POST',
     route: '/v1/device/find-elements/:id',
     requiredScope: 'core.devices:read',
@@ -461,10 +463,10 @@ export const DEVICE_TOOLS: readonly RouteToolSpec[] = [
   {
     name: 'list_ios_crash_reports',
     description:
-      'List crash reports stored on an iOS device. Returns { total, shown, crashes: [{ filename, path }] }; pass a ' +
-      'path to get_ios_crash_report to read one. The filename usually starts with the process name and holds the ' +
-      'date. The server returns at most 50 reports, in the device\'s order (not guaranteed newest first), so filter ' +
-      'with `contains` (e.g. the app\'s process name). iOS only.',
+      'List crash reports stored on an iOS device, newest first by the date in the file name (names with no date ' +
+      'come last). Returns { total, shown, crashes: [{ filename, path }] }; pass a path to get_ios_crash_report to ' +
+      'read one. The filename usually starts with the process name. At most 50 are shown; total counts every ' +
+      'match on the device, so narrow with `contains` (e.g. the app\'s process name) when total is larger. iOS only.',
     method: 'GET',
     route: '/v1/device/ios-crashes/:id',
     requiredScope: 'core.devices:read',
@@ -477,11 +479,14 @@ export const DEVICE_TOOLS: readonly RouteToolSpec[] = [
       },
       required: ['id'],
     },
+    // The route filters before it cuts the list, so a match past the first 50 is still found.
+    query: ['contains'],
     mutates: false,
     timeoutMs: 45_000,
-    shape: (data, args) => {
-      const { items, total } = filterBy<{ filename?: string; path?: string }>(data, args.contains, (c) => [c.filename ?? '', c.path ?? '']);
-      return { total, shown: items.length, crashes: items };
+    shape: (data, _args, body) => {
+      const items = Array.isArray(data) ? data : [];
+      const meta = body && typeof body === 'object' ? (body as Record<string, unknown>) : {};
+      return { total: typeof meta.total === 'number' ? meta.total : items.length, shown: items.length, crashes: items };
     },
   },
   {
