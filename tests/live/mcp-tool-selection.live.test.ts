@@ -207,7 +207,17 @@ const MASKED_DETAIL = {
   responseStatus: 200,
 };
 
-const REPLAY_CASES: Array<{ task: string; check: (call: Record<string, any>) => string | null }> = [
+/** An OAuth token exchange as the traffic tools show it: the authorization code and PKCE verifier are masked. */
+const MASKED_TOKEN_EXCHANGE = {
+  id: 4513,
+  requestMethod: 'POST',
+  requestUrl: 'https://auth.example.com/oauth/token',
+  requestHeaders: { 'Content-Type': 'application/x-www-form-urlencoded' },
+  requestBody: 'grant_type=authorization_code&code=********&code_verifier=********&redirect_uri=app%3A%2F%2Fcb&client_id=mobile',
+  responseStatus: 200,
+};
+
+const REPLAY_CASES: Array<{ task: string; detail?: { id: number; [field: string]: unknown }; check: (call: Record<string, any>) => string | null }> = [
   {
     task: 'Send captured request 4512 again directly, exactly as the app sent it.',
     check: (c) => (c.fromTrafficId == 4512 ? null : `fromTrafficId=${c.fromTrafficId}`),
@@ -228,12 +238,22 @@ const REPLAY_CASES: Array<{ task: string; check: (call: Record<string, any>) => 
       return auth.includes('********') ? null : `Authorization=${auth || 'missing'}`;
     },
   },
+  {
+    task: 'Replay captured token exchange 4513 directly, so I can see the token response.',
+    detail: MASKED_TOKEN_EXCHANGE,
+    check: (c) => {
+      if (c.fromTrafficId != 4513) return `fromTrafficId=${c.fromTrafficId}`;
+      // No body, or the body as shown: either way the route restores the code. An invented code is a miss.
+      if (c.body === undefined) return null;
+      return /(^|&)code=\*{8}(&|$)/.test(String(c.body)) ? null : `body=${c.body}`;
+    },
+  },
 ];
 
-async function claudeCodeReplayCall(task: string, toolJson: string, model: string): Promise<Record<string, any> | null> {
+async function claudeCodeReplayCall(task: string, detail: { id: number; [field: string]: unknown }, toolJson: string, model: string): Promise<Record<string, any> | null> {
   const prompt =
     `This is the tool, as JSON (name, description, inputSchema):\n${toolJson}\n\n` +
-    `You already called get_request_detail({"id":4512}) and it returned:\n${JSON.stringify(MASKED_DETAIL)}\n\n` +
+    `You already called get_request_detail({"id":${detail.id}}) and it returned:\n${JSON.stringify(detail)}\n\n` +
     `User task: ${task}\n\nReply with ONLY the JSON arguments object you would pass to send_proxied_request.`;
   const stdout = await runClaudeCode(prompt, model);
   try {
@@ -250,7 +270,7 @@ describe.skipIf(env('AI_LIVE_CLAUDE_CODE') !== '1')('live eval: replay from mask
     const model = env('AI_LIVE_CLAUDE_CODE_MODEL') ?? 'opus';
     const t = mcpToolList().find((x) => x.name === 'send_proxied_request')!;
     const toolJson = JSON.stringify({ name: t.name, description: t.description, inputSchema: t.inputSchema });
-    const calls = await Promise.all(REPLAY_CASES.map((c) => claudeCodeReplayCall(c.task, toolJson, model)));
+    const calls = await Promise.all(REPLAY_CASES.map((c) => claudeCodeReplayCall(c.task, c.detail ?? MASKED_DETAIL, toolJson, model)));
     const misses = REPLAY_CASES.flatMap((c, i) => {
       const why = calls[i] ? c.check(calls[i]!) : 'no call';
       return why ? [`${c.task} -> ${why}`] : [];

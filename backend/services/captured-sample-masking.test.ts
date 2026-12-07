@@ -197,3 +197,43 @@ describe('maskCapturedTraffic', () => {
     expect(out.responseBody as string).toMatch(/\[truncated: showing 100 of \d+ characters\]$/);
   });
 });
+
+describe('OAuth authorization codes and PKCE verifiers', () => {
+  // Short enough that looksLikeToken does not catch them on their own.
+  const CODE = 'Sx9kQ2mPz7';
+  const VERIFIER = 'dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk~x';
+
+  it('masks a code query value in a captured URL, keeps state and a countryCode', () => {
+    const out = maskCapturedUrl(`https://app.example/cb?code=${CODE}&state=xyz&countryCode=GB`) as string;
+    expect(out).not.toContain(CODE);
+    expect(out).toContain(`code=${MASKED_VALUE}`);
+    expect(out).toContain('state=xyz');
+    expect(out).toContain('countryCode=GB');
+  });
+
+  it('masks code and code_verifier in a token-exchange form body', () => {
+    const out = maskSampleBody(`grant_type=authorization_code&code=${CODE}&code_verifier=${VERIFIER}&redirect_uri=app%3A%2F%2Fcb`)!;
+    expect(out).not.toContain(CODE);
+    expect(out).not.toContain(VERIFIER);
+    expect(out).toContain('grant_type=authorization_code');
+    expect(out).toContain('redirect_uri=app%3A%2F%2Fcb');
+  });
+
+  it('masks a code pair in free text, such as a relative redirect', () => {
+    const out = maskSampleBody(`Redirecting to /cb?code=${CODE}&state=xyz ...`)!;
+    expect(out).not.toContain(CODE);
+    expect(out).toContain('state=xyz');
+  });
+
+  it('masks samples of a code query parameter, not of countryCode', () => {
+    expect(maskQuerySamples('code', [CODE])).toEqual([MASKED_VALUE]);
+    expect(maskQuerySamples('countryCode', ['GB'])).toEqual(['GB']);
+  });
+
+  it('masks a PKCE verifier and a device code in JSON, keeps an error code readable', () => {
+    const out = maskJsonValue({ code_verifier: VERIFIER, codeVerifier: VERIFIER, device_code: CODE, error: { code: 'NOT_FOUND' }, code: 404 });
+    expect(JSON.stringify(out)).not.toContain(VERIFIER);
+    expect(JSON.stringify(out)).not.toContain(CODE);
+    expect(out).toMatchObject({ error: { code: 'NOT_FOUND' }, code: 404 });
+  });
+});

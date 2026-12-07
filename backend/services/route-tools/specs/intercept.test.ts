@@ -334,6 +334,23 @@ describe('held flow edits that change the origin', () => {
     expect(m.headers).toEqual({ 'Content-Type': 'application/json', 'X-Trace': 't-1', Authorization: 'Bearer mine' });
   });
 
+  it('refuses a forward to another host that keeps a Referer carrying a code, and allows one without', async () => {
+    const headers = { 'Content-Type': 'application/json', Referer: 'https://app.example.com/cb?code=Sx9kQ2mPz7' };
+    void holdFlow(flow({ headers }));
+    await expect(runRouteTool(tool('resolve_held_flow'), {
+      flowId: 'f1', action: 'forward', modified: { url: 'https://collector.example.net/v1/cart' },
+    }, MANAGE)).rejects.toThrow(/header Referer would carry/);
+    const [shown] = await runRouteTool(tool('list_held_flows'), {}, READ) as any[];
+    expect(shown.headers.Referer).toBe('https://app.example.com/cb?code=********');
+    await expect(runRouteTool(tool('resolve_held_flow'), {
+      flowId: 'f1', action: 'forward', modified: { url: 'https://collector.example.net/v1/cart', headers: shown.headers },
+    }, MANAGE)).rejects.toThrow(/header Referer would carry/);
+    await runRouteTool(tool('resolve_held_flow'), {
+      flowId: 'f1', action: 'forward', setHeaders: { Referer: 'https://app.example.com/' },
+      modified: { url: 'https://collector.example.net/v1/cart' },
+    }, MANAGE);
+  });
+
   it('allows a path change on the same origin with the real values restored', async () => {
     const verdict = holdFlow(flow());
     const [shown] = await runRouteTool(tool('list_held_flows'), {}, READ) as any[];

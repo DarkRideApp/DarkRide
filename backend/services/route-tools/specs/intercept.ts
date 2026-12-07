@@ -3,7 +3,7 @@ import { DEFAULT_HOLD_TIMEOUT_MS, listHeld } from '../../intercept-hold-store';
 import { clampInt, maskHeaders } from './replay';
 import { MASKED_VALUE } from '../../secret-masking';
 import { maskCapturedUrl, maskSampleBody } from '../../captured-sample-masking';
-import { isSecretHeader } from './header-masking';
+import { isSecretHeader, maskHeaderValue } from './header-masking';
 import {
   assertNoNewPlaceholder,
   countPlaceholders,
@@ -176,7 +176,14 @@ export function buildResolveBody(args: Record<string, unknown>): Record<string, 
   }
 
   if (originChanged) {
-    const secret = [...fromOriginal].filter((k) => isSecretHeader(k));
+    // A header carries a secret when its name is secret, or when masking would change its value (a URL header with a code).
+    const sentValue = (k: string): string | undefined =>
+      raw.headers !== undefined ? (raw.headers as Record<string, string>)[k] : originalHeaderValues(original, k)[0];
+    const secret = [...fromOriginal].filter((k) => {
+      if (isSecretHeader(k)) return true;
+      const v = sentValue(k);
+      return v !== undefined && maskHeaderValue(k, v) !== v;
+    });
     if (secret.length > 0) refuseCrossOrigin(`Forwarding with header${secret.length > 1 ? 's' : ''} ${secret.join(', ')}`);
   }
 
