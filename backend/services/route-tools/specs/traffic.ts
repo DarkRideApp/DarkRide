@@ -158,6 +158,7 @@ export const TRAFFIC_TOOLS: readonly RouteToolSpec[] = [
       'short body previews. Header values that carry credentials (Authorization, Cookie, Set-Cookie, tokens, API ' +
       'keys, sessions) are masked; header names are kept. Secret query values in url and secret-named body ' +
       `fields or token-shaped values in bodies are shown as ${MASKED_VALUE}. For a full body use get_latest_saved_traffic. ` +
+      'To send one again, use send_proxied_request with fromSavedTrafficId set to its id; masked values are put back. ' +
       `${SAVED_URL_CAVEAT} A url filter that matches nothing fails with "404 No matching saved traffic", which ` +
       'only means there were no matches. Returns { items, total, offset, returned, nextOffset }: total counts every ' +
       'match, nextOffset is null on the last page, and stoppedForSize: true means the page was cut short to stay ' +
@@ -216,6 +217,7 @@ export const TRAFFIC_TOOLS: readonly RouteToolSpec[] = [
       'Header values that carry credentials (Authorization, Cookie, Set-Cookie, tokens, API keys, sessions) are ' +
       `masked, and so are secret query values in url and secret-named or token-shaped values in bodies (shown ` +
       `as ${MASKED_VALUE}); bodies are capped at ${SAVED_LATEST_BODY_CHARS} characters each with a note when cut. ` +
+      'To send it again, use send_proxied_request with fromSavedTrafficId set to its id; masked values are put back. ' +
       `${SAVED_URL_CAVEAT} No match fails with "404 No matching saved traffic". Find candidate URLs with ` +
       'list_saved_traffic.',
     method: 'GET',

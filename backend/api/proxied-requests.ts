@@ -5,6 +5,85 @@ import type { ProxiedHttpRequest } from '../../shared/types/api';
 import { isValidCountryCode } from '../utils/validators';
 import { isPrivateHost } from '../utils/private-host';
 import { proxiedRequestLimitError } from '../services/proxied-request-limits';
+import { eq } from 'drizzle-orm';
+import * as schema from '../db/schema';
+import {
+  assertNoNewPlaceholder,
+  assertSameOrigin,
+  countPlaceholders,
+  restoreBody,
+  restoreHeaders,
+  restoreUrl,
+} from '../services/masked-restore';
+
+/** Turn a captured or saved request id from the body into an integer, or explain why not. */
+function sourceId(raw: unknown, field: string): number | string {
+  const id = typeof raw === 'string' && /^\d+$/.test(raw) ? Number(raw) : raw;
+  return typeof id === 'number' && Number.isInteger(id) ? id : `${field} must be an integer id`;
+}
+
+/**
+ * `fromTrafficId` / `fromSavedTrafficId`: the request was copied from a
+ * captured or saved request that agent tools showed masked. Put each
+ * placeholder back from that row (URL, headers, body) and refuse any that
+ * cannot be matched, so it is never sent. Values are only put back for the
+ * row's own origin. Requests without either field are returned unchanged.
+ */
+export function restoreFromCapture(
+  db: AppDatabase,
+  body: any,
+): { ok: true; body: any } | { ok: false; status: number; error: string } {
+  if (!body || typeof body !== 'object') return { ok: true, body };
+  const { fromTrafficId, fromSavedTrafficId, ...rest } = body;
+  if (fromTrafficId === undefined && fromSavedTrafficId === undefined) return { ok: true, body };
+  if (fromTrafficId !== undefined && fromSavedTrafficId !== undefined) {
+    return { ok: false, status: 400, error: 'give fromTrafficId or fromSavedTrafficId, not both' };
+  }
+
+  let row: { url: string; headers: string | null; body: string | null } | undefined;
+  let source: string;
+  if (fromTrafficId !== undefined) {
+    const id = sourceId(fromTrafficId, 'fromTrafficId');
+    if (typeof id === 'string') return { ok: false, status: 400, error: id };
+    source = `captured request ${id}`;
+    row = db
+      .select({ url: schema.capturedTraffic.requestUrl, headers: schema.capturedTraffic.requestHeaders, body: schema.capturedTraffic.requestBody })
+      .from(schema.capturedTraffic)
+      .where(eq(schema.capturedTraffic.id, id))
+      .get();
+  } else {
+    const id = sourceId(fromSavedTrafficId, 'fromSavedTrafficId');
+    if (typeof id === 'string') return { ok: false, status: 400, error: id };
+    source = `saved request ${id}`;
+    row = db
+      .select({ url: schema.savedTraffic.url, headers: schema.savedTraffic.requestHeaders, body: schema.savedTraffic.requestBody })
+      .from(schema.savedTraffic)
+      .where(eq(schema.savedTraffic.id, id))
+      .get();
+  }
+  if (!row) return { ok: false, status: 404, error: `${source} not found` };
+
+  const hint = `Copy it unchanged from ${source} to have it put back, or give a real value.`;
+  const headerValues = rest.headers && typeof rest.headers === 'object' ? Object.values(rest.headers) : [];
+  const placeholders = [rest.url, rest.body, ...headerValues].reduce((n: number, v) => n + countPlaceholders(v), 0);
+  try {
+    if (placeholders > 0) assertSameOrigin(rest.url, row.url, `This request (from ${source})`);
+    if (typeof rest.url === 'string') {
+      rest.url = restoreUrl(rest.url, row.url);
+      assertNoNewPlaceholder('url', rest.url, row.url, hint);
+    }
+    if (rest.headers && typeof rest.headers === 'object' && !Array.isArray(rest.headers)) {
+      rest.headers = restoreHeaders(rest.headers, row.headers, hint);
+    }
+    if (typeof rest.body === 'string') {
+      rest.body = restoreBody(rest.body, row.body);
+      assertNoNewPlaceholder('body', rest.body, row.body, hint);
+    }
+  } catch (err) {
+    return { ok: false, status: 400, error: (err as Error).message };
+  }
+  return { ok: true, body: rest };
+}
 
 function validateProxiedRequest(body: any): { valid: true; request: ProxiedHttpRequest } | { valid: false; error: string } {
   if (!body.url || typeof body.url !== 'string') {
@@ -78,12 +157,17 @@ function validateProxiedRequest(body: any): { valid: true; request: ProxiedHttpR
 }
 
 export function registerProxiedRequestEndpoints(
-  _db: AppDatabase,
+  db: AppDatabase,
   service: ProxiedRequestService,
 ): void {
   // POST /v1/proxied-request — single request
   registerEndpoint('POST', '/v1/proxied-request', async (req, res) => {
-    const validation = validateProxiedRequest(req.body);
+    const restored = restoreFromCapture(db, req.body);
+    if (!restored.ok) {
+      res.status(restored.status).json({ success: false, error: restored.error });
+      return;
+    }
+    const validation = validateProxiedRequest(restored.body);
     if (!validation.valid) {
       res.status(400).json({ success: false, error: validation.error });
       return;
@@ -143,7 +227,12 @@ export function registerProxiedRequestEndpoints(
     // Validate all requests first
     const validated: ProxiedHttpRequest[] = [];
     for (let i = 0; i < requests.length; i++) {
-      const v = validateProxiedRequest(requests[i]);
+      const restored = restoreFromCapture(db, requests[i]);
+      if (!restored.ok) {
+        res.status(restored.status).json({ success: false, error: `Request at index ${i}: ${restored.error}` });
+        return;
+      }
+      const v = validateProxiedRequest(restored.body);
       if (!v.valid) {
         res.status(400).json({ success: false, error: `Request at index ${i}: ${v.error}` });
         return;

@@ -144,7 +144,8 @@ async function spawnWaitCollectStop(
 const TRAFFIC_MASK_NOTE =
   `Captured values that look like credentials (auth, cookie and key headers, secret-named body fields and query ` +
   `values, tokens, JWTs) are shown as ${MASKED_VALUE}; names and shapes stay readable. Headers are returned as ` +
-  `an object; a binary response body is given only as responseBodyBinaryBytes.`;
+  `an object; a binary response body is given only as responseBodyBinaryBytes. To send a request again, copy it into ` +
+  `send_proxied_request with fromTrafficId set to its id: the masked values are put back from the capture.`;
 
 export function registerAllTools(
   registry: AiToolRegistry,

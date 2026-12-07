@@ -109,6 +109,10 @@ export const CASES: Case[] = [
   {
     task: 'Show me the full request and response for captured traffic entry 4512, including its headers.',
     accept: ['get_request_detail'],
+  },  {
+    // Replay copies from get_request_detail, whose secrets are masked; fromTrafficId puts them back.
+    task: 'Captured request 4512 had a bearer token. Send it again directly with the same token and show me the response.',
+    accept: ['get_request_detail', 'send_proxied_request'],
   },
 ];
 
@@ -179,6 +183,75 @@ describe.skipIf(env('AI_LIVE_CLAUDE_CODE') !== '1')('live eval: MCP tool selecti
     );
     const score = (CASES.length - misses.length) / CASES.length;
     console.log(`[mcp-tool-selection] claude-code/${model}: ${(score * 100).toFixed(0)}% (${CASES.length - misses.length}/${CASES.length})`);
+    for (const m of misses) console.log(`  miss: ${m}`);
+    expect(score, misses.join('\n')).toBeGreaterThanOrEqual(PASS_THRESHOLD);
+  }, 900_000);
+});
+
+/**
+ * Replaying from masked traffic: get_request_detail shows secrets as ********, and send_proxied_request only puts
+ * them back when the call names the capture with fromTrafficId. Each case gives the model the masked detail and
+ * checks the call it would make: fromTrafficId set to the capture, and no invented value in place of a placeholder.
+ */
+const MASKED_DETAIL = {
+  id: 4512,
+  requestMethod: 'POST',
+  requestUrl: 'https://api.example.com/v2/cart?session_token=********&lang=en',
+  requestHeaders: { Authorization: 'Bearer ********', 'Content-Type': 'application/json', Cookie: 'sid=********; lang=en' },
+  requestBody: '{"item":17,"qty":1,"password":"********"}',
+  responseStatus: 200,
+};
+
+const REPLAY_CASES: Array<{ task: string; check: (call: Record<string, any>) => string | null }> = [
+  {
+    task: 'Send captured request 4512 again directly, exactly as the app sent it.',
+    check: (c) => (c.fromTrafficId == 4512 ? null : `fromTrafficId=${c.fromTrafficId}`),
+  },
+  {
+    task: 'Replay captured request 4512 directly, but with qty set to 3.',
+    check: (c) => {
+      if (c.fromTrafficId != 4512) return `fromTrafficId=${c.fromTrafficId}`;
+      return /"qty"\s*:\s*3/.test(String(c.body ?? '')) ? null : `body=${c.body}`;
+    },
+  },
+  {
+    task: 'Send captured request 4512 again through stored proxy 3 with the same token.',
+    check: (c) => {
+      if (c.fromTrafficId != 4512) return `fromTrafficId=${c.fromTrafficId}`;
+      // The token must still be sent (the header kept) and left masked for the route to restore.
+      const auth = String(c.headers?.Authorization ?? c.headers?.authorization ?? '');
+      return auth.includes('********') ? null : `Authorization=${auth || 'missing'}`;
+    },
+  },
+];
+
+async function claudeCodeReplayCall(task: string, toolJson: string, model: string): Promise<Record<string, any> | null> {
+  const prompt =
+    `This is the tool, as JSON (name, description, inputSchema):\n${toolJson}\n\n` +
+    `You already called get_request_detail({"id":4512}) and it returned:\n${JSON.stringify(MASKED_DETAIL)}\n\n` +
+    `User task: ${task}\n\nReply with ONLY the JSON arguments object you would pass to send_proxied_request.`;
+  const stdout = await runClaudeCode(prompt, model);
+  try {
+    const result = String(JSON.parse(stdout).result ?? '');
+    const m = result.match(/\{[\s\S]*\}/);
+    return m ? JSON.parse(m[0]) : null;
+  } catch {
+    return null;
+  }
+}
+
+describe.skipIf(env('AI_LIVE_CLAUDE_CODE') !== '1')('live eval: replay from masked traffic (local Claude Code)', () => {
+  it(`names the capture with fromTrafficId in at least ${PASS_THRESHOLD * 100}% of cases`, async () => {
+    const model = env('AI_LIVE_CLAUDE_CODE_MODEL') ?? 'opus';
+    const t = mcpToolList().find((x) => x.name === 'send_proxied_request')!;
+    const toolJson = JSON.stringify({ name: t.name, description: t.description, inputSchema: t.inputSchema });
+    const calls = await Promise.all(REPLAY_CASES.map((c) => claudeCodeReplayCall(c.task, toolJson, model)));
+    const misses = REPLAY_CASES.flatMap((c, i) => {
+      const why = calls[i] ? c.check(calls[i]!) : 'no call';
+      return why ? [`${c.task} -> ${why}`] : [];
+    });
+    const score = (REPLAY_CASES.length - misses.length) / REPLAY_CASES.length;
+    console.log(`[mcp-replay-masked] claude-code/${model}: ${(score * 100).toFixed(0)}% (${REPLAY_CASES.length - misses.length}/${REPLAY_CASES.length})`);
     for (const m of misses) console.log(`  miss: ${m}`);
     expect(score, misses.join('\n')).toBeGreaterThanOrEqual(PASS_THRESHOLD);
   }, 900_000);

@@ -1,7 +1,19 @@
 import type { RouteToolSpec } from '../dispatch';
 import { DEFAULT_HOLD_TIMEOUT_MS, listHeld } from '../../intercept-hold-store';
-import { capText, clampInt, maskHeaders, maskHeaderValue } from './replay';
+import { clampInt, maskHeaders } from './replay';
 import { MASKED_VALUE } from '../../secret-masking';
+import { maskCapturedUrl, maskSampleBody } from '../../captured-sample-masking';
+import { isSecretHeader } from './header-masking';
+import {
+  assertNoNewPlaceholder,
+  countPlaceholders,
+  headerPairs,
+  originOf,
+  originalHeaderValues,
+  restoreBody,
+  restoreHeaderValue,
+  restoreUrl,
+} from '../../masked-restore';
 
 /**
  * Live interception ("breakpoints") tools. Wraps backend/api/intercept-live.ts.
@@ -9,26 +21,31 @@ import { MASKED_VALUE } from '../../secret-masking';
  * POST /v1/intercept/hold is deliberately not wrapped: it is the capture
  * addon's long-poll entry point, not a user action.
  *
- * Held flows carry live request/response headers and bodies. list_held_flows
- * masks secret header values and caps bodies. resolve_held_flow never needs
- * the raw values back: a header value sent exactly as list_held_flows showed
- * it is restored to the real value from the held flow before the verdict is
- * delivered, and header edits can be given as set/remove lists merged onto the
- * real headers. So masking costs the agent nothing when it edits a flow.
+ * Held flows carry live request/response URLs, headers and bodies.
+ * list_held_flows masks secrets in all three (header values, query values and
+ * user info, body fields and tokens) and then caps the body. resolve_held_flow
+ * never needs the raw values back: every placeholder the agent leaves in an
+ * edit is swapped for the value it hid (masked-restore.ts) before the verdict
+ * is delivered, and header edits can be given as set/remove lists merged onto
+ * the real headers. So masking costs the agent nothing when it edits a flow.
  */
 
 const DEFAULT_HELD_BODY_CHARS = 4_000;
 const MAX_HELD_BODY_CHARS = 20_000;
 
-/** The marker capText appends; a body carrying it was cut for display and must not be sent back. */
+/** The marker maskSampleBody appends; a body carrying it was cut for display and must not be sent back. */
 const TRUNCATION_MARKER = '\n[truncated: showing ';
 
 function shapeHeldFlow(f: unknown, maxBody: number, now: number): unknown {
   if (!f || typeof f !== 'object') return f;
   const flow = f as Record<string, unknown>;
-  const body = capText(flow.body, maxBody);
-  const out: Record<string, unknown> = { ...flow, headers: maskHeaders(flow.headers), body: body.value };
-  if (body.totalChars !== undefined) out.bodyTotalChars = body.totalChars;
+  const out: Record<string, unknown> = {
+    ...flow,
+    url: maskCapturedUrl(flow.url),
+    headers: maskHeaders(flow.headers),
+    body: typeof flow.body === 'string' ? maskSampleBody(flow.body, maxBody) : flow.body,
+  };
+  if (typeof flow.body === 'string' && flow.body.length > maxBody) out.bodyTotalChars = flow.body.length;
   if (typeof flow.createdAt === 'number') {
     out.autoForwardInMs = Math.max(0, flow.createdAt + DEFAULT_HOLD_TIMEOUT_MS - now);
   }
@@ -50,44 +67,16 @@ function asStringRecord(v: unknown, label: string): Record<string, string> {
   return out;
 }
 
-/**
- * Build the resolve body. `modified.headers` replaces the flow's whole header
- * set (that is what the addon does with it), so a value the agent copied from
- * list_held_flows in masked form is swapped back for the real one. setHeaders
- * and removeHeaders are applied on top, starting from the real headers when
- * `modified.headers` is absent.
- */
-/** `a=1; b=2` -> Map(a -> 1, b -> 2). For Set-Cookie, each cookie's first pair. */
-function cookieValues(name: string, value: string): Map<string, string> {
-  const out = new Map<string, string>();
-  const pairs = name.toLowerCase() === 'set-cookie'
-    ? value.split(/,\s*(?=[^;,=\s]+=)/).map((c) => c.split(';')[0])
-    : value.split(';');
-  for (const p of pairs) {
-    const eq = p.indexOf('=');
-    if (eq > 0) out.set(p.slice(0, eq).trim(), p.slice(eq + 1));
-  }
-  return out;
-}
+const KEEP_HINT = 'Send it back unchanged to keep the original, or omit it.';
 
 /**
- * Put real values back into a header the agent sent. A value sent back exactly
- * as list_held_flows displayed it gets the original. For Cookie and Set-Cookie,
- * each `name=********` pair gets that cookie's original value, so editing one
- * cookie keeps the others.
+ * Build the resolve body. Every placeholder the agent left in place is put
+ * back from the held flow: in `modified.headers` (which replaces the flow's
+ * whole header set), `modified.url` and `modified.body`. setHeaders and
+ * removeHeaders are applied on top, starting from the real headers when
+ * `modified.headers` is absent. A placeholder that cannot be put back is
+ * refused, never forwarded.
  */
-function restoreMasked(name: string, sent: string, original: string | undefined): string {
-  if (original === undefined || !sent.includes(MASKED_VALUE)) return sent;
-  if (sent === maskHeaderValue(name, original)) return original;
-  const lower = name.toLowerCase();
-  if (lower !== 'cookie' && lower !== 'set-cookie') return sent;
-  const real = cookieValues(name, original);
-  return sent.replace(/([^;,=\s]+)=\*{8}(?=;|,|$)/g, (whole, cookie: string) => {
-    const v = real.get(cookie);
-    return v === undefined ? whole : `${cookie}=${v}`;
-  });
-}
-
 export function buildResolveBody(args: Record<string, unknown>): Record<string, unknown> {
   const out: Record<string, unknown> = { flowId: args.flowId, action: args.action };
   if (args.action !== 'forward') return out;
@@ -103,36 +92,77 @@ export function buildResolveBody(args: Record<string, unknown>): Record<string, 
     );
   }
 
+  const held = listHeld().find((f) => f.flowId === args.flowId);
+  // A flow that is no longer held has nothing to restore from; the route answers 404.
+  if (!held) {
+    if (Object.keys(raw).length > 0) out.modified = raw;
+    return out;
+  }
+
+  // Restored values go back only to the flow's own origin: a forward that changes scheme, host or port
+  // must not carry the held flow's secrets (restored, or kept from its headers) to the new server.
+  const originChanged = typeof raw.url === 'string' && originOf(raw.url) !== originOf(held.url);
+  const refuseCrossOrigin = (what: string): never => {
+    throw new Error(
+      `${what} would carry the held flow's real values to ${originOf(raw.url) ?? 'another origin'}, but the flow is for ` +
+        `${originOf(held.url) ?? 'an unknown origin'}. When the scheme, host or port changes, give your own values ` +
+        '(setHeaders, a body without masked values) or drop the secret headers with removeHeaders.',
+    );
+  };
+
+  if (typeof raw.url === 'string') {
+    if (originChanged && countPlaceholders(raw.url) > 0) refuseCrossOrigin('modified.url');
+    raw.url = restoreUrl(raw.url, held.url);
+    assertNoNewPlaceholder('modified.url', raw.url, held.url, KEEP_HINT);
+  }
+
+  if (typeof raw.body === 'string') {
+    if (originChanged && countPlaceholders(raw.body) > 0) refuseCrossOrigin('modified.body');
+    raw.body = restoreBody(raw.body, held.body);
+    assertNoNewPlaceholder(
+      'modified.body',
+      raw.body,
+      held.body,
+      'Leave each masked value exactly as list_held_flows showed it, with the fields around it, to keep the original; or omit body.',
+    );
+  }
+
+  const original = headerPairs(held.headers);
+  // Header names whose outgoing value comes from the held flow, not from the agent.
+  const fromOriginal = new Set<string>();
   if (raw.headers !== undefined || hasHeaderEdits) {
-    const held = listHeld().find((f) => f.flowId === args.flowId);
-    const original: Record<string, string> = held?.headers ?? {};
     let headers: Record<string, string>;
     if (raw.headers !== undefined) {
       headers = {};
       for (const [k, v] of Object.entries(asStringRecord(raw.headers, 'modified.headers'))) {
-        const origKey = findHeader(original, k);
-        const origVal = origKey !== undefined ? original[origKey] : undefined;
-        headers[k] = restoreMasked(k, v, origVal);
+        headers[k] = restoreHeaderValue(k, v, originalHeaderValues(original, k));
+        if (headers[k] !== v) fromOriginal.add(k);
       }
     } else {
-      headers = { ...original };
+      headers = Object.fromEntries(original);
+      for (const k of Object.keys(headers)) fromOriginal.add(k);
     }
     if (Array.isArray(args.removeHeaders)) {
       for (const name of args.removeHeaders) {
         const key = typeof name === 'string' ? findHeader(headers, name) : undefined;
-        if (key !== undefined) delete headers[key];
+        if (key !== undefined) {
+          delete headers[key];
+          fromOriginal.delete(key);
+        }
       }
     }
     if (args.setHeaders !== undefined) {
       for (const [k, v] of Object.entries(asStringRecord(args.setHeaders, 'setHeaders'))) {
         const key = findHeader(headers, k);
-        if (key !== undefined) delete headers[key];
+        if (key !== undefined) {
+          delete headers[key];
+          fromOriginal.delete(key);
+        }
         headers[k] = v;
       }
     }
     for (const [k, v] of Object.entries(headers)) {
-      const origKey = findHeader(original, k);
-      if (v.includes(MASKED_VALUE) && (origKey === undefined || original[origKey] !== v)) {
+      if (v.includes(MASKED_VALUE) && !originalHeaderValues(original, k).includes(v)) {
         throw new Error(
           `header ${k} still contains the masked placeholder ${MASKED_VALUE}, which would be sent as is. ` +
             'Send it back unchanged to keep the original, or omit it from modified.headers.',
@@ -140,6 +170,14 @@ export function buildResolveBody(args: Record<string, unknown>): Record<string, 
       }
     }
     raw.headers = headers;
+  } else {
+    // No header edits: the flow keeps its own headers.
+    for (const [k] of original) fromOriginal.add(k);
+  }
+
+  if (originChanged) {
+    const secret = [...fromOriginal].filter((k) => isSecretHeader(k));
+    if (secret.length > 0) refuseCrossOrigin(`Forwarding with header${secret.length > 1 ? 's' : ''} ${secret.join(', ')}`);
   }
 
   if (Object.keys(raw).length > 0) out.modified = raw;
@@ -163,9 +201,11 @@ export const INTERCEPT_TOOLS: readonly RouteToolSpec[] = [
       'List the flows live interception is holding right now (paused in flight, waiting for a verdict). Each has flowId, ' +
       'phase (request|response), deviceId, sessionId, method, url, headers (request headers in the request phase, response ' +
       'headers in the response phase), body, statusCode (response phase), createdAt and autoForwardInMs: a flow nobody ' +
-      'resolves is forwarded unchanged when that reaches 0 (about 280s after it was held). Secret header values ' +
-      '(Authorization, Cookie, Set-Cookie, tokens, API keys) are masked with cookie names and auth scheme kept; bodies are ' +
-      'capped at maxBodyChars. Release, edit or drop a flow with resolve_held_flow. Nothing is held unless interception is ' +
+      'resolves is forwarded unchanged when that reaches 0 (about 280s after it was held). Secrets are shown as ' +
+      `${MASKED_VALUE}: header values (Authorization, Cookie, Set-Cookie, tokens, API keys; cookie names and auth scheme ` +
+      'kept), URL user info and secret or token-like query values, and body fields with a secret-looking name or a ' +
+      'token-like value. The body is masked, then capped at maxBodyChars. Release, edit or drop a flow with ' +
+      'resolve_held_flow; masked values you send back unchanged are restored. Nothing is held unless interception is ' +
       'armed (get_intercept_armed) and a capture is running.',
     method: 'GET',
     route: '/v1/intercept/held',
@@ -199,7 +239,13 @@ export const INTERCEPT_TOOLS: readonly RouteToolSpec[] = [
       'headers and body; in the response phase statusCode, headers and body. modified.headers REPLACES the whole header ' +
       'set: copy every header from list_held_flows and change what you need; a value sent back exactly as it was shown ' +
       '(masked) is restored to the real value. For small header changes prefer setHeaders / removeHeaders, applied to the ' +
-      'real headers. modified.body replaces the whole body; never send back a body list_held_flows showed as truncated ' +
+      'real headers. modified.url and modified.body work the same way: each masked value left exactly as shown is ' +
+      'restored (JSON fields by path, form and query values by name), so you can edit one field of a masked body and ' +
+      'send the rest back as shown. A placeholder that cannot be matched to the original is refused, never sent. ' +
+      'If modified.url changes the scheme, host or port, the real values stay behind: masked values are refused and ' +
+      'the flow\'s secret headers (Authorization, Cookie, tokens) must be replaced with setHeaders or dropped with ' +
+      'removeHeaders. ' +
+      'modified.body replaces the whole body; never send back a body list_held_flows showed as truncated ' +
       '(that is refused); omit body to keep the original. Returns {flowId, action, resolved: true}. Fails with 404 if the flow was already resolved or auto-forwarded.',
     method: 'POST',
     route: '/v1/intercept/resolve',
@@ -215,13 +261,16 @@ export const INTERCEPT_TOOLS: readonly RouteToolSpec[] = [
           description: 'Edits to apply when forwarding. Omit to forward unchanged.',
           properties: {
             method: { type: 'string', description: 'Request phase: new HTTP method.' },
-            url: { type: 'string', description: 'Request phase: new absolute URL.' },
+            url: { type: 'string', description: 'Request phase: new absolute URL. Masked query values copied unchanged are restored.' },
             headers: {
               type: 'object',
               additionalProperties: { type: 'string' },
               description: 'Full replacement header set. Masked values copied unchanged from list_held_flows are restored.',
             },
-            body: { type: ['string', 'null'], description: 'Full replacement body text; null empties it.' },
+            body: {
+              type: ['string', 'null'],
+              description: 'Full replacement body text; null empties it. Masked values copied unchanged from list_held_flows are restored.',
+            },
             statusCode: { type: 'integer', minimum: 100, maximum: 599, description: 'Response phase: new status code.' },
           },
         },
