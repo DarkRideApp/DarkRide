@@ -450,6 +450,56 @@ describe('Device API', () => {
       expect(res.status).toBe(400);
       expect(res.body.error).toBe('Device is offline');
     });
+
+    it('labels the Android answer format xml, and accepts format=xml', async () => {
+      vi.mocked(mockManager.executeShellCommand).mockImplementation(async (_id, cmd) => {
+        if (cmd.startsWith('uiautomator dump')) return 'UI hierarchy dumped';
+        if (cmd.startsWith('cat ')) return '<?xml version="1.0"?><hierarchy><node /></hierarchy>';
+        return '';
+      });
+      for (const q of ['', '?format=xml']) {
+        const res = await request(app).get(`/v1/device/dom/DEV001${q}`);
+        expect(res.status).toBe(200);
+        expect(res.body.data.format).toBe('xml');
+      }
+    });
+
+    it('refuses format=json on Android instead of answering XML', async () => {
+      const res = await request(app).get('/v1/device/dom/DEV001?format=json');
+      expect(res.status).toBe(400);
+      expect(res.body.error).toMatch(/only available for iOS/);
+      expect(mockManager.executeShellCommand).not.toHaveBeenCalled();
+    });
+
+    it('refuses an unknown format', async () => {
+      const res = await request(app).get('/v1/device/dom/DEV001?format=yaml');
+      expect(res.status).toBe(400);
+      expect(res.body.error).toBe('format must be xml or json');
+    });
+  });
+});
+
+describe('platform check for a connected iPhone with no devices row yet', () => {
+  it('treats a device the iOS manager has online as iOS', async () => {
+    const ios = {
+      isOnline: vi.fn((id: string) => id === 'NEWPHONE'),
+      wdaDomParsed: vi.fn(async () => ({ tag: 'XCUIElementTypeApplication', children: [] })),
+    };
+    const manager = { getDeviceStatus: vi.fn(async () => null), executeShellCommand: vi.fn() } as any;
+    const app = createTestApp(manager, createTestDb(), ios);
+    const res = await request(app).get('/v1/device/dom/NEWPHONE');
+    expect(res.status).toBe(200);
+    expect(res.body.data.format).toBe('json');
+    expect(ios.wdaDomParsed).toHaveBeenCalledWith('NEWPHONE');
+    expect(manager.executeShellCommand).not.toHaveBeenCalled();
+  });
+
+  it('still treats an unknown id the iOS manager does not have as Android', async () => {
+    const ios = { isOnline: vi.fn(() => false), wdaDomParsed: vi.fn() };
+    const manager = { getDeviceStatus: vi.fn(async () => null), executeShellCommand: vi.fn() } as any;
+    const res = await request(createTestApp(manager, createTestDb(), ios)).get('/v1/device/dom/SOMEPHONE');
+    expect(res.status).toBe(404);
+    expect(ios.wdaDomParsed).not.toHaveBeenCalled();
   });
 });
 

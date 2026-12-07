@@ -1,4 +1,4 @@
-import { eq, and, sql, desc, like, gte, lte, isNull } from 'drizzle-orm';
+import { eq, and, sql, desc, like, gte, lte, isNull, inArray } from 'drizzle-orm';
 import { apiEndpoints, apiEndpointGroups, apiEndpointSessions, apiEndpointGroupPatterns, apiEndpointQueryParams, capturedTraffic } from '../db/schema';
 import type { AppDatabase } from '../db/index';
 import { detectGraphQL } from '../../shared/lib/graphql-detect';
@@ -113,17 +113,33 @@ export interface UpsertEndpointParams {
   capturedAt: Date;
 }
 
-export function upsertEndpoint(db: AppDatabase, params: UpsertEndpointParams): void {
-  let hostname: string;
-  let rawPath: string;
-  let parsedUrl: URL;
+/**
+ * The catalogue key (method, hostname, path pattern) a captured request files
+ * under, or null for a URL that cannot be parsed. GraphQL operations get their
+ * own key: method `GQL_<TYPE>` and the operation name after the path.
+ */
+export function catalogueKeyFor(
+  requestMethod: string,
+  requestUrl: string,
+  requestBody: string | null,
+): { method: string; hostname: string; pathPattern: string; url: URL } | null {
+  let url: URL;
   try {
-    parsedUrl = new URL(params.requestUrl);
-    hostname = parsedUrl.hostname;
-    rawPath = parsedUrl.pathname;
+    url = new URL(requestUrl);
   } catch {
-    return; // invalid URL, skip
+    return null;
   }
+  let pathPattern = normaliseUrlPath(url.pathname);
+  const gql = detectGraphQL(requestMethod, requestUrl, requestBody);
+  const method = gql ? `GQL_${gql.operationType.toUpperCase()}` : requestMethod;
+  if (gql) pathPattern = `${pathPattern} [${gql.operationName || '(anonymous)'}]`;
+  return { method, hostname: url.hostname, pathPattern, url };
+}
+
+export function upsertEndpoint(db: AppDatabase, params: UpsertEndpointParams): void {
+  const key = catalogueKeyFor(params.method, params.requestUrl, params.requestBody);
+  if (!key) return; // invalid URL, skip
+  const { method, hostname, pathPattern, url: parsedUrl } = key;
 
   // Extract query params with their values
   const queryParamEntries: Array<{ name: string; value: string }> = [];
@@ -131,16 +147,7 @@ export function upsertEndpoint(db: AppDatabase, params: UpsertEndpointParams): v
     queryParamEntries.push({ name, value });
   });
 
-  let pathPattern = normaliseUrlPath(rawPath);
   const now = params.capturedAt;
-
-  // Detect GraphQL — each operation gets its own catalogue entry
-  const gql = detectGraphQL(params.method, params.requestUrl, params.requestBody);
-  const method = gql ? `GQL_${gql.operationType.toUpperCase()}` : params.method;
-  if (gql) {
-    const opName = gql.operationName || '(anonymous)';
-    pathPattern = `${pathPattern} [${opName}]`;
-  }
 
   // Try insert first (unique constraint catches dupes)
   const result = db.run(
@@ -634,20 +641,41 @@ export function getEndpointResponseBodies(db: AppDatabase, endpointId: number, l
 
   if (!endpoint) return [];
 
-  // Build a LIKE pattern that matches URLs for this hostname + path pattern.
-  // Path pattern may contain placeholders like {id}, {hash}, {timestamp}.
-  // We use the hostname as a reliable filter since URL contains scheme+hostname+path.
-  const rows = (db as any).all(
-    sql`SELECT response_body FROM captured_traffic
-        WHERE request_method = ${endpoint.method}
-          AND request_url LIKE ${'%' + endpoint.hostname + '%'}
+  // Narrow in SQL by hostname (and method, unless the endpoint is a GraphQL
+  // operation, which is filed under GQL_<TYPE> whatever the HTTP method), then
+  // keep only requests that file under exactly this endpoint, using the same
+  // key the catalogue was built with. Bodies are loaded for the matches only.
+  const isGql = endpoint.method.startsWith('GQL_');
+  const candidates = (db as any).all(
+    sql`SELECT id, request_method, request_url, ${isGql ? sql`request_body` : sql`NULL`} AS request_body
+        FROM captured_traffic
+        WHERE request_url LIKE ${'%' + endpoint.hostname + '%'}
+          ${isGql ? sql`` : sql`AND request_method = ${endpoint.method}`}
           AND response_body IS NOT NULL
         ORDER BY captured_at DESC
-        LIMIT ${limit}`
-  ) as Array<{ response_body: string }>;
+        LIMIT ${RESPONSE_BODY_SCAN_LIMIT}`
+  ) as Array<{ id: number; request_method: string; request_url: string; request_body: string | null }>;
 
-  return rows.map(r => r.response_body).filter(Boolean);
+  const ids: number[] = [];
+  for (const c of candidates) {
+    const key = catalogueKeyFor(c.request_method, c.request_url, c.request_body);
+    if (key && key.method === endpoint.method && key.hostname === endpoint.hostname && key.pathPattern === endpoint.pathPattern) {
+      ids.push(c.id);
+      if (ids.length >= limit) break;
+    }
+  }
+  if (ids.length === 0) return [];
+
+  const rows = db.select({ id: capturedTraffic.id, body: capturedTraffic.responseBody })
+    .from(capturedTraffic)
+    .where(inArray(capturedTraffic.id, ids))
+    .all();
+  const byId = new Map(rows.map((r) => [r.id, r.body]));
+  return ids.map((id) => byId.get(id)).filter((b): b is string => Boolean(b));
 }
+
+/** Most recent captured requests on a hostname looked at when collecting one endpoint's response bodies. */
+export const RESPONSE_BODY_SCAN_LIMIT = 5000;
 
 /**
  * Store an inferred response spec as JSON on the endpoint record.

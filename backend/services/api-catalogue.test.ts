@@ -31,6 +31,7 @@ import {
   removeGroupPattern,
   listGroupPatterns,
   applyGroupPatterns,
+  getEndpointResponseBodies,
 } from './api-catalogue';
 
 describe('normaliseUrlPath', () => {
@@ -546,5 +547,60 @@ describe('Status code regression detection', () => {
     upsertEndpoint(db as any, { ...baseParams, responseStatus: 500 });
 
     expect(mockBroadcast).not.toHaveBeenCalled();
+  });
+});
+
+describe('getEndpointResponseBodies', () => {
+  let db: BetterSQLite3Database<typeof schema>;
+  let t = 1_700_000_000_000;
+
+  beforeEach(() => {
+    db = createTestDb();
+    t = 1_700_000_000_000;
+  });
+
+  function capture(method: string, url: string, responseBody: string, requestBody: string | null = null) {
+    const capturedAt = new Date((t += 1000));
+    db.insert(schema.capturedTraffic).values({
+      requestMethod: method, requestUrl: url, requestBody, responseStatus: 200, responseBody, capturedAt,
+    } as any).run();
+    upsertEndpoint(db as any, {
+      method, requestUrl: url, sessionId: null, requestHeaders: null, requestBody,
+      responseStatus: 200, responseHeaders: null, responseBody, capturedAt,
+    });
+  }
+
+  function endpointId(method: string, pathPattern: string, hostname = 'api.example.com'): number {
+    const ep = listEndpoints(db as any, {}).items.find(
+      (e: any) => e.method === method && e.pathPattern === pathPattern && e.hostname === hostname,
+    );
+    return ep!.id;
+  }
+
+  it('returns only bodies of requests that file under this endpoint, not every path on the host', () => {
+    capture('GET', 'https://api.example.com/v1/users/1', '{"user":1}');
+    capture('GET', 'https://api.example.com/v1/users/2?x=1', '{"user":2}');
+    capture('GET', 'https://api.example.com/v1/orders/9', '{"order":9}');
+    capture('GET', 'https://cdn.api.example.com/v1/users/3', '{"cdn":3}');
+    capture('POST', 'https://api.example.com/v1/users/4', '{"posted":4}');
+    expect(getEndpointResponseBodies(db as any, endpointId('GET', '/v1/users/{id}'))).toEqual(['{"user":2}', '{"user":1}']);
+  });
+
+  it('finds the bodies of a GraphQL operation endpoint', () => {
+    const q = (op: string) => JSON.stringify({ query: `query ${op} { a }`, operationName: op });
+    capture('POST', 'https://api.example.com/graphql', '{"data":"me"}', q('Me'));
+    capture('POST', 'https://api.example.com/graphql', '{"data":"feed"}', q('Feed'));
+    const gql = listEndpoints(db as any, {}).items.find((e: any) => String(e.pathPattern).includes('[Me]'));
+    expect(gql).toBeDefined();
+    expect(getEndpointResponseBodies(db as any, gql!.id)).toEqual(['{"data":"me"}']);
+  });
+
+  it('respects the limit, newest first', () => {
+    for (let i = 0; i < 5; i++) capture('GET', `https://api.example.com/v1/users/${i}`, `{"n":${i}}`);
+    expect(getEndpointResponseBodies(db as any, endpointId('GET', '/v1/users/{id}'), 2)).toEqual(['{"n":4}', '{"n":3}']);
+  });
+
+  it('returns [] for an unknown endpoint', () => {
+    expect(getEndpointResponseBodies(db as any, 999)).toEqual([]);
   });
 });

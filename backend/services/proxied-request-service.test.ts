@@ -827,6 +827,25 @@ describe('ProxiedRequestService', () => {
   describe('buildRequestOptions — TLS profile application', () => {
     const directProxy = { agent: undefined, proxyUrl: 'direct' };
 
+    it.each(['content-length', 'Content-Length', 'CONTENT-LENGTH'])(
+      'keeps a caller %s and adds no second length header',
+      (name) => {
+        const { options } = (service as any).buildRequestOptions(
+          'https://example.com/x', 'POST', { [name]: '5' }, 'hello', directProxy, 'default',
+        );
+        const lengths = Object.keys(options.headers).filter((k) => k.toLowerCase() === 'content-length');
+        expect(lengths).toEqual([name]);
+        expect(options.headers[name]).toBe('5');
+      },
+    );
+
+    it('adds content-length when the caller sent none', () => {
+      const { options } = (service as any).buildRequestOptions(
+        'https://example.com/x', 'POST', {}, 'héllo', directProxy, 'default',
+      );
+      expect(options.headers['content-length']).toBe('6');
+    });
+
     it('sets ciphers/ecdhCurve/sigalgs/ALPN on https requests when a profile is given', () => {
       const { options } = (service as any).buildRequestOptions(
         'https://example.com/x', 'GET', {}, null, directProxy, 'chrome',

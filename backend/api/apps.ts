@@ -1431,13 +1431,13 @@ export function registerAppEndpoints(
     // Only fetch the versions/apps referenced by these 50 jobs
     const versionIds = [...new Set(jobs.map(j => j.apkVersionId))];
     const versions = versionIds.length > 0
-      ? db.select().from(apkVersions).all().filter(v => versionIds.includes(v.id))
+      ? db.select().from(apkVersions).where(inArray(apkVersions.id, versionIds)).all()
       : [];
     const versionMap = new Map(versions.map(v => [v.id, v]));
 
     const appIds = [...new Set(versions.map(v => v.trackedAppId))];
     const apps = appIds.length > 0
-      ? db.select().from(trackedApps).all().filter(a => appIds.includes(a.id))
+      ? db.select().from(trackedApps).where(inArray(trackedApps.id, appIds)).all()
       : [];
     const appMap = new Map(apps.map(a => [a.id, a]));
 
@@ -1474,7 +1474,7 @@ export function registerAppEndpoints(
     // Only fetch apps referenced by the 30 recent versions
     const appIds = [...new Set(recentVersions.map(v => v.trackedAppId))];
     const apps = appIds.length > 0
-      ? db.select().from(trackedApps).all().filter(a => appIds.includes(a.id))
+      ? db.select().from(trackedApps).where(inArray(trackedApps.id, appIds)).all()
       : [];
     const appMap = new Map(apps.map(a => [a.id, a]));
 

@@ -659,6 +659,20 @@ describe('Apps API', () => {
   });
 
   describe('GET /v1/apps/analysis-jobs/recent', () => {
+    it('joins only the versions and apps its jobs reference', async () => {
+      const at = new Date();
+      for (let id = 1; id <= 30; id++) {
+        db.insert(trackedApps).values({ id, packageName: `com.app${id}`, appName: `App ${id}`, createdAt: at }).run();
+        db.insert(apkVersions).values({
+          id, trackedAppId: id, versionCode: id, versionName: `${id}.0`, filename: `${id}.apk`, fileSize: 1, downloadedAt: at,
+        }).run();
+      }
+      db.insert(analysisJobs).values({ id: 1, apkVersionId: 17, status: 'pending', createdAt: at }).run();
+      const res = await request(app).get('/v1/apps/analysis-jobs/recent');
+      expect(res.body.data).toHaveLength(1);
+      expect(res.body.data[0]).toMatchObject({ apkVersionId: 17, trackedAppId: 17, packageName: 'com.app17', versionCode: 17 });
+    });
+
     it('should return empty array when no jobs exist', async () => {
       const res = await request(app).get('/v1/apps/analysis-jobs/recent');
       expect(res.status).toBe(200);

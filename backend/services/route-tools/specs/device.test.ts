@@ -242,7 +242,7 @@ describe('get_device_ui_hierarchy', () => {
 
   it('returns the raw dump when asked, password text masked', async () => {
     const out = (await runRouteTool(spec(), { id: ANDROID, view: 'raw' }, READ)) as any;
-    expect(out).toEqual({ deviceId: ANDROID, dom: ANDROID_XML.replace('text="hunter2"', `text="${MASKED_VALUE}"`) });
+    expect(out).toEqual({ deviceId: ANDROID, dom: ANDROID_XML.replace('text="hunter2"', `text="${MASKED_VALUE}"`), format: 'xml' });
     expect(out.dom).toContain('text="Sign in"');
   });
 

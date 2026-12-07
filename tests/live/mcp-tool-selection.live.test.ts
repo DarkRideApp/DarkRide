@@ -98,6 +98,14 @@ export const CASES: Case[] = [
     task: 'What headers and body does API catalogue endpoint 17 usually send?',
     accept: ['get_api_endpoint'],
   },
+  {
+    task: 'Build the response schema for API catalogue endpoint 17 from the traffic we captured for it.',
+    accept: ['infer_api_endpoint_spec'],
+  },
+  {
+    task: 'Ask iPhone device 00008110-0001 right now whether HTTPS capture is set up; do not use a cached answer.',
+    accept: ['get_ios_capture_status'],
+  },
 ];
 
 const SYSTEM =

@@ -521,7 +521,9 @@ export class ProxiedRequestService {
     const isHttps = parsed.protocol === 'https:';
 
     const reqHeaders = { ...headers };
-    if (body && !reqHeaders['content-length']) {
+    // Header names are case-insensitive: a caller's `Content-Length` must not get a second length beside it.
+    const hasLength = Object.keys(reqHeaders).some((k) => k.toLowerCase() === 'content-length');
+    if (body && !hasLength) {
       reqHeaders['content-length'] = Buffer.byteLength(body).toString();
     }
 
