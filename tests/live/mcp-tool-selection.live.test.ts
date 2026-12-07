@@ -110,6 +110,11 @@ export const CASES: Case[] = [
     task: 'Show me the full request and response for captured traffic entry 4512, including its headers.',
     accept: ['get_request_detail'],
   },  {
+    // Replay results give a binary body only as bodyBinaryBytes; the size question must still route to replay.
+    task: 'Replay captured request 4512 directly and tell me how many bytes its protobuf response body was.',
+    accept: ['get_request_detail', 'send_proxied_request'],
+  },
+  {
     // Replay copies from get_request_detail, whose secrets are masked; fromTrafficId puts them back.
     task: 'Captured request 4512 had a bearer token. Send it again directly with the same token and show me the response.',
     accept: ['get_request_detail', 'send_proxied_request'],

@@ -12,7 +12,9 @@ import { countPlaceholders } from '../../masked-restore';
  * and user info in URLs, secret fields and tokens in text bodies, and any user
  * name or password in a proxy URL the service echoes (`proxyUsed`,
  * `proxyLabel`). Each text body is masked, then capped, so one large response
- * cannot fill the result.
+ * cannot fill the result. A binary body is given only as its size
+ * (bodyBinaryBytes, responseBodyBinaryBytes): its bytes cannot be masked
+ * field by field, so they are not handed over.
  *
  * A request built from masked output (get_request_detail, the saved-traffic
  * tools) carries placeholders. With fromTrafficId or fromSavedTrafficId the
@@ -36,6 +38,11 @@ export function capText(value: unknown, max: number): { value: unknown; totalCha
 function maskBody(value: unknown, max: number): { value: unknown; totalChars?: number } {
   if (typeof value !== 'string') return { value };
   return { value: maskSampleBody(value, max), ...(value.length > max ? { totalChars: value.length } : {}) };
+}
+
+/** Decoded size of a base64 body, or undefined when there is none. */
+export function base64Bytes(value: unknown): number | undefined {
+  return typeof value === 'string' && value.length > 0 ? Buffer.byteLength(value, 'base64') : undefined;
 }
 
 /** Clamp an optional numeric input into [min, max]. */
@@ -156,17 +163,17 @@ export function shapeReplayResponse(r: unknown, maxBody: number): unknown {
   if (!r || typeof r !== 'object') return r;
   const res = r as Record<string, unknown>;
   const body = maskBody(res.body, maxBody);
-  const b64 = capText(res.bodyBase64, maxBody);
+  const { bodyBase64, ...rest } = res;
   const out: Record<string, unknown> = {
-    ...res,
+    ...rest,
     url: maskCapturedUrl(res.url),
     headers: maskHeaders(res.headers),
     body: body.value,
-    bodyBase64: b64.value,
     proxyUsed: maskUrlCredentials(res.proxyUsed),
   };
   if (body.totalChars !== undefined) out.bodyTotalChars = body.totalChars;
-  if (b64.totalChars !== undefined) out.bodyBase64TotalChars = b64.totalChars;
+  const bytes = base64Bytes(bodyBase64);
+  if (bytes !== undefined) out.bodyBinaryBytes = bytes;
   return out;
 }
 
@@ -191,20 +198,20 @@ function shapeHistoryEntry(e: unknown, maxBody: number): unknown {
   const h = e as Record<string, unknown>;
   const reqBody = maskBody(h.body, maxBody);
   const resBody = maskBody(h.responseBody, maxBody);
-  const resB64 = capText(h.responseBodyBase64, maxBody);
+  const { responseBodyBase64, ...rest } = h;
   const out: Record<string, unknown> = {
-    ...h,
+    ...rest,
     url: maskCapturedUrl(h.url),
     headers: maskHeaders(h.headers),
     body: reqBody.value,
     proxyLabel: maskUrlCredentials(h.proxyLabel),
     responseHeaders: maskHeaders(h.responseHeaders),
     responseBody: resBody.value,
-    responseBodyBase64: resB64.value,
   };
   if (reqBody.totalChars !== undefined) out.bodyTotalChars = reqBody.totalChars;
   if (resBody.totalChars !== undefined) out.responseBodyTotalChars = resBody.totalChars;
-  if (resB64.totalChars !== undefined) out.responseBodyBase64TotalChars = resB64.totalChars;
+  const bytes = base64Bytes(responseBodyBase64);
+  if (bytes !== undefined) out.responseBodyBinaryBytes = bytes;
   return out;
 }
 
@@ -289,7 +296,7 @@ export const REPLAY_TOOLS: readonly RouteToolSpec[] = [
     name: 'send_proxied_request',
     description:
       'Send one HTTP request through a chosen egress (stored proxy, NordVPN country, inline proxy URL, direct, or a ' +
-      "capturing device's egress) and return the response: status, headers, body (text) or bodyBase64 (binary), final url " +
+      "capturing device's egress) and return the response: status, headers, body (text) or bodyBinaryBytes (the size of a binary body, whose bytes are not returned), final url " +
       'after redirects, timingMs and proxyUsed. ' +
       BUILD_FROM_CAPTURE +
       ' Secrets in the response are masked: header values (Set-Cookie, Authorization, tokens; cookie names kept), ' +
@@ -394,7 +401,7 @@ export const REPLAY_TOOLS: readonly RouteToolSpec[] = [
     description:
       'Read an async replay job by id (from send_proxied_request, or a jobId from send_proxied_request_batch, with async=true). ' +
       'Returns {id, status: pending|running|completed|failed, createdAt, completedAt, result, error}; result is the ' +
-      'response (status, headers, body or bodyBase64, url, timingMs, proxyUsed) once completed, with secrets in headers, ' +
+      'response (status, headers, body or bodyBinaryBytes for a binary body, url, timingMs, proxyUsed) once completed, with secrets in headers, ' +
       'url and body masked and the body capped at maxBodyChars. Jobs are kept in memory for about 10 minutes after they finish.',
     method: 'GET',
     route: '/v1/proxied-request/job/:id',
@@ -422,7 +429,7 @@ export const REPLAY_TOOLS: readonly RouteToolSpec[] = [
     description:
       'List recent replayed requests, newest first (kept in memory, last 200, cleared on restart). Each entry has the ' +
       'request (url, method, headers, body, proxyType, proxyLabel) and the outcome (status completed|failed, ' +
-      'responseStatus, responseHeaders, responseBody or responseBodyBase64, timingMs, error). Secret header values ' +
+      'responseStatus, responseHeaders, responseBody or responseBodyBinaryBytes for a binary body, timingMs, error). Secret header values ' +
       '(Authorization, Cookie, Set-Cookie, tokens, API keys) are masked with cookie names kept, as are secret query ' +
       'values in url, secret fields and tokens in the request and response bodies, and proxy credentials in proxyLabel. ' +
       'Every body is capped at maxBodyChars. Use it to find the result of a send that timed out.',

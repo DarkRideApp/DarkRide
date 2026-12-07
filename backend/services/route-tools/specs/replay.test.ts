@@ -391,3 +391,48 @@ describe('replaying a masked capture', () => {
     }, MANAGE)).rejects.toThrow(/index 1: captured request 999999 not found/);
   });
 });
+
+describe('binary bodies', () => {
+  // Protobuf-like bytes carrying a token: the bytes are never handed over, only their size.
+  const bytes = Buffer.concat([Buffer.from([0x0a, 0x24]), Buffer.from('tok-binary-secret-0123456789abcdef!!'), Buffer.from([0x10, 0x01])]);
+  const b64 = bytes.toString('base64');
+
+  it('send_proxied_request gives a binary body as bodyBinaryBytes only', async () => {
+    svc.response = { ...svc.response, body: null, bodyBase64: b64 };
+    const out = await runRouteTool(tool('send_proxied_request'), { url: TARGET, proxy: { type: 'direct' } }, MANAGE) as any;
+    expect(out).not.toHaveProperty('bodyBase64');
+    expect(out.bodyBinaryBytes).toBe(bytes.length);
+    expect(JSON.stringify(out)).not.toContain(b64.slice(4, 20));
+  });
+
+  it('leaves bodyBinaryBytes out for a text body', async () => {
+    const out = await runRouteTool(tool('send_proxied_request'), { url: TARGET, proxy: { type: 'direct' } }, MANAGE) as any;
+    expect(out).not.toHaveProperty('bodyBinaryBytes');
+    expect(out).not.toHaveProperty('bodyBase64');
+  });
+
+  it('batch results and job results give only the size', async () => {
+    svc.response = { ...svc.response, body: null, bodyBase64: b64 };
+    const batch = await runRouteTool(tool('send_proxied_request_batch'), {
+      requests: [{ url: TARGET, proxy: { type: 'direct' } }], async: false,
+    }, MANAGE) as any;
+    expect(batch.results[0].result).not.toHaveProperty('bodyBase64');
+    expect(batch.results[0].result.bodyBinaryBytes).toBe(bytes.length);
+    svc.jobs.set('job_3_3', { id: 'job_3_3', status: 'completed', createdAt: 'a', completedAt: 'b', result: svc.response, error: null });
+    const job = await runRouteTool(tool('get_proxied_request_job'), { id: 'job_3_3' }, READ) as any;
+    expect(job.result).not.toHaveProperty('bodyBase64');
+    expect(job.result.bodyBinaryBytes).toBe(bytes.length);
+  });
+
+  it('history gives the response body size only', async () => {
+    svc.history = [{
+      id: 'req_b', url: TARGET, method: 'GET', headers: {}, body: null, proxyType: 'direct', proxyLabel: 'direct',
+      status: 'completed', responseStatus: 200, responseHeaders: {}, responseBody: null, responseBodyBase64: b64,
+      timingMs: 1, error: null, createdAt: 'a', completedAt: 'b',
+    }];
+    const [e] = await runRouteTool(tool('list_proxied_request_history'), {}, READ) as any[];
+    expect(e).not.toHaveProperty('responseBodyBase64');
+    expect(e.responseBodyBinaryBytes).toBe(bytes.length);
+    expect(JSON.stringify(e)).not.toContain(b64.slice(4, 20));
+  });
+});
