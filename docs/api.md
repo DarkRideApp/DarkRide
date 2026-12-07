@@ -251,6 +251,8 @@ Users, API keys, OAuth tokens and script authors that held `core.credentials:rea
 
 The MCP tools (`list_credentials`, `search_credentials`, `list_proxies`) always return masked values, whatever the caller's scopes.
 
+Captured traffic is masked the same way in every tool that returns it: `get_request_detail`, `query_session_traffic`, `search_traffic`, `search_api_traffic`, `list_saved_traffic`, `get_latest_saved_traffic`, `get_websocket_messages` and `get_api_endpoint`. Secret-bearing header values, query values and body fields with secret-looking names, and token-shaped values (JWTs, bearer credentials, long key-like strings) are shown as `********`; names, shapes and other values stay readable. A body is masked before it is cut, including one that is not valid JSON. `get_request_detail` and `query_session_traffic` return headers as an object and give a binary response body only as `responseBodyBinaryBytes`. This holds whatever the caller's scopes and wherever the tool runs (MCP, the in-app agent, automations, `POST /v1/tools/:name`). The REST traffic routes used by the UI return captured values as stored.
+
 ## Client certificates
 
 | Method | Path | Description |

@@ -246,6 +246,21 @@ describe('traffic route tools: saved traffic', () => {
       expect(out.responseBody).toContain(`[truncated: showing ${SAVED_LATEST_BODY_CHARS} of ${SAVED_LATEST_BODY_CHARS + 500} characters]`);
     });
 
+    it('masks secret query values and secret body fields', async () => {
+      seedSaved(db, {
+        url: 'https://api.example.com/v1/login?access_token=qs-secret&page=1',
+        requestBody: JSON.stringify({ username: 'ann', password: 'hunter2' }),
+        responseBody: '{"refreshToken":"rt-secret","user":{"id":1},"pad":"' + 'x'.repeat(SAVED_LATEST_BODY_CHARS),
+      });
+      for (const [name, args] of [['get_latest_saved_traffic', { url: '/v1/login' }], ['list_saved_traffic', {}]] as const) {
+        const out = (await runRouteTool(tool(name), args, READ)) as any;
+        const text = JSON.stringify(out);
+        for (const secret of ['qs-secret', 'hunter2', 'rt-secret']) expect(text).not.toContain(secret);
+        const entry = name === 'list_saved_traffic' ? out.items[0] : out;
+        expect(entry.url).toBe(`https://api.example.com/v1/login?access_token=${MASKED_VALUE}&page=1`);
+      }
+    });
+
     it('fails with 404 when nothing matches', async () => {
       await expect(runRouteTool(tool('get_latest_saved_traffic'), { url: 'example.org' }, READ)).rejects.toThrow(/404/);
     });
@@ -373,6 +388,17 @@ describe('traffic route tools: get_websocket_messages', () => {
     db = createTestDb();
     registerTrafficEndpoints(db as any);
     wsId = seedCaptured(db, { requestUrl: 'wss://ws.example.com/socket', responseStatus: 101, type: 'websocket' } as any);
+  });
+
+  it('masks secret fields and tokens in frame payloads', async () => {
+    seedFrames(2, (i) => ({
+      payload: i === 0 ? '{"type":"auth","token":"ws-secret","seq":0}' : 'Bearer abcdef123456 {"seq":1}',
+    }));
+    const out = (await runRouteTool(tool('get_websocket_messages'), { trafficId: wsId }, READ)) as any;
+    const text = JSON.stringify(out);
+    expect(text).not.toContain('ws-secret');
+    expect(text).not.toContain('abcdef123456');
+    expect(JSON.parse(out.items[0].payload)).toEqual({ type: 'auth', token: MASKED_VALUE, seq: 0 });
   });
 
   it('returns the default page with paging info', async () => {

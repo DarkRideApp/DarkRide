@@ -106,6 +106,10 @@ export const CASES: Case[] = [
     task: 'Ask iPhone device 00008110-0001 right now whether HTTPS capture is set up; do not use a cached answer.',
     accept: ['get_ios_capture_status'],
   },
+  {
+    task: 'Show me the full request and response for captured traffic entry 4512, including its headers.',
+    accept: ['get_request_detail'],
+  },
 ];
 
 const SYSTEM =

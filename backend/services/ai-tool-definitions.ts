@@ -8,7 +8,7 @@ import AdmZip from 'adm-zip';
 import type { AppDatabase } from '../db/index';
 import * as schema from '../db/schema';
 import type { AiToolRegistry, ToolExecContext } from './ai-tools';
-import { SAMPLE_BODY_MAX_CHARS, maskQuerySamples, maskSampleBody, maskSampleHeaders, maskStoredSpec } from './captured-sample-masking';
+import { SAMPLE_BODY_MAX_CHARS, maskCapturedTraffic, maskCapturedUrl, maskQuerySamples, maskSampleBody, maskSampleHeaders, maskStoredSpec } from './captured-sample-masking';
 import { currentCaller, mayStartAiRun } from '../auth/request-caller';
 import type { ImageToolResult } from './mcp-server';
 import type { PythonBridgeManager } from './python-bridge';
@@ -19,7 +19,7 @@ import type { AutomationScheduler } from './automation-scheduler';
 import { validateScheduleConfig } from './schedule-validator';
 import { registerApiGetTool } from './api-get-tool';
 import { registerRouteTools, ROUTE_TOOL_SPECS } from './route-tools';
-import { formatCredential, maskPassword, maskProxyUrl } from './secret-masking';
+import { MASKED_VALUE, formatCredential, maskPassword, maskProxyUrl } from './secret-masking';
 import { claimAutomation } from './automation-authors';
 import type { AutomationCompiler } from './automation-compiler';
 import type { CaptureSessionManager } from './capture-session-manager';
@@ -140,6 +140,12 @@ async function spawnWaitCollectStop(
  * error at execute() time if their required service handle is missing
  * rather than silently failing.
  */
+/** What the captured-traffic tools mask, for their descriptions. */
+const TRAFFIC_MASK_NOTE =
+  `Captured values that look like credentials (auth, cookie and key headers, secret-named body fields and query ` +
+  `values, tokens, JWTs) are shown as ${MASKED_VALUE}; names and shapes stay readable. Headers are returned as ` +
+  `an object; a binary response body is given only as responseBodyBinaryBytes.`;
+
 export function registerAllTools(
   registry: AiToolRegistry,
   db: AppDatabase,
@@ -192,7 +198,8 @@ export function registerAllTools(
   registry.register({
     name: 'query_session_traffic',
     description:
-      'Query captured HTTP traffic for a specific session. Supports filtering by URL pattern, method, and status code. Returns traffic entries with request/response bodies truncated to 2000 chars.',
+      'Query captured HTTP traffic for a specific session. Supports filtering by URL pattern, method, and status code. ' +
+      TRAFFIC_MASK_NOTE + ' Bodies are cut to 2000 chars.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -235,11 +242,7 @@ export function registerAllTools(
         .orderBy(desc(schema.capturedTraffic.id))
         .limit(limit)
         .all();
-      return rows.map((r) => ({
-        ...r,
-        requestBody: truncate(r.requestBody, 2000),
-        responseBody: truncate(r.responseBody, 2000),
-      }));
+      return rows.map((r) => maskCapturedTraffic(r, 2000));
     },
   });
 
@@ -304,7 +307,7 @@ export function registerAllTools(
   registry.register({
     name: 'search_traffic',
     description:
-      'Search captured HTTP traffic with optional filters. Supports filtering by session ID, hostname, path, method, and status code. Returns summary fields only (no full bodies).',
+      'Search captured HTTP traffic with optional filters. Supports filtering by session ID, hostname, path, method, and status code. Returns summary fields only (no full bodies). Secret query values in requestUrl are shown as ' + MASKED_VALUE + '.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -382,14 +385,14 @@ export function registerAllTools(
         query = query.where(and(...conditions)) as typeof query;
       }
 
-      return query.all();
+      return query.all().map((r) => ({ ...r, requestUrl: maskCapturedUrl(r.requestUrl) }));
     },
   });
 
   registry.register({
     name: 'get_request_detail',
     description:
-      'Get full details of a captured traffic entry by ID, with bodies truncated to 2500 chars.',
+      'Get full details of a captured traffic entry by ID. ' + TRAFFIC_MASK_NOTE + ' Bodies are cut to 2500 chars.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -406,12 +409,7 @@ export function registerAllTools(
         .where(eq(schema.capturedTraffic.id, params.id))
         .all();
       if (rows.length === 0) return { error: 'Traffic entry not found' };
-      const r = rows[0];
-      return {
-        ...r,
-        requestBody: truncate(r.requestBody, 2500),
-        responseBody: truncate(r.responseBody, 2500),
-      };
+      return maskCapturedTraffic(rows[0], 2500);
     },
   });
 
@@ -3056,7 +3054,7 @@ export function registerAllTools(
 
   registry.register({
     name: 'search_api_traffic',
-    description: 'Search captured HTTP traffic for specific URLs or patterns.',
+    description: 'Search captured HTTP traffic for specific URLs or patterns. Secret query values in requestUrl are shown as ' + MASKED_VALUE + '.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -3091,7 +3089,7 @@ export function registerAllTools(
       } else if (conditions.length > 1) {
         query = query.where(and(...conditions)) as typeof query;
       }
-      return query.all();
+      return query.all().map((r) => ({ ...r, requestUrl: maskCapturedUrl(r.requestUrl) }));
     },
   });
 
