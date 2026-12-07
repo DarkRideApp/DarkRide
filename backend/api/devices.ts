@@ -1,4 +1,5 @@
 import { mkdirSync, writeFileSync } from 'fs';
+import { WdaError } from '../services/ios/wda-client';
 import { join } from 'path';
 import { getDataRoot } from '../config/paths';
 import { eq } from 'drizzle-orm';
@@ -18,6 +19,28 @@ const SCREENSHOT_PATH = process.env.SCREENSHOT_PATH || join(getDataRoot(), 'scre
 
 // Track devices where iOS screenshot is known-unavailable so we log once, not every poll.
 const iosScreenshotUnavailable = new Set<string>();
+
+/**
+ * Answer a failed WDA element search with what went wrong, not a blanket 400:
+ * 404 when WDA found nothing, 400 for a selector WDA cannot use, 503 when WDA
+ * is not running or not reachable, 502 for any other WDA error, 500 otherwise.
+ */
+export function sendWdaFindError(res: any, err: unknown): void {
+  const message = err instanceof Error ? err.message.slice(0, 500) : String(err);
+  if (err instanceof WdaError) {
+    if (err.wdaError === 'no such element') {
+      res.status(404).json({ success: false, error: 'Element not found' });
+    } else if (err.wdaError === 'invalid selector' || err.wdaError === 'invalid argument' || /empty selector/.test(err.message)) {
+      res.status(400).json({ success: false, error: message });
+    } else if (err.kind === 'unreachable') {
+      res.status(503).json({ success: false, error: message });
+    } else {
+      res.status(502).json({ success: false, error: message });
+    }
+    return;
+  }
+  res.status(500).json({ success: false, error: message });
+}
 
 export function registerDeviceEndpoints(deviceManager: DeviceManager, db?: AppDatabase, iosDeviceManager?: IosDeviceManager): void {
   // Helper to look up device platform from DB
@@ -594,7 +617,7 @@ export function registerDeviceEndpoints(deviceManager: DeviceManager, db?: AppDa
       res.json({ success: true, data: element });
     } catch (err: any) {
       error(`Failed to find element on ${req.params.id}: ${err.message}`);
-      res.status(400).json({ success: false, error: 'Element not found' });
+      sendWdaFindError(res, err);
     }
   }, { requires: ['core.devices:read'] });
 
@@ -619,7 +642,7 @@ export function registerDeviceEndpoints(deviceManager: DeviceManager, db?: AppDa
       res.json({ success: true, data: elements });
     } catch (err: any) {
       error(`Failed to find elements on ${req.params.id}: ${err.message}`);
-      res.status(400).json({ success: false, error: 'Element search failed' });
+      sendWdaFindError(res, err);
     }
   }, { requires: ['core.devices:read'] });
 
@@ -661,8 +684,10 @@ export function registerDeviceEndpoints(deviceManager: DeviceManager, db?: AppDa
         res.status(400).json({ success: false, error: 'iOS support not available' });
         return;
       }
-      const crashes = await iosDeviceManager.listCrashLogs(deviceId);
-      res.json({ success: true, data: crashes });
+      const contains = typeof req.query.contains === 'string' ? req.query.contains : undefined;
+      const { items, total } = await iosDeviceManager.listCrashLogs(deviceId, { contains });
+      // Newest first, cut to CRASH_LIST_LIMIT; total counts every match on the device.
+      res.json({ success: true, data: items, total });
     } catch (err: any) {
       error(`Failed to list crash logs for ${req.params.id}: ${err.message}`);
       res.status(500).json({ success: false, error: 'Failed to list crash logs' });

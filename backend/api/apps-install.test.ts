@@ -48,11 +48,12 @@ function createMockDeviceManager(): any {
 describe('APK Install Endpoint', () => {
   let db: BetterSQLite3Database<typeof schema>;
   let app: express.Express;
+  let dm: any;
 
   beforeEach(() => {
     db = createTestDb();
     clearEndpoints();
-    const dm = createMockDeviceManager();
+    dm = createMockDeviceManager();
     registerAppEndpoints(dm, db as any);
     app = express();
     app.use(express.json());
@@ -66,6 +67,23 @@ describe('APK Install Endpoint', () => {
 
     expect(res.status).toBe(400);
     expect(res.body.error).toContain('apkVersionId');
+  });
+
+  it.each([['a string', '5'], ['zero', 0], ['a negative number', -3], ['a fraction', 1.5], ['an object', { id: 1 }]])(
+    'POST /v1/apps/install/:deviceId refuses apkVersionId as %s',
+    async (_label, apkVersionId) => {
+      const res = await request(app).post('/v1/apps/install/device123').send({ apkVersionId });
+      expect(res.status).toBe(400);
+      expect(res.body.error).toBe('apkVersionId must be a positive integer');
+    },
+  );
+
+  it('POST /v1/apps/install/:deviceId refuses an offline device before looking anything up', async () => {
+    dm.isOnline.mockReturnValue(false);
+    const res = await request(app).post('/v1/apps/install/gone-device').send({ apkVersionId: 999 });
+    expect(res.status).toBe(400);
+    expect(res.body.error).toBe('Device is not online');
+    expect(dm.isOnline).toHaveBeenCalledWith('gone-device');
   });
 
   it('POST /v1/apps/install/:deviceId returns 404 for unknown version', async () => {

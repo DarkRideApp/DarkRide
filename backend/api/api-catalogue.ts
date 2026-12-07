@@ -9,6 +9,7 @@ import {
   getEndpointSessionsRaw,
   listGroups,
   createGroup,
+  groupExists,
   updateGroup,
   deleteGroup,
   assignHostnameToGroup,
@@ -22,6 +23,26 @@ import {
   storeResponseSpec,
 } from '../services/api-catalogue';
 import { inferResponseSpec } from '../services/response-spec-inferrer';
+
+/** A route param or body value as a positive integer id, or null. */
+function positiveId(value: unknown): number | null {
+  const n = typeof value === 'string' && /^\d+$/.test(value) ? Number(value) : value;
+  return typeof n === 'number' && Number.isInteger(n) && n > 0 ? n : null;
+}
+
+/** A group id from the URL that names an existing group; answers 400 or 404 itself and returns null otherwise. */
+function existingGroupId(db: AppDatabase, raw: string, res: any): number | null {
+  const id = positiveId(raw);
+  if (id === null) {
+    res.status(400).json({ success: false, error: 'Invalid group id' });
+    return null;
+  }
+  if (!groupExists(db, id)) {
+    res.status(404).json({ success: false, error: 'Group not found' });
+    return null;
+  }
+  return id;
+}
 
 export function registerApiCatalogueEndpoints(db: AppDatabase): void {
   // GET /v1/api-catalogue/endpoints — list with filters
@@ -87,8 +108,21 @@ export function registerApiCatalogueEndpoints(db: AppDatabase): void {
       res.status(400).json({ success: false, error: 'Invalid endpoint id' });
       return;
     }
-    const { groupId } = req.body;
-    if (assignGroup(db, id, groupId ?? null)) {
+    // null or a missing groupId ungroups the endpoint; anything else must name an existing group.
+    const rawGroupId = req.body?.groupId ?? null;
+    let groupId: number | null = null;
+    if (rawGroupId !== null) {
+      groupId = positiveId(rawGroupId);
+      if (groupId === null) {
+        res.status(400).json({ success: false, error: 'groupId must be a positive integer or null' });
+        return;
+      }
+      if (!groupExists(db, groupId)) {
+        res.status(404).json({ success: false, error: 'Group not found' });
+        return;
+      }
+    }
+    if (assignGroup(db, id, groupId)) {
       res.json({ success: true });
     } else {
       res.status(404).json({ success: false, error: 'Endpoint not found' });
@@ -133,7 +167,7 @@ export function registerApiCatalogueEndpoints(db: AppDatabase): void {
   // POST /v1/api-catalogue/groups — create group
   registerEndpoint('POST', '/v1/api-catalogue/groups', (req, res) => {
     const { name, description, notes } = req.body;
-    if (!name || typeof name !== 'string') {
+    if (typeof name !== 'string' || name.trim() === '') {
       res.status(400).json({ success: false, error: 'name is required' });
       return;
     }
@@ -156,9 +190,17 @@ export function registerApiCatalogueEndpoints(db: AppDatabase): void {
       res.status(400).json({ success: false, error: 'Invalid group id' });
       return;
     }
-    const { name, description, notes } = req.body;
+    const { name, description, notes } = req.body ?? {};
+    if (name === undefined && description === undefined && notes === undefined) {
+      res.status(400).json({ success: false, error: 'Nothing to update: give name, description or notes' });
+      return;
+    }
+    if (name !== undefined && (typeof name !== 'string' || name.trim() === '')) {
+      res.status(400).json({ success: false, error: 'name must be a non-empty string' });
+      return;
+    }
     try {
-      if (updateGroup(db, id, { name, description, notes })) {
+      if (updateGroup(db, id, { name: name?.trim(), description, notes })) {
         res.json({ success: true });
       } else {
         res.status(404).json({ success: false, error: 'Group not found' });
@@ -188,11 +230,8 @@ export function registerApiCatalogueEndpoints(db: AppDatabase): void {
 
   // POST /v1/api-catalogue/groups/:id/assign-hostname — bulk assign hostname
   registerEndpoint('POST', '/v1/api-catalogue/groups/:id/assign-hostname', (req, res) => {
-    const id = parseInt(req.params.id, 10);
-    if (isNaN(id)) {
-      res.status(400).json({ success: false, error: 'Invalid group id' });
-      return;
-    }
+    const id = existingGroupId(db, req.params.id, res);
+    if (id === null) return;
     const { hostname } = req.body;
     if (!hostname || typeof hostname !== 'string') {
       res.status(400).json({ success: false, error: 'hostname is required' });
@@ -215,13 +254,10 @@ export function registerApiCatalogueEndpoints(db: AppDatabase): void {
 
   // POST /v1/api-catalogue/groups/:id/patterns — add pattern
   registerEndpoint('POST', '/v1/api-catalogue/groups/:id/patterns', (req, res) => {
-    const id = parseInt(req.params.id, 10);
-    if (isNaN(id)) {
-      res.status(400).json({ success: false, error: 'Invalid group id' });
-      return;
-    }
+    const id = existingGroupId(db, req.params.id, res);
+    if (id === null) return;
     const { pattern, patternType = 'exact' } = req.body;
-    if (!pattern || typeof pattern !== 'string') {
+    if (typeof pattern !== 'string' || pattern.trim() === '') {
       res.status(400).json({ success: false, error: 'pattern is required' });
       return;
     }
@@ -268,11 +304,8 @@ export function registerApiCatalogueEndpoints(db: AppDatabase): void {
 
   // POST /v1/api-catalogue/groups/:id/apply-patterns — bulk apply patterns
   registerEndpoint('POST', '/v1/api-catalogue/groups/:id/apply-patterns', (req, res) => {
-    const id = parseInt(req.params.id, 10);
-    if (isNaN(id)) {
-      res.status(400).json({ success: false, error: 'Invalid group id' });
-      return;
-    }
+    const id = existingGroupId(db, req.params.id, res);
+    if (id === null) return;
     const count = applyGroupPatterns(db, id);
     res.json({ success: true, count });
   }, { requires: ['core.traffic:manage'] });

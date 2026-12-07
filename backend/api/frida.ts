@@ -18,6 +18,12 @@ import { fridaServerNeedsRepush } from './frida-version';
 const execFileAsync = promisify(execFile);
 const { log, error: logError } = createLoggers('frida');
 
+/** An error's message, cut short for a status answer. */
+function shortError(err: unknown): string {
+  const msg = err instanceof Error ? err.message : String(err ?? 'unknown error');
+  return msg.length > 300 ? `${msg.slice(0, 300)}...` : msg;
+}
+
 export function registerFridaEndpoints(db: AppDatabase, releaseManager: FridaReleaseManager, bridgeManager: PythonBridgeManager, deviceManager?: DeviceManager): void {
   // --- Script CRUD ---
 
@@ -154,12 +160,21 @@ export function registerFridaEndpoints(db: AppDatabase, releaseManager: FridaRel
   const callFridaBridge = (deviceId: string, method: string, params: Record<string, any> = {}) =>
     callFridaBridgeShared(bridgeManager, deviceId, method, params);
 
+  // status: 'running' (Frida answered), 'stopped' (the device bridge is up but Frida did not answer),
+  // or 'unavailable' (the device bridge could not be started or reached, so Frida was never asked).
   registerEndpoint('GET', '/v1/frida/status/:deviceId', async (req, res) => {
+    const deviceId = req.params.deviceId;
     try {
-      const apps = await callFridaBridge(req.params.deviceId, 'frida_list_apps', {});
-      res.json({ success: true, data: { status: 'running', appCount: apps.length } });
-    } catch {
-      res.json({ success: true, data: { status: 'stopped' } });
+      await bridgeManager.getBridge(deviceId);
+    } catch (err: any) {
+      res.json({ success: true, data: { status: 'unavailable', error: shortError(err) } });
+      return;
+    }
+    try {
+      const apps = await callFridaBridge(deviceId, 'frida_list_apps', {});
+      res.json({ success: true, data: { status: 'running', appCount: Array.isArray(apps) ? apps.length : 0 } });
+    } catch (err: any) {
+      res.json({ success: true, data: { status: 'stopped', error: shortError(err) } });
     }
   }, { requires: ['core.frida:read'] });
 

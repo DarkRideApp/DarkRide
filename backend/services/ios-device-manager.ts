@@ -206,6 +206,30 @@ function truthy(v: string | null | undefined): boolean {
   return /^(1|true|yes|on)$/i.test((v ?? '').trim());
 }
 
+/** Most crash reports one listing returns. */
+export const CRASH_LIST_LIMIT = 50;
+
+/** `Name-2026-12-01-101010.ips` (also with a `.000` millisecond part) -> a sortable `20261201101010`. */
+function crashReportStamp(filename: string): string | null {
+  const m = filename.match(/(\d{4})-(\d{2})-(\d{2})-(\d{6})/);
+  return m ? `${m[1]}${m[2]}${m[3]}${m[4]}` : null;
+}
+
+/**
+ * Crash reports newest first by the date in the file name. Names without a
+ * date (e.g. a bare `JetsamEvent.ips`) go after every dated one, by name.
+ */
+export function sortCrashReportsNewestFirst<T extends { filename: string; path: string }>(reports: T[]): T[] {
+  return [...reports].sort((a, b) => {
+    const sa = crashReportStamp(a.filename);
+    const sb = crashReportStamp(b.filename);
+    if (sa && sb && sa !== sb) return sa < sb ? 1 : -1;
+    if (sa && !sb) return -1;
+    if (!sa && sb) return 1;
+    return a.path.localeCompare(b.path);
+  });
+}
+
 export class IosDeviceManager {
   private onlineDevices = new Set<string>();
   private busyDevices = new Map<string, { at: number; reason: BusyReason }>();
@@ -1446,9 +1470,20 @@ export class IosDeviceManager {
     return isDisplayAsleep(png);
   }
 
-  async listCrashLogs(deviceId: string): Promise<Array<{ filename: string; path: string }>> {
+  /**
+   * Crash reports on the device, newest first (by the date in the file name),
+   * optionally only those whose name or path contains `contains`, cut to
+   * `limit`. `total` counts every match before the cut.
+   */
+  async listCrashLogs(
+    deviceId: string,
+    opts: { contains?: string; limit?: number } = {},
+  ): Promise<{ items: Array<{ filename: string; path: string }>; total: number }> {
     const files = await this.client.listCrashReports(deviceId);
-    return files.slice(0, 50).map((f) => ({ filename: f.split('/').pop() ?? f, path: f }));
+    const needle = opts.contains?.trim().toLowerCase() || null;
+    const all = sortCrashReportsNewestFirst(files.map((f) => ({ filename: f.split('/').pop() ?? f, path: f })))
+      .filter((c) => !needle || c.path.toLowerCase().includes(needle));
+    return { items: all.slice(0, opts.limit ?? CRASH_LIST_LIMIT), total: all.length };
   }
 
   async getCrashLog(deviceId: string, logPath: string): Promise<{ content: string }> {

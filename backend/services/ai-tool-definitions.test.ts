@@ -3697,3 +3697,44 @@ class AuthManager {
     });
   });
 });
+
+describe('get_api_endpoint masks captured samples', () => {
+  const JWT = 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.c2lnbmF0dXJlLXZhbHVl';
+
+  it('masks secret headers, body fields, query samples and spec examples; keeps the rest', async () => {
+    const db = createTestDb();
+    const registry = new AiToolRegistry();
+    registerAllTools(registry, db as any, {});
+    const now = new Date();
+    const ep = db.insert(schema.apiEndpoints).values({
+      method: 'POST',
+      hostname: 'api.example.com',
+      pathPattern: '/v1/login',
+      firstSeen: now,
+      lastSeen: now,
+      sampleRequestHeaders: JSON.stringify({ Authorization: 'Bearer live-secret', Accept: 'application/json' }),
+      sampleRequestBody: JSON.stringify({ username: 'ann', password: 'hunter2' }),
+      sampleResponseStatus: 200,
+      sampleResponseHeaders: JSON.stringify({ 'Set-Cookie': 'sid=abc123; Path=/', 'Content-Type': 'application/json' }),
+      sampleResponseBody: JSON.stringify({ accessToken: 'tok', refresh: JWT, user: { name: 'Ann' } }),
+      responseSpec: JSON.stringify({ type: 'object', properties: { accessToken: { type: 'string', examples: ['tok'] } } }),
+    }).run();
+    const endpointId = Number(ep.lastInsertRowid);
+    db.insert(schema.apiEndpointQueryParams).values([
+      { endpointId, paramName: 'api_key', sampleValues: JSON.stringify(['k1']), firstSeen: now, lastSeen: now },
+      { endpointId, paramName: 'lang', sampleValues: JSON.stringify(['en']), firstSeen: now, lastSeen: now },
+    ]).run();
+
+    const out = await registry.executeTool('get_api_endpoint', { endpointId });
+    const text = JSON.stringify(out);
+    for (const secret of ['live-secret', 'hunter2', 'abc123', '"tok"', JWT, 'k1']) expect(text).not.toContain(secret);
+
+    expect(out.sampleRequestHeaders).toEqual({ Authorization: 'Bearer ********', Accept: 'application/json' });
+    expect(JSON.parse(out.sampleRequestBody)).toEqual({ username: 'ann', password: '********' });
+    expect(out.sampleResponseHeaders['Content-Type']).toBe('application/json');
+    expect(JSON.parse(out.sampleResponseBody).user).toEqual({ name: 'Ann' });
+    expect(out.responseSpec.properties.accessToken.examples).toEqual(['********']);
+    expect(out.queryParams.find((p: any) => p.paramName === 'lang').sampleValues).toEqual(['en']);
+    expect(out.hostname).toBe('api.example.com');
+  });
+});

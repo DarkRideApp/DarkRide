@@ -435,8 +435,29 @@ describe('AI summary gate', () => {
     vi.spyOn(engine as any, 'findPreviousVersion').mockReturnValue({ id: oldVersionId });
     const runSpy = vi.spyOn(engine as any, 'runDiff').mockResolvedValue(undefined);
 
-    expect(engine.triggerDiffManual(newVersionId, { allowAiSummary: false })).toEqual({ started: true });
-    expect(runSpy).toHaveBeenCalledWith(newVersionId, oldVersionId, expect.any(Number), false);
+    const result = engine.triggerDiffManual(newVersionId, { allowAiSummary: false });
+    expect(result).toEqual({ started: true, reportId: expect.any(Number), compareVersionId: oldVersionId });
+    expect(runSpy).toHaveBeenCalledWith(newVersionId, oldVersionId, result.reportId, false);
+  });
+
+  it('triggerDiffManual returns the report id of the run it started, and of the run already going', async () => {
+    const { engine, db } = setupEngine();
+    const { oldVersionId, newVersionId, reportId } = seedPreCheckScenario(db, { newState: 'local', oldState: 'local' });
+    vi.spyOn(engine as any, 'findPreviousVersion').mockReturnValue({ id: oldVersionId });
+    vi.spyOn(engine as any, 'runDiff').mockReturnValue(new Promise(() => {})); // stays running
+
+    const first = engine.triggerDiffManual(newVersionId, { allowAiSummary: true });
+    expect(first).toEqual({ started: true, reportId, compareVersionId: oldVersionId });
+    const row = db.select().from(schema.apkDiffReports).where(eq(schema.apkDiffReports.id, reportId)).all()[0];
+    expect(row.status).toBe('in_progress');
+
+    const second = engine.triggerDiffManual(newVersionId, { allowAiSummary: true });
+    expect(second).toEqual({
+      started: false,
+      reason: 'Diff already running for this version',
+      reportId,
+      compareVersionId: oldVersionId,
+    });
   });
 
   it.each([

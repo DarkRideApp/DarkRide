@@ -38,6 +38,8 @@ interface SavedTrafficItem {
 function SavedTrafficTab() {
   const ws = useWebSocket();
   const [items, setItems] = useState<SavedTrafficItem[]>([]);
+  // The route returns the newest page only (default 200); total counts every match.
+  const [total, setTotal] = useState(0);
   const [loading, setLoading] = useState(true);
   const [expandedId, setExpandedId] = useState<number | null>(null);
   const [search, setSearch] = useState('');
@@ -48,9 +50,12 @@ function SavedTrafficTab() {
     try {
       const params = search ? `?url=${encodeURIComponent(search)}` : '';
       const res = await ws.sendRestApi('GET', `/v1/traffic/saved${params}`);
-      setItems(res.body?.data || []);
+      const data: SavedTrafficItem[] = res.body?.data || [];
+      setItems(data);
+      setTotal(typeof res.body?.total === 'number' ? res.body.total : data.length);
     } catch {
       setItems([]);
+      setTotal(0);
     } finally {
       setLoading(false);
     }
@@ -64,6 +69,7 @@ function SavedTrafficTab() {
     try {
       await ws.sendRestApi('DELETE', `/v1/traffic/saved/${id}`);
       setItems(prev => prev.filter(i => i.id !== id));
+      setTotal(prev => Math.max(0, prev - 1));
     } catch {}
   };
 
@@ -71,6 +77,7 @@ function SavedTrafficTab() {
     try {
       await ws.sendRestApi('DELETE', '/v1/traffic/saved');
       setItems([]);
+      setTotal(0);
     } catch {}
   };
 
@@ -102,6 +109,11 @@ function SavedTrafficTab() {
           onChange={e => setSearch(e.target.value)}
           style={{ flex: 1, maxWidth: 400 }}
         />
+        {total > items.length && (
+          <span style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
+            Showing the newest {items.length} of {total}
+          </span>
+        )}
         {items.length > 0 && (
           <button
             className="btn btn-sm btn-danger"
@@ -137,7 +149,7 @@ function SavedTrafficTab() {
               {showClearAllConfirm && (
                 <ConfirmDialog
                   title="Clear All Saved Traffic"
-                  message={`Are you sure you want to delete all ${items.length} saved traffic entries? This action cannot be undone.`}
+                  message={`Are you sure you want to delete all ${total} saved traffic entries? This action cannot be undone.`}
                   confirmLabel="Clear All"
                   onConfirm={() => { handleDeleteAll(); setShowClearAllConfirm(false); }}
                   onCancel={() => setShowClearAllConfirm(false)}

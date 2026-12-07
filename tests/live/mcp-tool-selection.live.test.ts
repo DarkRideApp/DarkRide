@@ -76,6 +76,28 @@ export const CASES: Case[] = [
     task: 'iPhone device 00008110-0001 has never been set up for HTTPS capture. Set it up so its traffic can be captured.',
     accept: ['enable_ios_capture', 'get_ios_capture_status'],
   },
+  // These lean on descriptions that now say more: newest-first crash lists, the Frida bridge state,
+  // the reportId a diff run returns, per-device saved traffic, and masked catalogue samples.
+  {
+    task: 'Which crash on iPhone device 00008110-0001 is the most recent one for ExampleApp?',
+    accept: ['list_ios_crash_reports'],
+  },
+  {
+    task: 'Frida tools keep failing on device emulator-5554. Is it Frida itself or the device bridge?',
+    accept: ['get_frida_status'],
+  },
+  {
+    task: 'Re-run the diff for APK version 88 and tell me the report id of that run.',
+    accept: ['start_apk_diff'],
+  },
+  {
+    task: 'Show the saved traffic that came from device emulator-5554 only.',
+    accept: ['list_saved_traffic'],
+  },
+  {
+    task: 'What headers and body does API catalogue endpoint 17 usually send?',
+    accept: ['get_api_endpoint'],
+  },
 ];
 
 const SYSTEM =

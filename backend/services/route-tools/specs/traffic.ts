@@ -121,8 +121,9 @@ export const TRAFFIC_TOOLS: readonly RouteToolSpec[] = [
     description:
       'Save (bookmark) one captured request into saved traffic, so automations and later sessions can reuse it. ' +
       'trafficId is a captured traffic entry id from search_traffic or query_session_traffic. The saved copy keeps ' +
-      'the URL, method, headers, bodies, status and device. Saved traffic keeps one entry per method + URL: saving ' +
-      'a request whose method and URL are already saved replaces that entry. Returns { saved: true } with no saved ' +
+      'the URL, method, headers, bodies, status and device. Saved traffic keeps one entry per method + URL + device: ' +
+      'saving a request whose method and URL are already saved from the same device replaces that entry, while ' +
+      'the same request from another device is kept beside it. Returns { saved: true } with no saved ' +
       'id; use list_saved_traffic with a url filter to find the entry afterwards.',
     method: 'POST',
     route: '/v1/traffic/saved',
@@ -144,13 +145,14 @@ export const TRAFFIC_TOOLS: readonly RouteToolSpec[] = [
   {
     name: 'list_saved_traffic',
     description:
-      'List saved (bookmarked) traffic entries, newest first, optionally filtered by URL. Each entry has id (use ' +
+      'List saved (bookmarked) traffic entries, newest first, optionally filtered by URL and device. Each entry has id (use ' +
       'with delete_saved_traffic), url, method, responseStatus, deviceId, savedAt, request/response headers and ' +
       'short body previews. Header values that carry credentials (Authorization, Cookie, Set-Cookie, tokens, API ' +
       'keys, sessions) are masked; header names are kept. For a full body use get_latest_saved_traffic. ' +
       `${SAVED_URL_CAVEAT} A url filter that matches nothing fails with "404 No matching saved traffic", which ` +
-      'only means there were no matches. Returns { items, total, returned, dropped }; stoppedForSize: true means ' +
-      'the page was cut short to stay readable, so lower limit or bodyChars to see the rest.',
+      'only means there were no matches. Returns { items, total, offset, returned, nextOffset }: total counts every ' +
+      'match, nextOffset is null on the last page, and stoppedForSize: true means the page was cut short to stay ' +
+      'readable, so lower limit or bodyChars, or page on from nextOffset.',
     method: 'GET',
     route: '/v1/traffic/saved',
     requiredScope: 'core.traffic:read',
@@ -162,30 +164,38 @@ export const TRAFFIC_TOOLS: readonly RouteToolSpec[] = [
           type: 'string',
           description: 'Optional URL filter: an RE2 regex (no lookaround or backreferences), or plain text when it is not one. Omit to list everything.',
         },
+        deviceId: { type: 'string', description: 'Optional: only entries saved from this device (id from list_devices).' },
         limit: {
           type: 'number',
           description: `Most entries to return (default ${SAVED_LIST_DEFAULT_LIMIT}, max ${SAVED_LIST_MAX_LIMIT}).`,
         },
+        offset: { type: 'number', description: 'Entries to skip, for paging (default 0).' },
         bodyChars: {
           type: 'number',
           description: `Characters of each request/response body to include (default ${SAVED_LIST_DEFAULT_BODY_CHARS}, max ${SAVED_LIST_MAX_BODY_CHARS}).`,
         },
       },
     },
-    query: ['url'],
+    query: ['url', 'deviceId', 'offset'],
+    // The route pages too; ask it for no more than the tool will show.
+    queryFrom: (args) => ({ limit: String(clampInt(args.limit, SAVED_LIST_DEFAULT_LIMIT, 1, SAVED_LIST_MAX_LIMIT)) }),
     mutates: false,
-    // The route has no limit; trim here.
-    shape: (data, args) => {
+    shape: (data, args, body) => {
       const rows = Array.isArray(data) ? data : [];
+      const meta = body && typeof body === 'object' ? (body as Record<string, unknown>) : {};
       const limit = clampInt(args.limit, SAVED_LIST_DEFAULT_LIMIT, 1, SAVED_LIST_MAX_LIMIT);
       const bodyChars = clampInt(args.bodyChars, SAVED_LIST_DEFAULT_BODY_CHARS, 0, SAVED_LIST_MAX_BODY_CHARS);
+      const offset = typeof meta.offset === 'number' ? meta.offset : 0;
+      const total = typeof meta.total === 'number' ? meta.total : rows.length;
       const wanted = rows.slice(0, limit).map((r) => formatSavedEntry(r, bodyChars, SAVED_LIST_HEADER_VALUE_CHARS));
       const items = takeWithinBudget(wanted, PAGE_BUDGET_CHARS);
+      const next = offset + items.length;
       return {
         items,
-        total: rows.length,
+        total,
+        offset,
         returned: items.length,
-        dropped: rows.length - items.length,
+        nextOffset: next < total ? next : null,
         ...(items.length < wanted.length ? { stoppedForSize: true } : {}),
       };
     },
@@ -261,10 +271,11 @@ export const TRAFFIC_TOOLS: readonly RouteToolSpec[] = [
     description:
       'Check whether the Frida server on a device answers. deviceId comes from list_devices. It asks the device ' +
       'for its app list through Frida: { status: "running", appCount } means Frida is reachable and ready for ' +
-      'run_frida_script; { status: "stopped" } means it did not answer. "stopped" is also returned for an unknown ' +
-      'deviceId, an offline device, or a device bridge that failed to start, so it is not proof that Frida is ' +
-      'installed but stopped. It does not say whether a script is currently attached; use get_frida_messages for ' +
-      'script output. The first call for a device may take several seconds while its bridge starts.',
+      'run_frida_script; { status: "stopped", error } means the device bridge is up but Frida did not answer ' +
+      '(not started, or crashed); { status: "unavailable", error } means the device bridge could not be started ' +
+      'or reached (unknown or offline device, bridge failure), so Frida was not asked. error says why. It does ' +
+      'not say whether a script is currently attached; use get_frida_messages for script output. The first call ' +
+      'for a device may take several seconds while its bridge starts.',
     method: 'GET',
     route: '/v1/frida/status/:deviceId',
     requiredScope: 'core.frida:read',
@@ -315,13 +326,12 @@ export const TRAFFIC_TOOLS: readonly RouteToolSpec[] = [
       },
       required: ['trafficId'],
     },
-    // The route takes any limit it is given (a negative one reads every frame), so the tool always asks for
-    // the max page and applies the caller's limit in `shape`.
+    // The tool always asks the route for its own max page and applies the caller's limit in `shape`.
     query: ['offset', 'direction'],
     fixedQuery: { limit: String(WS_MAX_LIMIT) },
     mutates: false,
     shape: (data, args) => {
-      // The route answers { data: { items, total, limit, offset } } without `success`, so it is not unwrapped.
+      // The route answers { success, data: { items, total, limit, offset } }; older answers lacked `success`.
       const outer = data && typeof data === 'object' ? (data as Record<string, unknown>) : {};
       const inner = (outer.data && typeof outer.data === 'object' ? outer.data : outer) as Record<string, unknown>;
       const frames = Array.isArray(inner.items) ? inner.items : [];

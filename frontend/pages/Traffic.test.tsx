@@ -428,3 +428,43 @@ describe('Traffic page — live rows respect filters', () => {
   });
 });
 
+
+// The saved-traffic route returns the newest page only; the tab must say when there are more.
+describe('Traffic page — Saved tab total', () => {
+  function savedWs(itemCount: number, total: number): MockWs {
+    const ws = createMockWs();
+    const saved = Array.from({ length: itemCount }, (_, i) => ({
+      id: i + 1, url: `https://api.example.com/s/${i}`, method: 'GET', requestHeaders: null, requestBody: null,
+      responseStatus: 200, responseHeaders: null, responseBody: null, deviceId: null, savedAt: '2025-01-01T00:00:00Z',
+    }));
+    const base = ws.sendRestApi.getMockImplementation()!;
+    ws.sendRestApi.mockImplementation((method: string, path: string) =>
+      method === 'GET' && path.startsWith('/v1/traffic/saved')
+        ? Promise.resolve({ type: 'restapi', id: '2', status: 200, body: { success: true, data: saved, total } })
+        : base(method, path),
+    );
+    return ws;
+  }
+
+  function renderSaved(ws: MockWs) {
+    render(
+      <WebSocketContext.Provider value={ws}>
+        <MemoryRouter initialEntries={['/?tab=saved']}>
+          <Traffic />
+        </MemoryRouter>
+      </WebSocketContext.Provider>,
+    );
+  }
+
+  it('says how many of the total it shows when the list is cut', async () => {
+    renderSaved(savedWs(3, 250));
+    expect(await screen.findByText('Showing the newest 3 of 250')).toBeTruthy();
+  });
+
+  it('says nothing extra when every entry is shown', async () => {
+    const ws = savedWs(3, 3);
+    renderSaved(ws);
+    await waitFor(() => expect(ws.sendRestApi).toHaveBeenCalledWith('GET', '/v1/traffic/saved'));
+    expect(screen.queryByText(/Showing the newest/)).toBeNull();
+  });
+});

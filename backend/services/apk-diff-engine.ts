@@ -553,20 +553,31 @@ export class ApkDiffEngine {
   triggerDiffManual(
     newVersionId: number,
     opts: { allowAiSummary: boolean },
-  ): { started: boolean; reason?: string } {
+  ): { started: boolean; reason?: string; reportId?: number; compareVersionId?: number } {
     if (this.activeRuns.has(newVersionId)) {
-      return { started: false, reason: 'Diff already running for this version' };
+      // Name the run that is already going, so the caller can follow it.
+      const running = this.db
+        .select({ id: schema.apkDiffReports.id, compareVersionId: schema.apkDiffReports.compareVersionId })
+        .from(schema.apkDiffReports)
+        .where(and(eq(schema.apkDiffReports.apkVersionId, newVersionId), eq(schema.apkDiffReports.status, 'in_progress')))
+        .all()[0];
+      return {
+        started: false,
+        reason: 'Diff already running for this version',
+        ...(running ? { reportId: running.id, compareVersionId: running.compareVersionId } : {}),
+      };
     }
     const prev = this.findPreviousVersion(newVersionId);
     if (!prev) {
       return { started: false, reason: 'No previous version with completed analysis found' };
     }
-    this.triggerDiffForVersions(newVersionId, prev.id, opts.allowAiSummary);
-    return { started: true };
+    const reportId = this.triggerDiffForVersions(newVersionId, prev.id, opts.allowAiSummary);
+    return { started: true, reportId, compareVersionId: prev.id };
   }
 
-  private triggerDiffForVersions(newVersionId: number, oldVersionId: number, allowAiSummary = true): void {
-    if (this.activeRuns.has(newVersionId)) return;
+  /** Start a diff run and return its report id (undefined when one is already running). */
+  private triggerDiffForVersions(newVersionId: number, oldVersionId: number, allowAiSummary = true): number | undefined {
+    if (this.activeRuns.has(newVersionId)) return undefined;
 
     // Upsert the diff report row
     const existing = this.db
@@ -624,5 +635,6 @@ export class ApkDiffEngine {
       .finally(() => {
         this.activeRuns.delete(newVersionId);
       });
+    return reportId;
   }
 }

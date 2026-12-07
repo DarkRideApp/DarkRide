@@ -134,6 +134,15 @@ describe('APK_TOOLS specs', () => {
 });
 
 describe('install_apk_version', () => {
+  it('fails fast on an offline device, before any adb call', async () => {
+    const versionId = seedVersion(seedApp(), 100);
+    deviceManager.isOnline.mockReturnValue(false);
+    await expect(
+      runRouteTool(tool('install_apk_version'), { deviceId: 'emulator-5554', versionId }, MANAGE),
+    ).rejects.toThrow('install_apk_version: 400 Device is not online');
+    expect(execFileCalls.calls).toHaveLength(0);
+  });
+
   it('installs the stored APK on the device with adb install -r', async () => {
     const versionId = seedVersion(seedApp(), 100);
     const out = await runRouteTool(tool('install_apk_version'), { deviceId: 'emulator-5554', versionId }, MANAGE);
@@ -362,6 +371,21 @@ describe('diff report tools', () => {
     expect(out).toMatchObject({ started: true });
     expect((out as any).aiSummarySkipped).toMatch(/may not start an AI run/);
     expect((out as any).next).toMatch(/get_apk_diff_report/);
+  });
+
+  it('start_apk_diff returns the reportId of the run it started', async () => {
+    vi.spyOn(diffEngine, 'triggerDiffManual').mockReturnValue({ started: true, reportId: 41, compareVersionId: 6 });
+    const out = (await runRouteTool(tool('start_apk_diff'), { versionId: 7 }, MANAGE)) as any;
+    expect(out).toMatchObject({ started: true, reportId: 41, compareVersionId: 6 });
+  });
+
+  it('start_apk_diff names the run already going when it does not start one', async () => {
+    vi.spyOn(diffEngine, 'triggerDiffManual').mockReturnValue({
+      started: false, reason: 'Diff already running for this version', reportId: 41, compareVersionId: 6,
+    });
+    const out = (await runRouteTool(tool('start_apk_diff'), { versionId: 7 }, MANAGE)) as any;
+    expect(out).toMatchObject({ started: false, reportId: 41 });
+    expect(out.next).toMatch(/already running/);
   });
 
   it('start_apk_diff lets an admin caller run the AI summary', async () => {

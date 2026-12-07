@@ -1,8 +1,18 @@
 import { registerEndpoint } from './api-service';
 import { eq } from 'drizzle-orm';
-import type { SavedTrafficStore } from '../services/saved-traffic-store';
+import type { SavedTrafficQuery, SavedTrafficStore } from '../services/saved-traffic-store';
 import type { AppDatabase } from '../db/index';
 import { capturedTraffic } from '../db/schema';
+
+/** A query value as a non-empty string, or undefined (repeated or empty values are ignored). */
+function stringParam(value: unknown): string | undefined {
+  return typeof value === 'string' && value !== '' ? value : undefined;
+}
+
+function pageQuery(query: Record<string, unknown>): SavedTrafficQuery {
+  const num = (v: unknown) => (typeof v === 'string' && /^-?\d+$/.test(v) ? Number(v) : undefined);
+  return { limit: num(query.limit), offset: num(query.offset), deviceId: stringParam(query.deviceId) };
+}
 
 export function registerSavedTrafficEndpoints(store: SavedTrafficStore, db: AppDatabase): void {
   // POST /v1/traffic/saved — persist a captured entry (by id) into saved traffic.
@@ -31,39 +41,38 @@ export function registerSavedTrafficEndpoints(store: SavedTrafficStore, db: AppD
     res.json({ success: true, data: { saved: true } });
   }, { requires: ['core.traffic:manage'] });
 
-  // GET /v1/traffic/saved — list or search saved traffic
-  // ?url=<pattern> — filter by URL (regex or substring)
+  // GET /v1/traffic/saved — list or search saved traffic, newest first
+  // ?url=<pattern> — filter by URL (RE2 regex, or substring when not a regex)
+  // ?deviceId=<id> — only entries saved from that device
+  // ?limit=<n>&offset=<n> — page (limit default 200, max 1000); the answer carries total
   registerEndpoint('GET', '/v1/traffic/saved', (req, res) => {
-    const urlPattern = req.query.url as string | undefined;
-
-    if (urlPattern) {
-      const results = store.search(urlPattern);
-      if (results.length === 0) {
-        res.status(404).json({ success: false, error: 'No matching saved traffic' });
-        return;
-      }
-      res.json({ success: true, data: results });
-    } else {
-      res.json({ success: true, data: store.list() });
+    const urlPattern = stringParam(req.query.url);
+    const q = pageQuery(req.query);
+    const page = urlPattern ? store.searchPage(urlPattern, q) : store.listPage(q);
+    if (urlPattern && page.total === 0) {
+      res.status(404).json({ success: false, error: 'No matching saved traffic' });
+      return;
     }
+    res.json({ success: true, data: page.items, total: page.total, limit: page.limit, offset: page.offset });
   }, { requires: ['core.traffic:read'] });
 
   // GET /v1/traffic/saved/latest — get the single most recent match
   // ?url=<pattern> — required URL pattern (regex or substring)
+  // ?deviceId=<id> — only entries saved from that device
   registerEndpoint('GET', '/v1/traffic/saved/latest', (req, res) => {
-    const urlPattern = req.query.url as string | undefined;
+    const urlPattern = stringParam(req.query.url);
     if (!urlPattern) {
       res.status(400).json({ success: false, error: 'url query parameter is required' });
       return;
     }
 
-    const results = store.search(urlPattern);
-    if (results.length === 0) {
+    const page = store.searchPage(urlPattern, { limit: 1, deviceId: stringParam(req.query.deviceId) });
+    if (page.items.length === 0) {
       res.status(404).json({ success: false, error: 'No matching saved traffic' });
       return;
     }
 
-    res.json({ success: true, data: results[0] });
+    res.json({ success: true, data: page.items[0] });
   }, { requires: ['core.traffic:read'] });
 
   // DELETE /v1/traffic/saved/:id — delete a saved traffic entry
