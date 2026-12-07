@@ -2,6 +2,8 @@ import { describe, it, expect } from 'vitest';
 import { MASKED_VALUE } from './secret-masking';
 import {
   SAMPLE_BODY_MAX_CHARS,
+  maskCapturedTraffic,
+  maskCapturedUrl,
   maskJsonValue,
   maskQuerySamples,
   maskSampleBody,
@@ -98,5 +100,100 @@ describe('maskStoredSpec', () => {
   it('returns null for an absent or unreadable spec', () => {
     expect(maskStoredSpec(null)).toBeNull();
     expect(maskStoredSpec('{bad')).toBeNull();
+  });
+});
+
+describe('maskSampleBody on text that is not valid JSON', () => {
+  it('masks a secret field in a JSON body that was cut short', () => {
+    const cut = '{"username":"ann","password":"hunter2","otp":"123456","note":"keep me","profile":{"name":"An';
+    const out = maskSampleBody(cut)!;
+    expect(out).not.toContain('hunter2');
+    expect(out).not.toContain('123456');
+    expect(out).toContain('"username":"ann"');
+    expect(out).toContain('"note":"keep me"');
+    expect(out).toContain(`"password":"${MASKED_VALUE}"`);
+  });
+
+  it('masks a secret value cut off before its closing quote', () => {
+    const out = maskSampleBody('{"user":"ann","refresh_token":"abcdefgh')!;
+    expect(out).not.toContain('abcdefgh');
+    expect(out).toContain(`"refresh_token":"${MASKED_VALUE}`);
+  });
+
+  it('stays fast on a large body that is not JSON, and counts its full length', () => {
+    for (const big of ['aB3'.repeat(400_000), '{"pad":"' + 'x'.repeat(1_200_000)]) {
+      const started = Date.now();
+      const out = maskSampleBody(big, 2500)!;
+      expect(Date.now() - started).toBeLessThan(500);
+      expect(out.endsWith(`[truncated: showing 2500 of ${big.length} characters]`)).toBe(true);
+    }
+  });
+
+  it('masks secret name=value pairs inside free text', () => {
+    const out = maskSampleBody('<a href="/cb?code=x&api_key=sk_live_1&page=2">next</a> session=abc123')!;
+    expect(out).not.toContain('sk_live_1');
+    expect(out).not.toContain('abc123');
+    expect(out).toContain('page=2');
+  });
+});
+
+describe('maskCapturedUrl', () => {
+  it('masks secret query values and token-shaped values, keeps the rest', () => {
+    const out = maskCapturedUrl(`https://api.example.com/v1/items?page=2&access_token=abc&q=${JWT}&lang=en`) as string;
+    expect(out).toBe(`https://api.example.com/v1/items?page=2&access_token=${MASKED_VALUE}&q=${MASKED_VALUE}&lang=en`);
+  });
+
+  it('masks user info and a JWT in the path', () => {
+    const out = maskCapturedUrl(`https://bob:hunter2@api.example.com/reset/${JWT}/done`) as string;
+    expect(out).not.toContain('hunter2');
+    expect(out).not.toContain('bob');
+    expect(out).not.toContain(JWT);
+    expect(out).toContain('api.example.com/reset/');
+  });
+
+  it('leaves a URL with nothing secret unchanged', () => {
+    const url = 'https://api.example.com/v1/users/42?page=1&sort=name';
+    expect(maskCapturedUrl(url)).toBe(url);
+  });
+
+  it('masks a string that is not a URL as text, and passes non-strings through', () => {
+    expect(maskCapturedUrl('not a url token=abc')).toBe(`not a url token=${MASKED_VALUE}`);
+    expect(maskCapturedUrl(null)).toBeNull();
+  });
+});
+
+describe('maskCapturedTraffic', () => {
+  const row = {
+    id: 7,
+    sessionId: 1,
+    requestMethod: 'POST',
+    requestUrl: 'https://api.example.com/login?apikey=k123',
+    requestHeaders: JSON.stringify({ Authorization: 'Bearer secret-abc', Accept: 'application/json' }),
+    requestBody: JSON.stringify({ username: 'ann', password: 'hunter2' }),
+    responseStatus: 200,
+    responseHeaders: JSON.stringify({ 'Set-Cookie': 'sid=s3cr3t; Path=/', 'Content-Type': 'application/json' }),
+    responseBody: JSON.stringify({ accessToken: 'tok-xyz', user: { id: 1 } }),
+    responseBodyBinary: Buffer.from([1, 2, 3, 4]),
+    capturedAt: new Date(0),
+    someFutureColumn: 'raw secret',
+  };
+
+  it('masks url, headers and bodies, keeps plain fields and drops unknown columns', () => {
+    const out = maskCapturedTraffic(row, 2500);
+    const text = JSON.stringify(out);
+    for (const secret of ['k123', 'secret-abc', 'hunter2', 's3cr3t', 'tok-xyz', 'raw secret']) expect(text).not.toContain(secret);
+    expect(out.id).toBe(7);
+    expect(out.responseStatus).toBe(200);
+    expect((out.requestHeaders as any).Accept).toBe('application/json');
+    expect(JSON.parse(out.requestBody as string)).toEqual({ username: 'ann', password: MASKED_VALUE });
+    expect(out.responseBodyBinaryBytes).toBe(4);
+    expect(out).not.toHaveProperty('responseBodyBinary');
+    expect(out).not.toHaveProperty('someFutureColumn');
+  });
+
+  it('masks before cutting, with a note when cut', () => {
+    const out = maskCapturedTraffic({ ...row, responseBody: JSON.stringify({ token: 'tok-xyz', pad: 'x'.repeat(5000) }) }, 100);
+    expect(out.responseBody as string).not.toContain('tok-xyz');
+    expect(out.responseBody as string).toMatch(/\[truncated: showing 100 of \d+ characters\]$/);
   });
 });

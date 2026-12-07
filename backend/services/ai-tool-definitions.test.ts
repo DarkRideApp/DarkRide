@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { MASKED_VALUE } from './secret-masking';
 import { BetterSQLite3Database } from 'drizzle-orm/better-sqlite3';
 import { eq } from 'drizzle-orm';
 import fs from 'fs';
@@ -264,9 +265,8 @@ describe('registerAllTools', () => {
 
       const result = await registry.executeTool('query_session_traffic', { sessionId: 1 });
       expect(result).toHaveLength(1);
-      expect(result[0].requestBody.length).toBeLessThanOrEqual(2003 + 1); // 2000 + '...'
-      expect(result[0].requestBody.endsWith('...')).toBe(true);
-      expect(result[0].responseBody.endsWith('...')).toBe(true);
+      expect(result[0].requestBody.startsWith('x'.repeat(2000) + '\n[truncated: showing 2000 of 3000 characters]')).toBe(true);
+      expect(result[0].responseBody.endsWith('[truncated: showing 2000 of 3000 characters]')).toBe(true);
     });
 
     it('respects limit parameter', async () => {
@@ -462,6 +462,64 @@ describe('registerAllTools', () => {
       });
       expect(result).toHaveLength(1);
       expect(result[0].requestUrl).toBe('https://api.example.com/login');
+    });
+  });
+
+  // ── captured traffic masking ──────────────────────────────────
+
+  describe('captured traffic tools mask secrets', () => {
+    const SECRETS = ['k123', 'secret-abc', 'hunter2', 's3cr3t', 'tok-xyz'];
+    let id: number;
+
+    beforeEach(() => {
+      db.insert(schema.automationSessions).values({
+        id: 1, status: 'success', triggerType: 'manual', startedAt: new Date(NOW * 1000),
+      }).run();
+      const r = db.insert(schema.capturedTraffic).values({
+        sessionId: 1,
+        requestMethod: 'POST',
+        requestUrl: 'https://api.example.com/login?apikey=k123&page=1',
+        requestHeaders: JSON.stringify({ Authorization: 'Bearer secret-abc', Accept: 'application/json' }),
+        requestBody: JSON.stringify({ username: 'ann', password: 'hunter2' }),
+        responseStatus: 200,
+        responseHeaders: JSON.stringify({ 'Set-Cookie': 'sid=s3cr3t; Path=/' }),
+        responseBody: JSON.stringify({ accessToken: 'tok-xyz', user: { id: 1 } }),
+        responseBodyBinary: Buffer.from([1, 2, 3]),
+        capturedAt: new Date(NOW * 1000),
+      }).run();
+      id = Number(r.lastInsertRowid);
+    });
+
+    function expectMasked(out: unknown): void {
+      const text = JSON.stringify(out);
+      for (const secret of SECRETS) expect(text).not.toContain(secret);
+    }
+
+    it('get_request_detail', async () => {
+      const out = await registry.executeTool('get_request_detail', { id });
+      expectMasked(out);
+      expect(out.requestUrl).toBe(`https://api.example.com/login?apikey=${MASKED_VALUE}&page=1`);
+      expect(out.requestHeaders.Accept).toBe('application/json');
+      expect(JSON.parse(out.requestBody)).toEqual({ username: 'ann', password: MASKED_VALUE });
+      expect(JSON.parse(out.responseBody).user).toEqual({ id: 1 });
+      expect(out.responseBodyBinaryBytes).toBe(3);
+      expect(out).not.toHaveProperty('responseBodyBinary');
+    });
+
+    it('query_session_traffic', async () => {
+      const out = await registry.executeTool('query_session_traffic', { sessionId: 1 });
+      expect(out).toHaveLength(1);
+      expectMasked(out);
+      expect(out[0].requestMethod).toBe('POST');
+    });
+
+    it('search_traffic and search_api_traffic mask query values in the URL', async () => {
+      for (const [name, args] of [['search_traffic', { urlPattern: '%login%' }], ['search_api_traffic', { search: 'login' }]] as const) {
+        const out = await registry.executeTool(name, args);
+        expect(out).toHaveLength(1);
+        expectMasked(out);
+        expect(out[0].requestUrl).toBe(`https://api.example.com/login?apikey=${MASKED_VALUE}&page=1`);
+      }
     });
   });
 
@@ -1005,8 +1063,7 @@ describe('registerAllTools', () => {
 
       const result = await registry.executeTool('query_session_traffic', { sessionId: 1 });
       expect(result).toHaveLength(1);
-      expect(result[0].requestBody.length).toBe(2003); // 2000 + '...'
-      expect(result[0].requestBody.endsWith('...')).toBe(true);
+      expect(result[0].requestBody).toBe('a'.repeat(2000) + '\n[truncated: showing 2000 of 5000 characters]');
       expect(result[0].requestBody.slice(0, 2000)).toBe('a'.repeat(2000));
     });
 
@@ -1047,10 +1104,9 @@ describe('registerAllTools', () => {
       }).run();
 
       const result = await registry.executeTool('get_request_detail', { id: 1 });
-      expect(result.requestBody.length).toBe(2503); // 2500 + '...'
-      expect(result.requestBody.endsWith('...')).toBe(true);
-      expect(result.responseBody.length).toBe(2503);
-      expect(result.responseBody.endsWith('...')).toBe(true);
+      const cut = 'z'.repeat(2500) + '\n[truncated: showing 2500 of 10000 characters]';
+      expect(result.requestBody).toBe(cut);
+      expect(result.responseBody).toBe(cut);
     });
   });
 

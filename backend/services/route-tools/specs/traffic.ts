@@ -1,14 +1,16 @@
 import type { RouteToolSpec } from '../dispatch';
 import { isSecretHeader, maskHeaderValue } from './header-masking';
 import { MASKED_VALUE } from '../../secret-masking';
+import { maskCapturedUrl, maskSampleBody } from '../../captured-sample-masking';
 
 /**
  * Route-backed tools for saved traffic, capture and Frida status, and the
  * frames of a captured WebSocket connection.
  *
  * Saved traffic holds whole requests and responses, so header values that
- * carry credentials are masked and bodies are capped before anything is
- * returned. WebSocket frame lists are capped in count and per-frame size.
+ * carry credentials, secret query values and secret body fields are masked
+ * and bodies are capped before anything is returned. WebSocket frame payloads
+ * are masked the same way, and frame lists are capped in count and size.
  */
 
 export { UNREADABLE_HEADERS } from './header-masking';
@@ -66,16 +68,22 @@ function clampInt(value: unknown, fallback: number, min: number, max: number): n
   return Math.min(max, Math.max(min, Math.trunc(n)));
 }
 
-/** A saved traffic row as a caller sees it: headers masked, bodies capped. */
+/** Captured text with secrets masked, then cut to `max` characters; anything that is not a string is returned as is. */
+function maskCapturedText(value: unknown, max: number): unknown {
+  return typeof value === 'string' ? maskSampleBody(value, max) : value;
+}
+
+/** A saved traffic row as a caller sees it: URL, headers and bodies masked, bodies capped. */
 function formatSavedEntry(row: unknown, bodyChars: number, headerValueChars: number): unknown {
   if (!row || typeof row !== 'object') return row;
   const r = row as Record<string, unknown>;
   return {
     ...r,
+    url: maskCapturedUrl(r.url),
     requestHeaders: maskHeaders(r.requestHeaders, headerValueChars),
     responseHeaders: maskHeaders(r.responseHeaders, headerValueChars),
-    requestBody: capText(r.requestBody, bodyChars),
-    responseBody: capText(r.responseBody, bodyChars),
+    requestBody: maskCapturedText(r.requestBody, bodyChars),
+    responseBody: maskCapturedText(r.responseBody, bodyChars),
   };
 }
 
@@ -148,7 +156,8 @@ export const TRAFFIC_TOOLS: readonly RouteToolSpec[] = [
       'List saved (bookmarked) traffic entries, newest first, optionally filtered by URL and device. Each entry has id (use ' +
       'with delete_saved_traffic), url, method, responseStatus, deviceId, savedAt, request/response headers and ' +
       'short body previews. Header values that carry credentials (Authorization, Cookie, Set-Cookie, tokens, API ' +
-      'keys, sessions) are masked; header names are kept. For a full body use get_latest_saved_traffic. ' +
+      'keys, sessions) are masked; header names are kept. Secret query values in url and secret-named body ' +
+      `fields or token-shaped values in bodies are shown as ${MASKED_VALUE}. For a full body use get_latest_saved_traffic. ` +
       `${SAVED_URL_CAVEAT} A url filter that matches nothing fails with "404 No matching saved traffic", which ` +
       'only means there were no matches. Returns { items, total, offset, returned, nextOffset }: total counts every ' +
       'match, nextOffset is null on the last page, and stoppedForSize: true means the page was cut short to stay ' +
@@ -205,7 +214,8 @@ export const TRAFFIC_TOOLS: readonly RouteToolSpec[] = [
     description:
       'Get the most recently saved traffic entry whose URL matches a pattern, with its headers and bodies. ' +
       'Header values that carry credentials (Authorization, Cookie, Set-Cookie, tokens, API keys, sessions) are ' +
-      `masked; bodies are capped at ${SAVED_LATEST_BODY_CHARS} characters each with a note when cut. ` +
+      `masked, and so are secret query values in url and secret-named or token-shaped values in bodies (shown ` +
+      `as ${MASKED_VALUE}); bodies are capped at ${SAVED_LATEST_BODY_CHARS} characters each with a note when cut. ` +
       `${SAVED_URL_CAVEAT} No match fails with "404 No matching saved traffic". Find candidate URLs with ` +
       'list_saved_traffic.',
     method: 'GET',
@@ -297,7 +307,8 @@ export const TRAFFIC_TOOLS: readonly RouteToolSpec[] = [
       'List the frames of one captured WebSocket connection, oldest first. trafficId is the captured traffic id ' +
       'of the connection from search_traffic (WebSocket connections show responseStatus 101 there). Each frame has ' +
       'id, direction (send = app to server, receive = server to app), opcode, payload, isBinary, payloadSize and ' +
-      'timestamp. Page with limit and offset; filter with direction. Payloads are cut to payloadChars each, with ' +
+      'timestamp. Page with limit and offset; filter with direction. Secret-named fields and token-shaped values in ' +
+      `payloads are shown as ${MASKED_VALUE}. Payloads are cut to payloadChars each, with ` +
       'a note when cut. Returns { items, total, offset, returned, nextOffset }: nextOffset is null on the last page, ' +
       'and stoppedForSize: true means the page was cut short to stay readable (page on from nextOffset). ' +
       'An id that is not a WebSocket connection, or not found, returns total 0.',
@@ -342,7 +353,7 @@ export const TRAFFIC_TOOLS: readonly RouteToolSpec[] = [
       const wanted = frames.slice(0, limit).map((f) => {
         if (!f || typeof f !== 'object') return f;
         const frame = f as Record<string, unknown>;
-        return { ...frame, payload: capText(frame.payload, payloadChars) };
+        return { ...frame, payload: maskCapturedText(frame.payload, payloadChars) };
       });
       const items = takeWithinBudget(wanted, PAGE_BUDGET_CHARS);
       const next = offset + items.length;
