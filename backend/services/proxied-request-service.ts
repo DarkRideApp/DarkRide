@@ -1,4 +1,5 @@
 import * as http from 'http';
+import { isSecretHeader } from './route-tools/specs/header-masking';
 import * as https from 'https';
 import * as zlib from 'zlib';
 import { eq } from 'drizzle-orm';
@@ -348,6 +349,7 @@ export class ProxiedRequestService {
     let currentUrl = req.url;
     let currentMethod = method;
     let currentBody = req.body ?? null;
+    let currentHeaders: Record<string, string> = req.headers ?? {};
     let redirectCount = 0;
 
     // Effective TLS profile: an explicit request-level profile wins; otherwise
@@ -359,7 +361,7 @@ export class ProxiedRequestService {
       const result = await this.doSingleRequest(
         currentUrl,
         currentMethod,
-        req.headers ?? {},
+        currentHeaders,
         currentBody,
         timeout,
         proxy,
@@ -378,7 +380,10 @@ export class ProxiedRequestService {
         redirectCount++;
 
         const location = result.headers.location;
+        const previousOrigin = new URL(currentUrl).origin;
         currentUrl = new URL(location, currentUrl).toString();
+        // Like curl and browsers: credentials go only to the origin they were sent to, never on to another one.
+        if (new URL(currentUrl).origin !== previousOrigin) currentHeaders = withoutSecretHeaders(currentHeaders);
         // The route checks only the first URL; a public URL must not be able to redirect us inward.
         if (await this.isPrivateHost(new URL(currentUrl).hostname)) {
           throw new Error('Redirect to a private/internal network address is not allowed');
@@ -757,6 +762,13 @@ export class ProxiedRequestService {
 }
 
 /** A proxy URL fit to show: scheme and host only when it carries a user name or password. */
+/** Headers without the ones that carry credentials (Authorization, Cookie, API keys, tokens). */
+export function withoutSecretHeaders(headers: Record<string, string>): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(headers)) if (!isSecretHeader(k)) out[k] = v;
+  return out;
+}
+
 export function withoutCredentials(url: string): string {
   try {
     const parsed = new URL(url);

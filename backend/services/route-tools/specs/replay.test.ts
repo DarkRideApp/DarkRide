@@ -7,6 +7,7 @@ import type { ProxiedRequestService } from '../../proxied-request-service';
 import type { ProxiedHttpRequest, ProxiedHttpResponse, ProxiedJob } from '../../../../shared/types/api';
 import { runRouteTool, type RouteToolSpec } from '../dispatch';
 import { REPLAY_TOOLS, isSecretHeader, maskHeaderValue, maskUrlCredentials } from './replay';
+import * as schema from '../../../db/schema';
 
 function caller(scopes: string[]): ToolCaller {
   return { userId: 3, username: 'tester', via: 'oauth', effectiveScopes: new Set(scopes) };
@@ -56,11 +57,13 @@ class FakeService {
 }
 
 let svc: FakeService;
+let db: ReturnType<typeof createTestDb>;
 
 beforeEach(() => {
   clearEndpoints();
   svc = new FakeService();
-  registerProxiedRequestEndpoints(createTestDb() as any, svc as unknown as ProxiedRequestService);
+  db = createTestDb();
+  registerProxiedRequestEndpoints(db as any, svc as unknown as ProxiedRequestService);
 });
 
 describe('send_proxied_request', () => {
@@ -250,5 +253,141 @@ describe('header and URL masking helpers', () => {
     expect(maskUrlCredentials('capture session (nordvpn:us)')).toBe('capture session (nordvpn:us)');
     expect(maskUrlCredentials('http://proxy.example.com:8080')).toBe('http://proxy.example.com:8080');
     expect(maskUrlCredentials('http://tok@proxy.example.com:8080')).toBe('http://****@proxy.example.com:8080/');
+  });
+});
+
+describe('response, URL and history bodies are masked', () => {
+  const JWT = 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.c2lnbmF0dXJlLXZhbHVl';
+
+  it('masks secret fields in the response body and secret query values in the final url', async () => {
+    svc.response = {
+      ...svc.response,
+      body: JSON.stringify({ access_token: 'at-real', refresh_token: JWT, user: { name: 'ann' } }),
+      url: 'http://203.0.113.10/cb?code=c0de&state=ok',
+    };
+    const out = await runRouteTool(tool('send_proxied_request'), { url: TARGET, proxy: { type: 'direct' } }, MANAGE) as any;
+    expect(JSON.parse(out.body)).toEqual({ access_token: '********', refresh_token: '********', user: { name: 'ann' } });
+    expect(out.url).toBe('http://203.0.113.10/cb?code=c0de&state=ok');
+    expect(JSON.stringify(out)).not.toMatch(/at-real|eyJhbGci/);
+  });
+
+  it('masks a token-like query value in the final url', async () => {
+    svc.response = { ...svc.response, url: `http://203.0.113.10/cb?t=${JWT}&page=2` };
+    const out = await runRouteTool(tool('send_proxied_request'), { url: TARGET, proxy: { type: 'direct' } }, MANAGE) as any;
+    expect(out.url).toBe('http://203.0.113.10/cb?t=********&page=2');
+  });
+
+  it('masks bodies in batch results and job results', async () => {
+    svc.response = { ...svc.response, body: '{"password":"hunter2"}' };
+    const batch = await runRouteTool(tool('send_proxied_request_batch'), {
+      requests: [{ url: TARGET, proxy: { type: 'direct' } }], async: false,
+    }, MANAGE) as any;
+    expect(batch.results[0].result.body).toBe('{"password":"********"}');
+    svc.jobs.set('job_2_2', { id: 'job_2_2', status: 'completed', createdAt: 'a', completedAt: 'b', result: svc.response, error: null });
+    const job = await runRouteTool(tool('get_proxied_request_job'), { id: 'job_2_2' }, READ) as any;
+    expect(job.result.body).toBe('{"password":"********"}');
+  });
+
+  it('masks the request body, response body and url in history', async () => {
+    svc.history = [{
+      id: 'req_1', url: `http://203.0.113.10/v1?api_key=k-real`, method: 'POST', headers: {},
+      body: 'username=ann&password=hunter2', proxyType: 'direct', proxyLabel: 'direct', status: 'completed',
+      responseStatus: 200, responseHeaders: {}, responseBody: `{"token":"${JWT}"}`, responseBodyBase64: null,
+      timingMs: 1, error: null, createdAt: 'a', completedAt: 'b',
+    }];
+    const [e] = await runRouteTool(tool('list_proxied_request_history'), {}, READ) as any[];
+    expect(e.url).toBe('http://203.0.113.10/v1?api_key=********');
+    expect(e.body).toBe('username=ann&password=********');
+    expect(e.responseBody).toBe('{"token":"********"}');
+  });
+});
+
+describe('replaying a masked capture', () => {
+  const JWT = 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.c2lnbmF0dXJlLXZhbHVl';
+  let trafficId: number;
+
+  beforeEach(() => {
+    const row = db.insert(schema.capturedTraffic).values({
+      requestMethod: 'POST',
+      requestUrl: 'http://203.0.113.10/v1/orders?id=7&sig=s-real',
+      requestHeaders: JSON.stringify({ Authorization: `Bearer ${JWT}`, Cookie: 'sid=c-real; lang=en', Accept: 'application/json' }),
+      requestBody: JSON.stringify({ item: 1, password: 'hunter2' }),
+      capturedAt: new Date(),
+    }).returning({ id: schema.capturedTraffic.id }).get();
+    trafficId = row.id;
+  });
+
+  const masked = {
+    url: 'http://203.0.113.10/v1/orders?id=7&sig=********',
+    method: 'POST',
+    headers: { Authorization: 'Bearer ********', Cookie: 'sid=********; lang=********', Accept: 'application/json' },
+    body: '{"item":2,"password":"********"}',
+    proxy: { type: 'direct' },
+  };
+
+  it('refuses placeholders without fromTrafficId, before anything is sent', async () => {
+    await expect(runRouteTool(tool('send_proxied_request'), masked, MANAGE)).rejects.toThrow(/masked placeholder .*fromTrafficId/);
+    expect(svc.calls).toHaveLength(0);
+  });
+
+  it('puts the captured values back with fromTrafficId, keeping the edits', async () => {
+    await runRouteTool(tool('send_proxied_request'), { ...masked, fromTrafficId: trafficId }, MANAGE);
+    expect(svc.calls).toHaveLength(1);
+    const req = svc.calls[0].req;
+    expect(req.url).toBe('http://203.0.113.10/v1/orders?id=7&sig=s-real');
+    expect(req.headers).toEqual({ Authorization: `Bearer ${JWT}`, Cookie: 'sid=c-real; lang=en', Accept: 'application/json' });
+    expect(JSON.parse(req.body!)).toEqual({ item: 2, password: 'hunter2' });
+    expect(req).not.toHaveProperty('fromTrafficId');
+  });
+
+  it('refuses a placeholder the capture has nothing for', async () => {
+    await expect(runRouteTool(tool('send_proxied_request'), {
+      ...masked, headers: { ...masked.headers, 'X-Api-Key': '********' }, fromTrafficId: trafficId,
+    }, MANAGE)).rejects.toThrow(/400 header X-Api-Key still contains the masked placeholder/);
+    expect(svc.calls).toHaveLength(0);
+  });
+
+  it('refuses to put captured values back into a request for another origin, before anything is sent', async () => {
+    for (const url of ['http://198.51.100.7/v1/orders?id=7&sig=********', 'https://203.0.113.10/v1/orders', 'http://203.0.113.10:8080/v1/orders']) {
+      await expect(runRouteTool(tool('send_proxied_request'), { ...masked, url, fromTrafficId: trafficId }, MANAGE))
+        .rejects.toThrow(/400 .*only sent to the origin they came from/);
+    }
+    expect(svc.calls).toHaveLength(0);
+  });
+
+  it('sends to another origin when nothing is masked, since nothing is restored', async () => {
+    await runRouteTool(tool('send_proxied_request'), {
+      url: 'http://198.51.100.7/v1/ping', headers: { Accept: 'application/json' }, proxy: { type: 'direct' }, fromTrafficId: trafficId,
+    }, MANAGE);
+    expect(svc.calls[0].req.url).toBe('http://198.51.100.7/v1/ping');
+  });
+
+  it('restores from a saved request with fromSavedTrafficId', async () => {
+    const saved = db.insert(schema.savedTraffic).values({
+      url: 'http://203.0.113.10/v1/me', method: 'GET',
+      requestHeaders: JSON.stringify({ 'X-Api-Key': 'k-saved' }), savedAt: new Date(),
+    }).returning({ id: schema.savedTraffic.id }).get();
+    await runRouteTool(tool('send_proxied_request'), {
+      url: 'http://203.0.113.10/v1/me', headers: { 'X-Api-Key': '********' }, proxy: { type: 'direct' }, fromSavedTrafficId: saved.id,
+    }, MANAGE);
+    expect(svc.calls[0].req.headers).toEqual({ 'X-Api-Key': 'k-saved' });
+    await expect(runRouteTool(tool('send_proxied_request'), {
+      ...masked, fromTrafficId: trafficId, fromSavedTrafficId: saved.id,
+    }, MANAGE)).rejects.toThrow(/not both/);
+  });
+
+  it('404s on an unknown capture id', async () => {
+    await expect(runRouteTool(tool('send_proxied_request'), { ...masked, fromTrafficId: 999_999 }, MANAGE))
+      .rejects.toThrow(/404 captured request 999999 not found/);
+  });
+
+  it('restores each batch item from its own capture and names a bad index', async () => {
+    await runRouteTool(tool('send_proxied_request_batch'), {
+      requests: [{ ...masked, fromTrafficId: trafficId }, { url: TARGET, proxy: { type: 'direct' } }],
+    }, MANAGE);
+    expect(svc.calls[0].req.headers!.Authorization).toBe(`Bearer ${JWT}`);
+    await expect(runRouteTool(tool('send_proxied_request_batch'), {
+      requests: [{ url: TARGET, proxy: { type: 'direct' } }, { ...masked, fromTrafficId: 999_999 }],
+    }, MANAGE)).rejects.toThrow(/index 1: captured request 999999 not found/);
   });
 });

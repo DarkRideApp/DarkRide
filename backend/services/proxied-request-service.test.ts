@@ -45,6 +45,12 @@ beforeAll(async () => {
       res.end();
       return;
     }
+    if (req.url?.startsWith('/redirect-to-port/')) {
+      // Another port on the same host: a different origin.
+      res.writeHead(307, { Location: `http://127.0.0.1:${req.url.split('/')[2]}/echo` });
+      res.end();
+      return;
+    }
     if (req.url === '/redirect-307') {
       res.writeHead(307, { Location: '/echo' });
       res.end();
@@ -269,6 +275,38 @@ describe('ProxiedRequestService', () => {
       expect(result.status).toBe(200);
       const parsed = JSON.parse(result.body!);
       expect(parsed.redirected).toBe(true);
+    });
+
+    it('keeps credentials on a same-origin redirect', async () => {
+      const result = await (service.submitRequest({
+        url: `http://127.0.0.1:${echoPort}/redirect-307`,
+        headers: { Authorization: 'Bearer same-origin', 'X-Plain': 'p' },
+        proxy: { type: 'direct' },
+      }) as Promise<any>);
+      const parsed = JSON.parse(result.body);
+      expect(parsed.headers.authorization).toBe('Bearer same-origin');
+      expect(parsed.headers['x-plain']).toBe('p');
+    });
+
+    it('drops credentials when a redirect leaves for another origin', async () => {
+      let seen: http.IncomingHttpHeaders | undefined;
+      const other = http.createServer((req, res) => { seen = req.headers; res.writeHead(200, { 'Content-Type': 'text/plain' }); res.end('ok'); });
+      await new Promise<void>((resolve) => other.listen(0, '127.0.0.1', () => resolve()));
+      const otherPort = (other.address() as any).port;
+      try {
+        const result = await (service.submitRequest({
+          url: `http://127.0.0.1:${echoPort}/redirect-to-port/${otherPort}`,
+          method: 'POST',
+          headers: { Authorization: 'Bearer leak-me', Cookie: 'sid=leak-me', 'X-Api-Key': 'leak-me', 'X-Plain': 'p' },
+          body: '{}',
+          proxy: { type: 'direct' },
+        }) as Promise<any>);
+        expect(result.body).toBe('ok');
+        expect(JSON.stringify(seen)).not.toContain('leak-me');
+        expect(seen!['x-plain']).toBe('p');
+      } finally {
+        await new Promise<void>((resolve) => other.close(() => resolve()));
+      }
     });
 
     it('should not follow redirects when disabled', async () => {

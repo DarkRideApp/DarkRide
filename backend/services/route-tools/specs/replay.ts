@@ -1,14 +1,24 @@
 import type { RouteToolSpec } from '../dispatch';
 import { MASKED_VALUE, maskProxyUrl } from '../../secret-masking';
+import { maskCapturedUrl, maskSampleBody } from '../../captured-sample-masking';
+import { countPlaceholders } from '../../masked-restore';
 
 /**
  * Replay tools: send a captured (or hand-built) HTTP request again through a
  * chosen egress and read the answer. Wraps backend/api/proxied-requests.ts.
  *
  * Everything these tools hand back is masked: secret-bearing header values
- * (Authorization, Cookie, Set-Cookie, API keys, tokens), and any user name or
- * password in a proxy URL the service echoes (`proxyUsed`, `proxyLabel`).
- * Bodies are capped per field so one large response cannot fill the result.
+ * (Authorization, Cookie, Set-Cookie, API keys, tokens), secret query values
+ * and user info in URLs, secret fields and tokens in text bodies, and any user
+ * name or password in a proxy URL the service echoes (`proxyUsed`,
+ * `proxyLabel`). Each text body is masked, then capped, so one large response
+ * cannot fill the result.
+ *
+ * A request built from masked output (get_request_detail, the saved-traffic
+ * tools) carries placeholders. With fromTrafficId or fromSavedTrafficId the
+ * route swaps them back from that row (masked-restore.ts), for the row's own
+ * origin only; without either a placeholder is refused here, so it is never
+ * sent to a live API.
  */
 
 // Header masking lives in header-masking.ts, shared with intercept.ts and traffic.ts.
@@ -20,6 +30,12 @@ import { PROXIED_REQUEST_LIMITS } from '../../proxied-request-limits';
 export function capText(value: unknown, max: number): { value: unknown; totalChars?: number } {
   if (typeof value !== 'string' || value.length <= max) return { value };
   return { value: `${value.slice(0, max)}\n[truncated: showing ${max} of ${value.length} characters]`, totalChars: value.length };
+}
+
+/** A text body masked, then capped. totalChars is the unmasked length, as capText reports it. */
+function maskBody(value: unknown, max: number): { value: unknown; totalChars?: number } {
+  if (typeof value !== 'string') return { value };
+  return { value: maskSampleBody(value, max), ...(value.length > max ? { totalChars: value.length } : {}) };
 }
 
 /** Clamp an optional numeric input into [min, max]. */
@@ -90,7 +106,29 @@ function buildProxy(raw: unknown): unknown {
   }
 }
 
-const REQUEST_FIELDS = ['url', 'method', 'body', 'timeout', 'followRedirects', 'maxRedirects', 'tlsProfile'] as const;
+const REQUEST_FIELDS = [
+  'url', 'method', 'body', 'timeout', 'followRedirects', 'maxRedirects', 'tlsProfile', 'fromTrafficId', 'fromSavedTrafficId',
+] as const;
+
+/** Refuse a placeholder that nothing will restore: it would go to the target as is. */
+function refuseUnrestorable(req: Record<string, unknown>): void {
+  // The route restores from the captured or saved row and refuses what is left.
+  if (req.fromTrafficId !== undefined || req.fromSavedTrafficId !== undefined) return;
+  const fields: Array<[string, unknown]> = [['url', req.url], ['body', req.body]];
+  if (req.headers && typeof req.headers === 'object') {
+    for (const [k, v] of Object.entries(req.headers as Record<string, unknown>)) fields.push([`header ${k}`, v]);
+  }
+  for (const [label, v] of fields) {
+    if (countPlaceholders(v) > 0) {
+      throw new Error(
+        `${label} contains the masked placeholder ${MASKED_VALUE}, which would be sent as is. ` +
+          'Pass fromTrafficId (the captured request id you copied it from) or fromSavedTrafficId (the saved request id) ' +
+          'to have the real values put back, ' +
+          'or replace the placeholder with a real value.',
+      );
+    }
+  }
+}
 
 /** One request in the shape validateProxiedRequest (backend/api/proxied-requests.ts) reads. */
 export function buildReplayRequest(args: Record<string, unknown>): Record<string, unknown> {
@@ -99,6 +137,7 @@ export function buildReplayRequest(args: Record<string, unknown>): Record<string
   if (typeof out.method === 'string') out.method = out.method.toUpperCase();
   if (args.headers !== undefined) out.headers = normaliseRequestHeaders(args.headers);
   out.proxy = buildProxy(args.proxy);
+  refuseUnrestorable(out);
   return out;
 }
 
@@ -112,14 +151,15 @@ const DEFAULT_HISTORY_LIMIT = 20;
 const DEFAULT_HISTORY_BODY_CHARS = 1_000;
 const MAX_HISTORY_BODY_CHARS = 10_000;
 
-/** A ProxiedHttpResponse with headers masked, proxy credentials masked and bodies capped. */
+/** A ProxiedHttpResponse with headers, URL and body masked, proxy credentials masked and bodies capped. */
 export function shapeReplayResponse(r: unknown, maxBody: number): unknown {
   if (!r || typeof r !== 'object') return r;
   const res = r as Record<string, unknown>;
-  const body = capText(res.body, maxBody);
+  const body = maskBody(res.body, maxBody);
   const b64 = capText(res.bodyBase64, maxBody);
   const out: Record<string, unknown> = {
     ...res,
+    url: maskCapturedUrl(res.url),
     headers: maskHeaders(res.headers),
     body: body.value,
     bodyBase64: b64.value,
@@ -149,11 +189,12 @@ function shapeSingle(data: unknown, args: Record<string, unknown>): unknown {
 function shapeHistoryEntry(e: unknown, maxBody: number): unknown {
   if (!e || typeof e !== 'object') return e;
   const h = e as Record<string, unknown>;
-  const reqBody = capText(h.body, maxBody);
-  const resBody = capText(h.responseBody, maxBody);
+  const reqBody = maskBody(h.body, maxBody);
+  const resBody = maskBody(h.responseBody, maxBody);
   const resB64 = capText(h.responseBodyBase64, maxBody);
   const out: Record<string, unknown> = {
     ...h,
+    url: maskCapturedUrl(h.url),
     headers: maskHeaders(h.headers),
     body: reqBody.value,
     proxyLabel: maskUrlCredentials(h.proxyLabel),
@@ -212,6 +253,21 @@ const REQUEST_PROPERTIES: Record<string, unknown> = {
     description: `Redirect limit. Default ${PROXIED_REQUEST_LIMITS.defaultMaxRedirects}.`,
   },
   proxy: PROXY_SCHEMA,
+  fromTrafficId: {
+    type: 'integer',
+    description:
+      'The captured request id (from search_traffic or query_session_traffic) this request was copied from. ' +
+      `Every ${MASKED_VALUE} you copied unchanged from get_request_detail (header values, query values, JSON body fields ` +
+      'by path, form fields by name) is replaced with the real captured value before sending. A placeholder that cannot ' +
+      'be matched is refused, and so is a request to another scheme, host or port than the capture: real values only go ' +
+      'back to the server they came from. Without fromTrafficId or fromSavedTrafficId any placeholder is refused.',
+  },
+  fromSavedTrafficId: {
+    type: 'integer',
+    description:
+      'Like fromTrafficId, for a request copied from list_saved_traffic or get_latest_saved_traffic: the saved entry id. ' +
+      'Give one of the two, not both.',
+  },
   tlsProfile: {
     type: 'string',
     enum: ['chrome', 'okhttp', 'default'],
@@ -220,10 +276,11 @@ const REQUEST_PROPERTIES: Record<string, unknown> = {
 };
 
 const BUILD_FROM_CAPTURE =
-  'To replay a captured request: call get_request_detail with the traffic id (from search_traffic or query_session_traffic) ' +
-  'and copy method, url and requestHeaders (a JSON string; pass it as is or parsed). get_request_detail cuts bodies at 2500 ' +
-  'characters and appends "...", so a requestBody of 2503 characters ending in "..." is truncated: do not replay it as the ' +
-  'body. Use proxy {type:"captureSession", deviceId} to leave the way the app did.';
+  'To replay a captured request: call get_request_detail with the traffic id (from search_traffic or query_session_traffic), ' +
+  'copy method, requestUrl, requestHeaders and requestBody, and pass fromTrafficId with that id: secrets there are shown ' +
+  `as ${MASKED_VALUE} and are put back from the capture before sending. A requestBody ending in "[truncated: showing N of ` +
+  'M characters]" was cut for display: do not send it as the body. For a saved request, pass fromSavedTrafficId instead. ' +
+  'Use proxy {type:"captureSession", deviceId} to leave the way the app did.';
 
 // ── Specs ────────────────────────────────────────────────────────────────
 
@@ -235,8 +292,9 @@ export const REPLAY_TOOLS: readonly RouteToolSpec[] = [
       "capturing device's egress) and return the response: status, headers, body (text) or bodyBase64 (binary), final url " +
       'after redirects, timingMs and proxyUsed. ' +
       BUILD_FROM_CAPTURE +
-      ' Secret header values in the response (Set-Cookie, Authorization, tokens) are masked with cookie names kept; proxy ' +
-      'credentials in proxyUsed are masked; the body is capped at maxBodyChars. The request really goes out: a POST or PUT ' +
+      ' Secrets in the response are masked: header values (Set-Cookie, Authorization, tokens; cookie names kept), ' +
+      'secret query values in url, and secret fields and tokens in the text body, which is then capped at maxBodyChars. ' +
+      'Proxy credentials in proxyUsed are masked. The request really goes out: a POST or PUT ' +
       'to a live API acts on it. Set async=true for slow targets: it returns a job at once ({id, status}) to poll with ' +
       'get_proxied_request_job. Every send also lands in list_proxied_request_history.',
     method: 'POST',
@@ -274,7 +332,7 @@ export const REPLAY_TOOLS: readonly RouteToolSpec[] = [
       'All items are validated first; one bad item refuses the whole batch, naming its index. ' +
       'Default async=true: returns {jobs:[{index, jobId}]} at once; poll each with get_proxied_request_job. ' +
       'With async=false it waits and returns {results:[{index, result | error}]}, running `concurrency` at a time; ' +
-      'response headers are masked and each body capped at maxBodyChars. ' +
+      'response headers, url and body are masked as in send_proxied_request and each body capped at maxBodyChars. ' +
       BUILD_FROM_CAPTURE,
     method: 'POST',
     route: '/v1/proxied-request/batch',
@@ -336,8 +394,8 @@ export const REPLAY_TOOLS: readonly RouteToolSpec[] = [
     description:
       'Read an async replay job by id (from send_proxied_request, or a jobId from send_proxied_request_batch, with async=true). ' +
       'Returns {id, status: pending|running|completed|failed, createdAt, completedAt, result, error}; result is the ' +
-      'response (status, headers, body or bodyBase64, url, timingMs, proxyUsed) once completed, with secret headers ' +
-      'masked and the body capped at maxBodyChars. Jobs are kept in memory for about 10 minutes after they finish.',
+      'response (status, headers, body or bodyBase64, url, timingMs, proxyUsed) once completed, with secrets in headers, ' +
+      'url and body masked and the body capped at maxBodyChars. Jobs are kept in memory for about 10 minutes after they finish.',
     method: 'GET',
     route: '/v1/proxied-request/job/:id',
     requiredScope: 'core.traffic:read',
@@ -365,8 +423,9 @@ export const REPLAY_TOOLS: readonly RouteToolSpec[] = [
       'List recent replayed requests, newest first (kept in memory, last 200, cleared on restart). Each entry has the ' +
       'request (url, method, headers, body, proxyType, proxyLabel) and the outcome (status completed|failed, ' +
       'responseStatus, responseHeaders, responseBody or responseBodyBase64, timingMs, error). Secret header values ' +
-      '(Authorization, Cookie, Set-Cookie, tokens, API keys) are masked with cookie names kept, proxy credentials in ' +
-      'proxyLabel are masked, and every body is capped at maxBodyChars. Use it to find the result of a send that timed out.',
+      '(Authorization, Cookie, Set-Cookie, tokens, API keys) are masked with cookie names kept, as are secret query ' +
+      'values in url, secret fields and tokens in the request and response bodies, and proxy credentials in proxyLabel. ' +
+      'Every body is capped at maxBodyChars. Use it to find the result of a send that timed out.',
     method: 'GET',
     route: '/v1/proxied-request/history',
     requiredScope: 'core.traffic:read',
