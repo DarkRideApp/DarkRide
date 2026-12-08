@@ -1,4 +1,5 @@
 import { RE2JS } from 're2js';
+import { MASKED_SCAN_BUDGET, maskedUrlText } from './masked-url-filter';
 import { eq, and, desc, inArray, isNull, sql, type SQL } from 'drizzle-orm';
 import { savedTraffic } from '../db/schema';
 import type { AppDatabase } from '../db/index';
@@ -29,6 +30,13 @@ export interface SavedTrafficQuery {
   offset?: number;
   /** Only rows saved from this device. */
   deviceId?: string;
+  /**
+   * Match the URL pattern against the URL with secrets masked
+   * (`maskCapturedUrl`), as the agent tools show it, instead of the stored
+   * URL. Set for callers that only ever see masked URLs, so the pattern
+   * cannot be used to guess a masked value.
+   */
+  matchMasked?: boolean;
 }
 
 export interface SavedTrafficPage {
@@ -37,6 +45,11 @@ export interface SavedTrafficPage {
   total: number;
   limit: number;
   offset: number;
+  /**
+   * Set when a masked match (matchMasked) stopped on the scan budget before
+   * reading every saved entry: total and items cover the newest entries only.
+   */
+  scanTruncated?: true;
 }
 
 function pageBounds(q: SavedTrafficQuery): { limit: number; offset: number } {
@@ -117,12 +130,27 @@ export class SavedTrafficStore {
     } catch {
       matches = (url) => url.includes(urlPattern);
     }
-    const ids = candidates.filter((r) => matches(r.url)).map((r) => r.id);
+    let ids: number[];
+    let scanTruncated = false;
+    if (q.matchMasked) {
+      // Masking costs time per URL: stop on the same budget as the captured-traffic scans.
+      const started = Date.now();
+      ids = [];
+      for (let i = 0; i < candidates.length; i++) {
+        if (i >= MASKED_SCAN_BUDGET.maxRows || (i % 1000 === 999 && Date.now() - started >= MASKED_SCAN_BUDGET.maxMs)) {
+          scanTruncated = true;
+          break;
+        }
+        if (matches(maskedUrlText(candidates[i].url))) ids.push(candidates[i].id);
+      }
+    } else {
+      ids = candidates.filter((r) => matches(r.url)).map((r) => r.id);
+    }
     const pageIds = ids.slice(offset, offset + limit);
     const items = pageIds.length === 0
       ? []
       : this.db.select().from(savedTraffic).where(inArray(savedTraffic.id, pageIds)).orderBy(...NEWEST_FIRST).all();
-    return { items, total: ids.length, limit, offset };
+    return { items, total: ids.length, limit, offset, ...(scanTruncated ? { scanTruncated: true as const } : {}) };
   }
 
   /** Matching entries, newest first: the first page only (default limit). */
