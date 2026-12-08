@@ -392,6 +392,7 @@ def test_real_mitmdump_with_the_bridge_pins_tls_and_keeps_the_name_as_sni(mitmdu
         client = ssl.create_default_context()
         client.check_hostname = False
         client.verify_mode = ssl.CERT_NONE
+        client.minimum_version = ssl.TLSVersion.TLSv1_2
         with client.wrap_socket(raw, server_hostname="public.example") as tls:
             tls.sendall(b"GET /hello HTTP/1.1\r\nHost: public.example\r\nConnection: close\r\n\r\n")
             body = b""
