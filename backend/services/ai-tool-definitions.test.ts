@@ -2065,7 +2065,7 @@ describe('registerAllTools', () => {
 
       it('yields inside one large file, not only between files', async () => {
         searchLimits.timeBudgetMs = 600;
-        addFiles([['com/big/One.java', Array.from({ length: 3000 }, () => 'x'.repeat(300)).join('\n')]]);
+        addFiles([['com/big/One.java', Array.from({ length: 30000 }, () => 'x'.repeat(300)).join('\n')]]);
         let last = performance.now();
         let stall = 0;
         const timer = setInterval(() => { const now = performance.now(); stall = Math.max(stall, now - last); last = now; }, 2);
