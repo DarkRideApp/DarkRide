@@ -27,6 +27,7 @@ import { DeviceHTTPImpl, NoopDeviceHTTP } from './device-http';
 import { guardedFetch, type NetGuard } from './guarded-fetch';
 import { DeviceFridaImpl, NoopDeviceFrida } from './device-frida';
 import type { TrafficHookRegistry } from './traffic-hook-registry';
+import { redactingLog } from './execution-log-masking';
 
 const { log, error } = createLoggers('device-api');
 
@@ -64,7 +65,8 @@ export class DeviceAPIImpl implements DeviceAPI {
   private cachedDOM: DOMNode | null = null;
   private lastFetchedDOM: DOMNode | null = null;
   private lastDOMFetchTime = 0;
-  private executionLog: ExecutionLogEntry[] = [];
+  // Every entry is masked as it is pushed (credentials, typed text, HTTP auth, documents).
+  private executionLog: ExecutionLogEntry[] = redactingLog<ExecutionLogEntry>();
   private suppressLogging = false;
   private atxFree = false;
   readonly http: DeviceHTTP;

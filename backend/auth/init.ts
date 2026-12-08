@@ -13,7 +13,8 @@ export function initAuth(app: Express, db: BetterSQLite3Database<any>): void {
 
   const authMiddleware = createAuthMiddleware(db, [
     '/v1/auth',              // all auth endpoints (login, logout, me, providers, setup, claim)
-    '/v1/automation/run',    // passcode-protected, own auth mechanism
+    // Only the passcode trigger is public; POST /v1/automation/run/:id needs a sign-in.
+    /^\/v1\/automation\/run\/[^/]+\/[^/]+\/?$/,
     '/health',
     '/favicon.ico',
     '/favicon.svg',

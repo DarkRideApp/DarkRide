@@ -669,7 +669,15 @@ describe('Automation API', () => {
         capturedAt: now,
       }).run();
 
-      const res = await request(app).get(`/v1/automation/session/${sessionId}`);
+      // Traffic is shown to a caller with core.traffic:read.
+      const asReader = express();
+      asReader.use(express.json());
+      asReader.use((req, _res, next) => {
+        (req as any).authUser = { userId: 1, username: 'u', via: 'session', effectiveScopes: new Set(['core.automations:read', 'core.traffic:read']) };
+        next();
+      });
+      asReader.use(getApiRouter());
+      const res = await request(asReader).get(`/v1/automation/session/${sessionId}`);
 
       expect(res.status).toBe(200);
       expect(res.body.data.session).toBeDefined();
