@@ -130,7 +130,7 @@ describe('SavedTrafficStore', () => {
           store.save({ url: `https://api.example.com/${'x'.repeat(3000)}?n=${i}`, method: 'GET', responseStatus: 200 });
         }
         const started = performance.now();
-        // Accepted by the width cap; on these URLs it only matches at the end of the run of x.
+        // Accepted by the instruction cap; on these URLs it only matches at the end of the run of x.
         const page = await store.searchPage('[xy]{50}[^xy]');
         expect(performance.now() - started).toBeLessThan(1000);
         expect(page.truncated).toBe(true);

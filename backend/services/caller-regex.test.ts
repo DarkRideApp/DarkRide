@@ -5,7 +5,7 @@ import path from 'path';
 import {
   MAX_CALLER_REGEX_LENGTH,
   MAX_CALLER_REGEX_PROGRAM_SIZE,
-  MAX_CALLER_REGEX_WIDTH,
+  MAX_CALLER_REGEX_INSTRUCTIONS,
   estimateProgramSize,
   estimatePattern,
   dropCaptureGroups,
@@ -60,7 +60,7 @@ describe('compileCallerRegex', () => {
   });
 
   it('accepts a pattern at the length cap and refuses one past it', () => {
-    // (?:) adds no width, so this pattern is at the length cap and nowhere near the width cap.
+    // (?:) compiles to nothing, so this pattern is at the length cap and nowhere near the instruction cap.
     expect(() => compileCallerRegex('(?:)'.repeat(MAX_CALLER_REGEX_LENGTH / 4))).not.toThrow();
     expect(() => compileCallerRegex('a'.repeat(MAX_CALLER_REGEX_LENGTH + 1)))
       .toThrow(new RegExp(`too long \\(${MAX_CALLER_REGEX_LENGTH + 1} characters; the limit is ${MAX_CALLER_REGEX_LENGTH}\\)`));
@@ -84,7 +84,7 @@ describe('compileCallerRegex', () => {
     '^api\\d+\\.example\\.com$',
     '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}',
     '\\w{1,40}',
-    '.{0,50}',
+    '.{0,40}',
     '[0-9a-f]{64}',
     '^/api/v1/users/\\d+/orders/\\d+/items/\\d+$',
     '(?i)https?://[a-z0-9.-]+/v[0-9]+/(users|orders)/[^/?#]+(\\?.*)?$',
@@ -174,93 +174,133 @@ const ADVERSARIAL_INPUTS: string[] = (() => {
   const n = 4000;
   const out: string[] = [];
   // U+212A (Kelvin) and U+017F (long s) fold to k and s.
-  for (const c of ['a', 'A', '1', 'x', 'é', '/', '.', ' ', 'k', '\u212A', 's', '\u017F']) {
+  for (const c of ['a', 'A', '1', 'x', 'é', '/', '.', ' ', 'k', '\u212A', 's', '\u017F', 'α', '中', '\n']) {
     out.push(c.repeat(n), c.repeat(n - 1) + '!', (c.repeat(39) + '!').repeat(n / 40), (c.repeat(199) + '!').repeat(n / 200));
   }
-  out.push('ab1!'.repeat(n / 4), 'https://api.example.com/v1/users/123?x=1'.padEnd(n, 'a'));
+  out.push('ab1!'.repeat(n / 4), 'a '.repeat(n / 2), 'a\n'.repeat(n / 2), 'aα中K1 '.repeat(667).slice(0, n),
+    'https://api.example.com/v1/users/123?x=1'.padEnd(n, 'a'));
   return out;
 })();
 
-/** Worst µs per input character over ADVERSARIAL_INPUTS, best of three runs to shed scheduler noise. */
+/** Worst µs per input character over ADVERSARIAL_INPUTS, each input timed as the median of 5 runs. */
 function worstMicrosPerChar(test: (s: string) => boolean): number {
-  let best = Infinity;
-  for (let run = 0; run < 3; run++) {
-    let worst = 0;
-    for (const input of ADVERSARIAL_INPUTS) {
+  let worst = 0;
+  for (const input of ADVERSARIAL_INPUTS) {
+    test(input);
+    const runs: number[] = [];
+    for (let run = 0; run < 5; run++) {
       const start = performance.now();
       test(input);
-      worst = Math.max(worst, ((performance.now() - start) * 1000) / input.length);
+      runs.push(performance.now() - start);
     }
-    best = Math.min(best, worst);
+    runs.sort((x, y) => x - y);
+    worst = Math.max(worst, (runs[2] * 1000) / input.length);
   }
-  return best;
+  return worst;
 }
 
-// Target: an accepted pattern runs at about 5 µs per character on re2js. The
-// assertion allows 4x that, so a loaded CI machine does not flake; a pattern
-// the cap is meant to stop costs 30 to 140 µs per character.
-const LOOSE_MICROS_PER_CHAR = 20;
+// MAX_CALLER_REGEX_INSTRUCTIONS keeps every accepted pattern at or under about
+// 8 µs per character on re2js. The assertion allows 3x that, so a loaded CI
+// machine does not flake; the shapes the cap is meant to stop cost 25 to 140.
+const LOOSE_MICROS_PER_CHAR = 24;
+
+const B = (n: number) => '\\B'.repeat(n);
 
 describe('cost per input character', () => {
+  // One or more patterns from every shape that got past an earlier, estimate-based
+  // bound. Each must be refused, or accepted and fast on adversarial input.
   it.each([
-    // Each passes the program-size cap but costs 30 to 140 µs per character on re2js.
+    // zero-width assertion chains: each assertion is work per thread per character
+    '(?:.' + B(23) + '){100}$',
+    '(?:.' + B(20) + '){100}',
+    '(?:x' + B(20) + '){100}$',
+    '(?:.\\b\\B){100}$',
+    '(?:.(?:^|$|\\b|\\B)){50}$',
+    '.*' + B(98) + '$',
+    // optional and nested counted repeats
     '(?:.{0,30}){30}$',
-    '(?:a*){600}$',
     '(?:\\p{L}{0,30}){30}$',
     '.{0,1000}$',
-    '\\w{1,255}$',
-    '(.*a){1000}',
-    '(.?){1000}',
-    '\\p{L}{1000}$',
-    '\\d{200}$',
-    '(?P<identifier>\\d){200}',
-    '.*'.repeat(500) + '$',
-    '(?i)' + 'a'.repeat(990) + '$',
-    '(?:a|b)' + 'a'.repeat(990) + '$',
-    '(?:(?:(?:a+)+)+)+$',
-    // An empty alternation branch makes a group optional, like X?.
+    '(.?){100}$',
+    '(?:(?:(?:a?)?)?){14}$',
+    // repeats of unbounded repeats
+    '(?:a*){600}$',
+    'a*'.repeat(50) + '$',
+    '(?:.*?){28}$',
+    '(?:x{1,}){27}$',
+    // empty alternation branches
     '(|.){112}$',
     '(|.|){111}$',
     '(?:|.){112}$',
     '(|.)'.repeat(111) + '$',
-    '(?i)' + '(|k)'.repeat(111) + '$',
-    // A case-folded letter matches 2 or 3 characters (k, K, U+212A).
+    // case folding (k, K, U+212A; s, S, U+017F)
     '(?i)' + 'k'.repeat(100) + '$',
     '(?i)' + 's'.repeat(100) + '$',
-  ])('refuses the costly pattern %s', (pattern) => {
-    expect(() => compileCallerRegex(pattern)).toThrow(CallerRegexError);
-  });
-
-  it('names the width limit when it refuses', () => {
-    expect(() => compileCallerRegex('(?:.{0,30}){30}$')).toThrow(
-      new RegExp(`too costly to match \\(its width is about 1800; the limit is ${MAX_CALLER_REGEX_WIDTH}\\)`),
-    );
-  });
-
-  it.each([
+    '(?i)' + '(|k)'.repeat(60) + '$',
+    '(?i)[a-z]{112}$',
+    // Unicode classes, with and without braces
+    '\\pL{112}$',
+    '\\PL{112}$',
+    '[\\pL\\pN]{112}$',
+    '[\\p{Greek}\\p{Han}\\p{Latin}\\p{Cyrillic}]{112}$',
+    '(?:\\pL|\\pN|\\pP|\\pS){28}$',
+    '(?:\\pL\\b|\\pN\\B){56}$',
+    // long counted repeats and literal runs
+    '\\w{1,255}$',
+    '\\d{200}$',
+    '(?P<identifier>\\d){200}',
+    '(?i)' + 'a'.repeat(990) + '$',
+    // ordinary patterns
     '(a+)+$',
     '(.*)*$',
     '(a|aa)+$',
     '(?:[a-z]+[0-9]*)+$',
-    '((a+)+)+$',
-    '.{0,50}$',
-    '(.?){50}$',
+    '.{0,40}$',
     '[0-9a-f]{64}$',
-    '\\d{100}$',
-    '(?P<identifier>\\d){100}$',
-    'a*'.repeat(25) + '$',
-    '.*'.repeat(25) + '$',
-    '(?i)' + 'a'.repeat(56) + '$',
-    '(?i)' + 'k'.repeat(56) + '$',
-    '(?i)' + 's'.repeat(56) + '$',
-    'a'.repeat(110) + '$',
-    '(|.){50}$',
-    '(?:\\d{2,3}){20}$',
+    '\\w{1,64}$',
+    '(?i)' + 'k'.repeat(90) + '$',
     '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}',
     '(?i)https?://[a-z0-9.-]+/v[0-9]+/(users|orders)/[^/?#]+(\\?.*)?$',
-  ])('accepts %s and runs it fast on adversarial input', (pattern) => {
-    const re = compileCallerRegex(pattern);
+  ])('%s is refused, or runs within the bound on adversarial input', (pattern) => {
+    let re;
+    try {
+      re = compileCallerRegex(pattern);
+    } catch (err) {
+      expect(err).toBeInstanceOf(CallerRegexError);
+      return;
+    }
     expect(worstMicrosPerChar(re.test)).toBeLessThan(LOOSE_MICROS_PER_CHAR);
+  });
+
+  it.each([
+    '(?:.' + B(23) + '){100}$',
+    '(?:.{0,30}){30}$',
+    '(?:a*){600}$',
+    '(?:\\p{L}{0,30}){30}$',
+    '(|.){112}$',
+    '(?i)' + 'k'.repeat(100) + '$',
+    '\\pL{112}$',
+    '.{0,1000}$',
+  ])('refuses the costly shape %s', (pattern) => {
+    expect(() => compileCallerRegex(pattern)).toThrow(/too costly to match|too complex/);
+  });
+
+  it('names the instruction limit when it refuses', () => {
+    expect(() => compileCallerRegex('.{0,100}$')).toThrow(
+      new RegExp(`too costly to match \\(it compiles to 203 instructions; the limit is ${MAX_CALLER_REGEX_INSTRUCTIONS}`),
+    );
+  });
+
+  it.each([
+    '^api\\d+\\.example\\.com$',
+    '[0-9a-f]{64}$',
+    '.{0,40}$',
+    '\\d{80}$',
+    '(?P<identifier>\\d){20}$',
+    '(?i)' + 'k'.repeat(90) + '$',
+    '\\pL{90}$',
+  ])('accepts %s', (pattern) => {
+    expect(() => compileCallerRegex(pattern)).not.toThrow();
   });
 
   it.each([
@@ -322,41 +362,15 @@ describe('estimatePattern', () => {
     expect(re.test('1'.repeat(19))).toBe(false);
   });
 
-  it('counts a group with an empty or zero-width branch like X?', () => {
-    expect(estimatePattern('(|.)').width).toBe(2);
-    expect(estimatePattern('(.|)').width).toBe(2);
-    expect(estimatePattern('(?:a|^)').width).toBe(2);
-    expect(estimatePattern('(|.){112}').width).toBe(224);
-    expect(estimatePattern('|.').width).toBe(2);
-    expect(estimatePattern('(a|b)').width).toBe(2);
-    expect(estimatePattern('(ab|c)').width).toBe(3);
-  });
-
   it('counts \\pL, without braces, as one atom', () => {
-    expect(estimatePattern('\\pL')).toEqual({ size: 1, width: 1 });
+    expect(estimatePattern('\\pL')).toEqual({ size: 1 });
     expect(estimatePattern('\\pL')).toEqual(estimatePattern('\\p{L}'));
-    expect(estimatePattern('\\PN{50}').width).toBe(50);
+    expect(estimatePattern('\\PN{50}').size).toBe(50);
   });
 
-  it('counts a cased letter as 2 when matched case-insensitively, and follows the flag scope', () => {
-    expect(estimatePattern('ab').width).toBe(2);
-    expect(estimatePattern('ab', true).width).toBe(4);
-    expect(estimatePattern('(?i)ab').width).toBe(4);
-    expect(estimatePattern('(?i)12').width).toBe(2);
-    expect(estimatePattern('(?i:a)b').width).toBe(3);
-    expect(estimatePattern('(?i)a(?-i)b').width).toBe(3);
-    expect(estimatePattern('(?i)\\Qab\\E').width).toBe(4);
-    expect(() => compileCallerRegex('k'.repeat(100), { ignoreCase: true })).toThrow(/too costly/);
-  });
-
-  it('multiplies the width of nested repeats, counting * and + as a bounded factor', () => {
-    expect(estimatePattern('a').width).toBe(1);
-    expect(estimatePattern('\\d{50}').width).toBe(50);
-    expect(estimatePattern('.{0,50}').width).toBe(100);
-    expect(estimatePattern('a*').width).toBe(4);
-    expect(estimatePattern('(?:a*){600}').width).toBe(2400);
-    expect(estimatePattern('(?:.{0,30}){30}').width).toBe(1800);
-    expect(estimatePattern('^$\\b').width).toBe(0);
+  it('counts zero-width assertions as atoms too', () => {
+    expect(estimatePattern('^$\\b\\B').size).toBe(4);
+    expect(estimatePattern('(?:.' + B(23) + '){100}').size).toBe(2400);
   });
 });
 

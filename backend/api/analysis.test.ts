@@ -522,7 +522,7 @@ describe('Analysis API Endpoints', () => {
       const saved = { ...searchLimits };
       afterEach(() => Object.assign(searchLimits, saved));
       const body = Array.from({ length: 200 }, () => 'x'.repeat(300)).join('\n');
-      // Accepted by the width cap; matches neither these lines nor the file names; about 0.5 ms per 300-character line.
+      // Accepted by the instruction cap; matches neither these lines nor the file names; about 0.5 ms per 300-character line.
       const SLOW = '[xy]{50}[^xy]$';
 
       /** Longest gap between 2 ms ticks while `work` runs: how long the event loop was held. */

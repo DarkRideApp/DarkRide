@@ -2057,7 +2057,7 @@ describe('registerAllTools', () => {
         const body = Array.from({ length: 200 }, () => 'x'.repeat(300)).join('\n');
         addFiles(Array.from({ length: 60 }, (_, i) => [`com/big/F${i}.java`, body] as [string, string]));
         const start = performance.now();
-        const result = await registry.executeTool('search_apk_code', { versionId: 1, query: '.{0,50}[^x]$', useRegex: true, limit: 1000 });
+        const result = await registry.executeTool('search_apk_code', { versionId: 1, query: '[xy]{50}[^xy]$', useRegex: true, limit: 1000 });
         expect(performance.now() - start).toBeLessThan(1000);
         expect(result.truncated).toBe(true);
         expect(result.truncatedReason).toMatch(/stopped after 100 ms/);
@@ -2071,7 +2071,7 @@ describe('registerAllTools', () => {
         const timer = setInterval(() => { const now = performance.now(); stall = Math.max(stall, now - last); last = now; }, 2);
         let result: any;
         try {
-          result = await registry.executeTool('search_apk_code', { versionId: 1, query: '.{0,50}[^x]$', useRegex: true, includePaths: ['com/big'] });
+          result = await registry.executeTool('search_apk_code', { versionId: 1, query: '[xy]{50}[^xy]$', useRegex: true, includePaths: ['com/big'] });
         } finally { clearInterval(timer); }
         expect(result.truncated).toBe(true);
         // Without yields inside the file the loop is held for the whole 600 ms budget.

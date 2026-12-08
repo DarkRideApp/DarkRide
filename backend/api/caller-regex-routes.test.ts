@@ -73,7 +73,7 @@ async function preparedSql(db: BetterSQLite3Database<typeof schema>, fn: () => P
   try { await fn(); return spy.mock.calls.map(([q]) => String(q).toLowerCase()); } finally { spy.mockRestore(); }
 }
 
-// Accepted by the width cap; never matches the paths below; about 1 ms per 300 characters.
+// Accepted by the instruction cap; never matches the paths below; about 1 ms per 300 characters.
 const SLOW = '[xy]{50}[^xy]$';
 
 describe('caller regexes on traffic and catalogue routes run on RE2', () => {
@@ -261,7 +261,7 @@ describe('caller regexes on traffic and catalogue routes run on RE2', () => {
         }));
         for (let i = 0; i < rows.length; i += 200) db.insert(capturedTraffic).values(rows.slice(i, i + 200)).run();
 
-        const { result, ms } = await timed(() => request(app).get('/v1/traffic/list').query({ path: '.{0,50}x$', limit: 5 }));
+        const { result, ms } = await timed(() => request(app).get('/v1/traffic/list').query({ path: '.{0,40}x$', limit: 5 }));
         expect(ms).toBeLessThan(1000);
         expect(result.status).toBe(200);
         const data = result.body.data;

@@ -37,8 +37,8 @@ export function compilePattern(pattern: string, patternType: string): CallerRege
   if (pattern.length > MAX_CALLER_REGEX_LENGTH) {
     throw new CallerRegexError(`Pattern is too long (${pattern.length} characters; the limit is ${MAX_CALLER_REGEX_LENGTH})`);
   }
-  // Anchored at both ends, a literal is matched by one thread, so its width costs nothing.
-  return compileCallerRegex(`^${escapeRegexLiteral(pattern)}$`, { maxLength: Infinity, maxWidth: Infinity });
+  // Anchored at both ends, a literal is matched by one thread, so its length costs nothing per character.
+  return compileCallerRegex(`^${escapeRegexLiteral(pattern)}$`, { maxLength: Infinity, maxInstructions: Infinity });
 }
 
 /**
