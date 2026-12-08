@@ -57,7 +57,7 @@ function unauthenticatedBridgePosts(src: string): string[] {
     const comma = call.indexOf(',');
     const firstArg = comma === -1 ? call.slice(1, -1) : call.slice(1, comma);
     const hitsBridge = BRIDGE_CALLBACK_PATHS.some((p) =>
-      new RegExp(`${p.replace(/\//g, '\\/')}(?![\\w-])`).test(firstArg));
+      new RegExp(`${p.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&')}(?![\\w-])`).test(firstArg));
     if (!hitsBridge) continue;
     const authed = /x-csrf-token/i.test(call) || call.toLowerCase().includes(BRIDGE_TOKEN_HEADER);
     if (!authed) bad.push(firstArg.trim());
