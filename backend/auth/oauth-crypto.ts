@@ -17,8 +17,21 @@ export function verifyPkceS256(codeVerifier: string, codeChallenge: string): boo
   return base64UrlEncode(hash) === codeChallenge;
 }
 
-function isLoopbackHost(host: string): boolean {
-  return host === '127.0.0.1' || host === 'localhost' || host === '::1';
+/** Takes a URL `hostname`, where IPv6 keeps its brackets (`[::1]`). */
+export function isLoopbackHost(host: string): boolean {
+  return host === '127.0.0.1' || host === 'localhost' || host === '::1' || host === '[::1]';
+}
+
+/**
+ * True when a redirect URI points back at the user's own computer
+ * (127.0.0.1, localhost or [::1], any port). Local MCP clients listen there.
+ * Exact host match only: anything else is shown to the user as its real host.
+ */
+export function isLoopbackRedirect(uri: string): boolean {
+  let url: URL;
+  try { url = new URL(uri); } catch { return false; }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') return false;
+  return isLoopbackHost(url.hostname);
 }
 
 export function matchesRedirectUri(registered: string[], provided: string): boolean {

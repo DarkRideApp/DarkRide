@@ -596,7 +596,14 @@ User-created API keys cannot hold wildcard scopes, so in practice only an OAuth 
 **Browser-session only.** These accept a browser session and refuse any token, whatever its scopes:
 
 - the caller's own account: `/v1/profile`, `/v1/profile/password`, `/v1/profile/sessions*`, `/v1/profile/api-keys*`, `/v1/profile/oauth-grants*`
-- OAuth authorization: `GET /oauth/authorize` and `POST /oauth/authorize/consent`
+- OAuth authorization: `GET /oauth/authorize`, `GET /oauth/authorize/details` and `POST /oauth/authorize/consent`
+
+**OAuth consent page.** Any app can register itself as an OAuth client (`POST /oauth/register`, as MCP clients do) and pick any name, so the consent page does not rely on that name. It reads `GET /oauth/authorize/details?client_id=…&redirect_uri=…`, which checks the `redirect_uri` against the client's registered ones (400 `invalid_client` or `invalid_redirect_uri` otherwise) and returns:
+
+- `client_name`, with `client_name_verified: false`: the name the app chose, shown as unverified;
+- `redirect_host` (host, plus the port when it is not the default) and `redirect_scheme`, parsed from that `redirect_uri`: where the authorization code goes if you click Allow. The consent POST checks the same `redirect_uri` the same way;
+- `redirect_is_loopback`: `true` for `127.0.0.1`, `localhost` and `[::1]` on any port, which the page shows as "this computer";
+- `registered_at`, and `approved_before` / `new_client`: whether **you** have clicked Allow before for this client sending access to this same destination (the same host and port, or for a loopback redirect the same loopback name on any port). Another user's approval, or an approval of another of the client's redirect URIs, does not count. When `new_client` is true the consent page warns that you have never approved this app sending access there, and says how long ago it registered itself.
 
 An AI run acting for a user needs `core.admin:*` when a token starts it, because the run uses the owner's full scope set. The core paths check this explicitly: `ai:message`, `ai:claude-message` and `ai:yolo` on the socket, and `POST /v1/apps/analysis/:versionId/ai-review`. Plugin endpoints that use `ctx.ai.forRequest(req)` check it against the request's caller, and the endpoint answers 403. `ctx.ai.forUser()` and the agent factory also check the caller recorded for the current async chain, but code that has lost that record is not covered, which is why endpoints use `forRequest`. A plugin's own-identity runs (`ctx.ai.agent()`, bounded by its `aiScopes`) and runs the server starts itself (scheduled jobs, automatic analysis) are outside this rule.
 
