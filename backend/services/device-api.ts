@@ -24,6 +24,7 @@ import type {
 } from '../../shared/types/automation';
 import { BridgeErrorCode } from '../../shared/types/automation';
 import { DeviceHTTPImpl, NoopDeviceHTTP } from './device-http';
+import { guardedFetch, type NetGuard } from './guarded-fetch';
 import { DeviceFridaImpl, NoopDeviceFrida } from './device-frida';
 import type { TrafficHookRegistry } from './traffic-hook-registry';
 
@@ -140,6 +141,8 @@ export class DeviceAPIImpl implements DeviceAPI {
     registry?: TrafficHookRegistry,
     platform: 'android' | 'ios' = 'android',
     iosManager?: import('./ios-device-manager').IosDeviceManager | null,
+    /** How httpGet/httpPost decide an address is private. Tests inject this; production uses the defaults. */
+    private netGuard: NetGuard = {},
   ) {
     this.screenshotPath = screenshotPath || process.env.SCREENSHOT_PATH || join(getDataRoot(), 'screenshots');
     this.http = registry ? new DeviceHTTPImpl(deviceId, registry, db, sessionId) : new NoopDeviceHTTP();
@@ -1078,11 +1081,11 @@ export class DeviceAPIImpl implements DeviceAPI {
         : undefined;
 
       try {
-        const response = await fetch(url, {
+        const response = await guardedFetch(url, {
           method: 'GET',
           headers: options?.headers,
           signal: controller.signal,
-        });
+        }, this.netGuard);
 
         const body = await response.text();
         const headers: Record<string, string> = {};
@@ -1105,7 +1108,7 @@ export class DeviceAPIImpl implements DeviceAPI {
         : undefined;
 
       try {
-        const response = await fetch(url, {
+        const response = await guardedFetch(url, {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
@@ -1113,7 +1116,7 @@ export class DeviceAPIImpl implements DeviceAPI {
           },
           body: typeof body === 'string' ? body : JSON.stringify(body),
           signal: controller.signal,
-        });
+        }, this.netGuard);
 
         const responseBody = await response.text();
         const headers: Record<string, string> = {};

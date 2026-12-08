@@ -134,6 +134,15 @@ These calls on the objects a script receives (`device`, `device.http`, `device.f
 
 Everything else in the automation API needs only `core.automations:execute` to start the run. That includes outbound requests (`device.httpGet`, `device.httpPost`, `http.get` and the rest), which are what an automation is for, and `device.http.unhook` and `unhookAll`, which only remove hooks the script registered. A script an administrator saved keeps working.
 
+#### Outbound requests from scripts
+
+`http.get`, `post`, `put`, `delete`, `patch`, `device.httpGet` and `device.httpPost` refuse private and internal network addresses: loopback (`127.0.0.0/8`, `::1`, `localhost`), private LAN ranges (`10/8`, `172.16/12`, `192.168/16`, `fc00::/7`), link-local and cloud metadata (`169.254/16`, `fe80::/10`), carrier-grade NAT and the other reserved ranges `send_proxied_request` refuses. The call throws `Requests to private/internal network addresses are not allowed`, which the script can catch, and the request is never sent.
+
+- An IP literal in a private range is refused, and so is a name that resolves to one. Every address a name resolves to is checked, not only the first.
+- A direct connection is made only to the address that was checked, so a name that answers a public address first and a private one when the request connects (DNS rebinding) is refused too.
+- Redirects are followed one hop at a time, at most 10, and each hop is checked the same way. A redirect to a private address throws. A hop to another origin drops credential headers (`Authorization`, `Cookie`, API keys and tokens). A 303, or a 301/302 after a POST, becomes a GET without a body; a 307/308 keeps the method and body.
+- With `http.setProxy('normal' | 'nordvpn')` or `http.setTlsProfile('chrome' | 'okhttp')` in effect, the proxy resolves and connects to the target, so DarkRide cannot pin the address the proxy uses. The target is still checked by IP literal and by what its name resolves to on the DarkRide host, on every hop, before the request is handed to the proxy. The proxy itself is not checked: it comes from the host's proxy list, the NordVPN settings or the server's own TLS proxy, not from the script.
+
 A script can call only the methods in the automation API reference (`shared/types/automation.ts`). The objects a script receives have other functions that the server uses to run it, and a call to one of those is refused with `<object>.<method> is not available to scripts`, whoever wrote the script. A script shipped by a plugin gets the same refusal: it is trusted with scopes, not with a wider API. Adding a public method to one of these objects makes a test fail until the method is listed as callable or runner-only.
 
 ### Sessions
