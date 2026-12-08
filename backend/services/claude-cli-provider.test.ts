@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { eq } from 'drizzle-orm';
 import type { BetterSQLite3Database } from 'drizzle-orm/better-sqlite3';
 import { EventEmitter } from 'events';
@@ -6,9 +6,9 @@ import { PassThrough } from 'stream';
 import * as schema from '../db/schema';
 import { createTestDb } from '../test-utils/create-test-db';
 import { ApiKeyManager } from '../auth/api-key-manager';
-import { ClaudeCliProvider, evaluateToolSelfTest } from './claude-cli-provider';
+import { ClaudeCliProvider, evaluateToolSelfTest, removeTurnMcpConfig } from './claude-cli-provider';
 import type { AgentIdentity } from './ai-agent';
-import { mkdtempSync } from 'fs';
+import { mkdtempSync, rmSync } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
 
@@ -90,9 +90,17 @@ describe('ClaudeCliProvider', () => {
     db = createTestDb();
     apiKeyMgr = new ApiKeyManager(db as any);
     baseDir = mkdtempSync(join(tmpdir(), 'cli-provider-test-'));
+    // Keep the provider's temp dirs (agent work dir, per-turn configs) in baseDir.
+    vi.stubEnv('TMPDIR', baseDir);
+    vi.stubEnv('XDG_STATE_HOME', join(baseDir, 'state'));
     provider = makeProvider(db, apiKeyMgr, baseDir);
     spawnMock.mockReset();
     spawnMock.mockImplementation(() => makeDefaultChild());
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    rmSync(baseDir, { recursive: true, force: true });
   });
 
   describe('mintEphemeralToken', () => {
@@ -108,7 +116,9 @@ describe('ClaudeCliProvider', () => {
       // scopes may come back as a parsed array or JSON string depending on the driver mode
       const scopes = Array.isArray(row!.scopes) ? row!.scopes : JSON.parse(row!.scopes as any);
       expect(scopes).toEqual(['core.apk:read', 'mcp']);
-      expect(configPath).toMatch(/sess-legacy/);
+      expect(configPath.startsWith(tmpdir())).toBe(true);
+      expect(configPath.startsWith(process.cwd())).toBe(false);
+      removeTurnMcpConfig(configPath);
     });
 
     it('throws when the user does not exist', () => {
@@ -149,7 +159,8 @@ describe('ClaudeCliProvider', () => {
       const scopes = Array.isArray(row!.scopes) ? row!.scopes : JSON.parse(row!.scopes as any);
       expect(scopes).toEqual(['core.apk:read']);
       expect(row!.internal).toBe(true);
-      expect(configPath).toMatch(/sess-1/);
+      expect(configPath.startsWith(tmpdir())).toBe(true);
+      removeTurnMcpConfig(configPath);
     });
 
     it('names the key according to identity type', () => {
@@ -184,7 +195,7 @@ describe('ClaudeCliProvider', () => {
       expect(pRow!.name).toMatch(/Plugin foo/);
     });
 
-    it('uses a unique configPath per sessionId', () => {
+    it('uses a unique configPath per turn, even for the same sessionId', () => {
       const userId = insertUser(db, { scopes: [] as any });
       const identity: AgentIdentity = {
         identityType: 'user',
@@ -193,10 +204,10 @@ describe('ClaudeCliProvider', () => {
       };
 
       const { configPath: p1 } = provider.mintEphemeralTokenForIdentity(identity, 'sess-a');
-      const { configPath: p2 } = provider.mintEphemeralTokenForIdentity(identity, 'sess-b');
+      const { configPath: p2 } = provider.mintEphemeralTokenForIdentity(identity, 'sess-a');
       expect(p1).not.toBe(p2);
-      expect(p1).toMatch(/sess-a/);
-      expect(p2).toMatch(/sess-b/);
+      removeTurnMcpConfig(p1);
+      removeTurnMcpConfig(p2);
     });
   });
 
