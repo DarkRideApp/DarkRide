@@ -100,6 +100,13 @@ describe('SavedTrafficStore', () => {
       expect(results).toHaveLength(2);
     });
 
+    it('treats a counted-repeat bomb as a substring instead of compiling it', () => {
+      store.save({ url: `https://api.example.com/${'x'.repeat(20_000)}`, method: 'GET', responseStatus: 200 });
+      const started = performance.now();
+      expect(store.search('x.{999}'.repeat(100))).toHaveLength(0);
+      expect(performance.now() - started).toBeLessThan(200);
+    });
+
     it('runs a catastrophic-backtracking pattern in linear time', () => {
       store.save({ url: `https://api.example.com/${'a'.repeat(30_000)}!`, method: 'GET', responseStatus: 200 });
       const started = Date.now();

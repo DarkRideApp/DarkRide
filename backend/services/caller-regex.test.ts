@@ -1,6 +1,10 @@
 import { describe, it, expect } from 'vitest';
 import {
   MAX_CALLER_REGEX_LENGTH,
+  MAX_CALLER_REGEX_PROGRAM_SIZE,
+  estimateProgramSize,
+  translateUnicodeEscapes,
+  cachedGlob,
   CallerRegexError,
   compileCallerRegex,
   compileCallerRegexWithFlags,
@@ -38,6 +42,9 @@ describe('compileCallerRegex', () => {
     ['negative lookahead', 'a(?!b)'],
     ['lookbehind', '(?<=a)b'],
     ['backreference', '(a)\\1'],
+    ['\\cX', '\\cA'],
+    ['[^]', 'a[^]b'],
+    ['\\Z', 'a\\Z'],
     ['syntax error', '(['],
   ])('refuses %s with a CallerRegexError that names RE2', (_name, pattern) => {
     expect(() => compileCallerRegex(pattern)).toThrow(CallerRegexError);
@@ -50,6 +57,30 @@ describe('compileCallerRegex', () => {
       .toThrow(new RegExp(`too long \\(${MAX_CALLER_REGEX_LENGTH + 1} characters; the limit is ${MAX_CALLER_REGEX_LENGTH}\\)`));
   });
 
+  it('refuses a counted-repeat bomb quickly, before compiling it', () => {
+    const bomb = 'x.{999}'.repeat(100); // 700 characters, ~100k instructions
+    const start = performance.now();
+    expect(() => compileCallerRegex(bomb)).toThrow(/too complex.*limit is \d+/);
+    expect(performance.now() - start).toBeLessThan(50);
+  });
+
+  it('refuses nested repeats whose expansion is over the budget', () => {
+    const start = performance.now();
+    expect(() => compileCallerRegex('((a{30}){30})'.repeat(76))).toThrow(/too complex/);
+    expect(() => compileCallerRegex('(.{31}){32}'.repeat(90))).toThrow(/too complex/);
+    expect(performance.now() - start).toBeLessThan(50);
+  });
+
+  it.each([
+    '^api\\d+\\.example\\.com$',
+    '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}',
+    '\\w{1,255}',
+    '.{0,1000}',
+    '(?i)https?://[a-z0-9.-]+/v[0-9]+/(users|orders)/[^/?#]+(\\?.*)?$',
+  ])('accepts an ordinary pattern well under the program budget: %s', (pattern) => {
+    expect(() => compileCallerRegex(pattern)).not.toThrow();
+  });
+
   it('refuses a non-string', () => {
     expect(() => compileCallerRegex(42 as unknown as string)).toThrow(CallerRegexError);
   });
@@ -60,7 +91,11 @@ describe('compileCallerRegexWithFlags', () => {
     expect(compileCallerRegexWithFlags('get', 'gi').test('GET')).toBe(true);
     expect(compileCallerRegexWithFlags('^b', 'm').test('a\nb')).toBe(true);
     expect(compileCallerRegexWithFlags('a.b', 'su').test('a\nb')).toBe(true);
-    expect(compileCallerRegexWithFlags('get', 'gy').test('GET')).toBe(false);
+    expect(compileCallerRegexWithFlags('get', 'gu').test('GET')).toBe(false);
+  });
+
+  it('refuses the sticky y flag instead of dropping it', () => {
+    expect(() => compileCallerRegexWithFlags('get', 'y')).toThrow(/sticky/);
   });
 });
 
@@ -90,14 +125,56 @@ describe('compileGlob', () => {
     expect(g.test('api.example.com.evil')).toBe(false);
   });
 
-  it('keeps regex characters other than * literal', () => {
+  it('keeps every character other than * literal, ? included', () => {
     expect(compileGlob('/a(b)[c].d')!.test('/a(b)[c].d')).toBe(true);
     expect(compileGlob('/a(b)[c].d')!.test('/abcXd')).toBe(false);
+    expect(compileGlob('/x?y')!.test('/x?y')).toBe(true);
+    expect(compileGlob('?x')!.test('?x')).toBe(true);
+    expect(compileGlob('/x?y')!.test('/y')).toBe(false);
+  });
+
+  it('applies the length cap', () => {
+    expect(() => compileGlob('a'.repeat(MAX_CALLER_REGEX_LENGTH + 1))).toThrow(/too long/);
+  });
+
+  it('cachedGlob returns null for a glob that cannot compile', () => {
+    expect(cachedGlob('a'.repeat(MAX_CALLER_REGEX_LENGTH + 1))).toBeNull();
+    expect(cachedGlob('*.example.com')!.test('a.example.com')).toBe(true);
   });
 
   it('matches a pathological glob in linear time', () => {
     const start = performance.now();
     expect(compileGlob('*a*a*a*a*a*a*b')!.test('a'.repeat(50_000) + 'c')).toBe(false);
     expect(performance.now() - start).toBeLessThan(200);
+  });
+});
+
+describe('estimateProgramSize', () => {
+  it('never estimates above the real program size for ordinary patterns', async () => {
+    const { RE2JS } = await import('re2js');
+    for (const p of ['abc', 'a{10}', '(ab){5}', '[a-z]{3,8}', '\\p{L}{20}', 'x.{100}y', '(a|b)+c', '\\Qa.b\\E{3}']) {
+      expect(estimateProgramSize(p)).toBeLessThanOrEqual(RE2JS.compile(p).programSize());
+    }
+  });
+
+  it('multiplies nested counted repeats', () => {
+    expect(estimateProgramSize('(a{30}){30}')).toBe(900);
+    expect(estimateProgramSize('x.{999}'.repeat(100))).toBeGreaterThan(MAX_CALLER_REGEX_PROGRAM_SIZE);
+  });
+});
+
+describe('translateUnicodeEscapes', () => {
+  it('rewrites \\uXXXX and \\u{X} to \\x{X}', () => {
+    expect(translateUnicodeEscapes('\\u0041b')).toBe('\\x{0041}b');
+    expect(translateUnicodeEscapes('[\\u00e0-\\u00ff]')).toBe('[\\x{00e0}-\\x{00ff}]');
+    expect(translateUnicodeEscapes('\\u{1F600}')).toBe('\\x{1F600}');
+  });
+
+  it('leaves an escaped backslash followed by u alone', () => {
+    expect(translateUnicodeEscapes('\\\\u0041')).toBe('\\\\u0041');
+  });
+
+  it('lets a \\u pattern compile and match', () => {
+    expect(compileCallerRegex('caf\\u00e9').test('café')).toBe(true);
   });
 });

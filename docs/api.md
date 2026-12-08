@@ -69,15 +69,22 @@ Classification comes from `shared/lib/traffic-classify.ts`, the same code the Tr
 
 ### Regex patterns you supply
 
-Every regex you pass to DarkRide runs on [RE2](https://github.com/google/re2/wiki/Syntax), which matches in time linear in the input, so no pattern can stall the server. RE2 has no lookahead (`(?=`, `(?!`), lookbehind (`(?<=`, `(?<!`) or backreferences (`\1`), and a pattern is at most 1000 characters. These apply to:
+Every regex you pass to DarkRide runs on [RE2](https://github.com/google/re2/wiki/Syntax), which matches in time linear in the input, so no pattern can stall the server. Limits:
+
+- At most 1000 characters, and at most 2500 instructions once compiled. Counted repeats expand into copies, so `x.{999}` repeated many times is refused as too complex even though it is short; everyday patterns compile to well under 600. Use `+`, `*` or smaller counts such as `{1,100}`.
+- RE2 does not support lookahead (`(?=`, `(?!`), lookbehind (`(?<=`, `(?<!`), backreferences (`\1`), `\cX`, `[^]` (use `[\s\S]`) or `\Z` (use `$` or `\z`). JavaScript's `\uXXXX` and `\u{X}` are accepted: they are rewritten to RE2's `\x{XXXX}`.
+
+These apply to:
 
 - `GET /v1/traffic/list` `hostname` and `path`, `GET /v1/traffic/search` `url`, and the `hostname` and `path` of `POST /v1/traffic/rules`;
-- `regex` patterns of `POST /v1/api-catalogue/groups/:id/patterns` (MCP `add_api_group_pattern`); `exact` and `wildcard` patterns run on RE2 too;
+- `regex` patterns of `POST /v1/api-catalogue/groups/:id/patterns` (MCP `add_api_group_pattern`). `exact` and `wildcard` patterns run on RE2 too; the length limit counts the pattern as written, and in a `wildcard` only `*` is special (`?` and every other character are literal);
 - `GET /v1/apps/analysis/:versionId/search` and `.../assets/search` with `regex=true`, and the `search_apk_code` tool with `useRegex`;
-- in automations, the `*Matches` fields of a UI selector and a RegExp passed as a traffic hook filter (`i`, `m` and `s` flags are kept);
-- the hostname and path globs of intercept hold rules.
+- in automations, the `*Matches` fields of a UI selector and a RegExp passed as a traffic hook filter (the `i`, `m` and `s` flags are kept; `y` is refused);
+- the hostname and path globs of intercept hold rules (`POST /v1/intercept/armed`, MCP `set_intercept_armed`): `*` is the only wildcard, a glob is checked when the config is set, and a config holds at most 50 rules.
 
-A pattern that is too long or that RE2 cannot compile is refused with a 400 (or a tool or script error) whose message names the problem; it is not run on another engine. The `urlFilter` deep filter and the saved-traffic URL filter keep their substring fallback. A catalogue pattern already stored that no longer compiles is skipped at startup with a log line, and the other patterns still apply; delete and re-add it in a form RE2 accepts.
+A pattern that is too long, too complex or that RE2 cannot compile is refused with a 400 (or a tool or script error) whose message names the problem; it is not run on another engine. The `urlFilter` deep filter and the saved-traffic URL filter apply the same limits but keep their substring fallback: a pattern they cannot use matches as plain text. A catalogue pattern already stored that no longer compiles is skipped at startup and in apply-patterns with a log line, and the other patterns still apply; delete and re-add it in a form RE2 accepts.
+
+The APK code and assets searches and `search_apk_code` stop after 2 seconds and return what they found with `truncated: true` and a `truncatedReason`; narrow the search with a source or path filter. In regex mode they skip lines longer than 4000 characters (minified code, embedded data) and report how many in `skippedLongLines`; a plain-text search still reads those lines.
 
 ### Saved Traffic
 

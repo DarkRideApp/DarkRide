@@ -1065,6 +1065,15 @@ describe('AutomationSandbox', () => {
       expect(result.action).toBe('pass');
     }, 60_000);
 
+    it('a sticky (y) filter regex fails the script instead of losing the flag', async () => {
+      const mockDevice = { http: { hook: vi.fn(() => 'id') } } as any;
+      await expect(compileAndRun(compiler, `
+        export default async function(device: any) {
+          await device.http.hook({ url: /api/y });
+        }
+      `, mockDevice)).rejects.toThrow(/sticky/);
+    });
+
     it('a filter regex RE2 cannot compile fails the script with the reason', async () => {
       const mockDevice = { http: { hook: vi.fn(() => 'id') } } as any;
       await expect(compileAndRun(compiler, `

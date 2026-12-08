@@ -10,6 +10,7 @@ import { AiToolRegistry, type ToolCaller } from './ai-tools';
 import { registerAllTools } from './ai-tool-definitions';
 import { recordAuthor, resolveToolAccess } from './automation-authors';
 import { createTestDb } from '../test-utils/create-test-db';
+import { searchLimits } from './search-budget';
 
 const mockBroadcastToAll = vi.fn();
 vi.mock('../websocket/index', () => ({
@@ -2033,6 +2034,45 @@ describe('registerAllTools', () => {
     it('normal regexes still match, case-insensitively', async () => {
       const result = await registry.executeTool('search_apk_code', { versionId: 1, query: 'api_url = "https://[a-z]+\\.disney', useRegex: true });
       expect(result.results).toHaveLength(2);
+    });
+
+    describe('time budget and long lines', () => {
+      const saved = { ...searchLimits };
+      afterEach(() => Object.assign(searchLimits, saved));
+
+      function addFiles(files: Array<[string, string]>) {
+        const zlib = require('zlib');
+        const BetterSqlite = require('better-sqlite3');
+        const sdb = new BetterSqlite(path.join(tmpDir, 'data/apks/com.test.code/analysis/1/source.db'));
+        const ins = sdb.prepare('INSERT INTO files (path, source, content, language, size) VALUES (?, ?, ?, ?, ?)');
+        sdb.transaction(() => {
+          for (const [p, c] of files) ins.run(p, 'jadx', zlib.deflateSync(Buffer.from(c)), 'java', c.length);
+        })();
+        sdb.close();
+      }
+
+      it('stops at the time budget and returns partial results flagged truncated', async () => {
+        searchLimits.timeBudgetMs = 100;
+        // Each 300-character line costs about a millisecond for this pattern on RE2.
+        const body = Array.from({ length: 200 }, () => 'x'.repeat(300)).join('\n');
+        addFiles(Array.from({ length: 60 }, (_, i) => [`com/big/F${i}.java`, body] as [string, string]));
+        const start = performance.now();
+        const result = await registry.executeTool('search_apk_code', { versionId: 1, query: 'x.{999}', useRegex: true, limit: 1000 });
+        expect(performance.now() - start).toBeLessThan(1000);
+        expect(result.truncated).toBe(true);
+        expect(result.truncatedReason).toMatch(/stopped after 100 ms/);
+      }, 60_000);
+
+      it('skips over-long lines in regex mode and says how many', async () => {
+        addFiles([['com/min/Bundle.js', 'API_URL' + 'y'.repeat(searchLimits.maxRegexLineLength)]]);
+        const regex = await registry.executeTool('search_apk_code', { versionId: 1, query: 'API_URL', useRegex: true, includePaths: ['com/min'] });
+        expect(regex.results).toEqual([]);
+        expect(regex.skippedLongLines).toBe(1);
+        expect(regex.truncated).toBe(false);
+        // Plain text still searches the long line.
+        const plain = await registry.executeTool('search_apk_code', { versionId: 1, query: 'API_URL', includePaths: ['com/min'] });
+        expect(plain.results).toHaveLength(1);
+      });
     });
 
     it('plain text with regex characters is still a literal search', async () => {

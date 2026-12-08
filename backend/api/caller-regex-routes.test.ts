@@ -115,6 +115,22 @@ describe('caller regexes on traffic and catalogue routes run on RE2', () => {
       expect(res.body.error).toMatch(/too long.*limit is \d+/);
     });
 
+    it('measures an exact pattern before escaping it', async () => {
+      const id = await addGroup();
+      // 900 characters, 1350 once its dots are escaped: under the cap as written.
+      const host = 'a.'.repeat(449) + 'aa';
+      const res = await request(app).post(`/v1/api-catalogue/groups/${id}/patterns`).send({ pattern: host, patternType: 'exact' });
+      expect(res.status).toBe(201);
+    });
+
+    it('treats ? in a wildcard as a literal character', async () => {
+      const id = await addGroup();
+      await request(app).post(`/v1/api-catalogue/groups/${id}/patterns`).send({ pattern: '?x.example.com', patternType: 'wildcard' }).expect(201);
+      await request(app).post('/v1/traffic/ingest').send({ request: { method: 'GET', url: 'https://x.example.com/a', headers: {} }, response: { status: 200, body: '' } }).expect(200);
+      const row = db.select().from(schema.apiEndpoints).all().find(r => r.hostname === 'x.example.com');
+      expect(row?.groupId ?? null).toBeNull();
+    });
+
     it('normal patterns still group hostnames on ingest', async () => {
       const id = await addGroup();
       await request(app).post(`/v1/api-catalogue/groups/${id}/patterns`).send({ pattern: '^api\\d+\\.example\\.com$', patternType: 'regex' }).expect(201);
@@ -207,6 +223,14 @@ describe('caller regexes on traffic and catalogue routes run on RE2', () => {
       seedTraffic(db, `https://api.example.com/${EVIL_RUN}`);
       const { result, ms } = await timed(() => request(app).get('/v1/traffic/search').query({ url: EVIL }));
       expect(result.status).toBe(404);
+      expect(ms).toBeLessThan(FAST_MS);
+    }, TIMEOUT);
+
+    it('refuses a counted-repeat bomb with a fast 400', async () => {
+      seedTraffic(db, `https://api.example.com/${'x'.repeat(20000)}`);
+      const { result, ms } = await timed(() => request(app).get('/v1/traffic/search').query({ url: 'x.{999}'.repeat(100) }));
+      expect(result.status).toBe(400);
+      expect(result.body.error).toMatch(/too complex.*limit is \d+/);
       expect(ms).toBeLessThan(FAST_MS);
     }, TIMEOUT);
 

@@ -1,4 +1,4 @@
-import { RE2JS } from 're2js';
+import { compileCallerRegex } from './caller-regex';
 import { eq, and, desc, inArray, isNull, sql, type SQL } from 'drizzle-orm';
 import { savedTraffic } from '../db/schema';
 import type { AppDatabase } from '../db/index';
@@ -111,9 +111,10 @@ export class SavedTrafficStore {
       .all();
     let matches: (url: string) => boolean;
     try {
-      // RE2 runs in linear time, so a pattern like (a+)+$ cannot stall the event loop.
-      const regex = RE2JS.compile(urlPattern);
-      matches = (url) => regex.matcher(url).find();
+      // RE2 runs in linear time, so a pattern like (a+)+$ cannot stall the event loop; the
+      // length and program-size caps keep a huge counted repeat from making each match slow.
+      const regex = compileCallerRegex(urlPattern);
+      matches = (url) => regex.test(url);
     } catch {
       matches = (url) => url.includes(urlPattern);
     }

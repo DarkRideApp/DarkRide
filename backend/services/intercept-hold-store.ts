@@ -13,7 +13,10 @@
  */
 
 import type { HeldFlow, InterceptArmedConfig, InterceptMatchRule } from '../../shared/types/websocket';
-import { compileGlob } from './caller-regex';
+import { cachedGlob } from './caller-regex';
+
+/** Most hold rules one armed config may carry (checked by POST /v1/intercept/armed). */
+export const MAX_HOLD_RULES = 50;
 
 export type Phase = 'request' | 'response';
 
@@ -190,7 +193,7 @@ function ruleMatches(rule: InterceptMatchRule, hostname: string, pathname: strin
 
 /** Does a simple glob (`*` wildcard) match the whole value? Runs on RE2, so matching is linear time. */
 function globMatches(glob: string, value: string): boolean {
-  return compileGlob(glob)?.test(value) ?? false;
+  return cachedGlob(glob)?.test(value) ?? false;
 }
 
 /**

@@ -33,6 +33,7 @@ import { getNote, setNote, patchNoteSection } from './apk-notes';
 import type { SourceRegistry } from './apk-sources/registry';
 import type { RemoteApkSource } from './apk-sources/types';
 import { compileCallerRegex, CallerRegexError, MAX_CALLER_REGEX_LENGTH } from './caller-regex';
+import { SearchBudget } from './search-budget';
 
 /**
  * Services available to AI tool implementations. Tools that need to mutate
@@ -1556,8 +1557,12 @@ export function registerAllTools(
         const files = analysisDb.prepare('SELECT path, source, content FROM files').all() as any[];
         const maxResults = params.limit ?? 10;
         const results: any[] = [];
+        const budget = new SearchBudget();
+        const regexMode = !!params.useRegex;
         for (const file of files) {
           if (results.length >= maxResults) break;
+          await budget.maybeYield();
+          if (budget.expired()) break;
           // Path filters — check BEFORE decompression
           if (params.includePaths && params.includePaths.length > 0) {
             if (!params.includePaths.some(p => file.path.includes(p))) continue;
@@ -1570,12 +1575,14 @@ export function registerAllTools(
           const lines = text.split('\n');
           for (let i = 0; i < lines.length; i++) {
             if (results.length >= maxResults) break;
+            if (budget.expired()) break;
+            if (budget.skipLine(lines[i], regexMode)) continue;
             if (matchLine(lines[i])) {
               results.push({ file: file.path, source: file.source, line: i + 1, content: lines[i].slice(0, 300) });
             }
           }
         }
-        return { results, total: results.length, limited: results.length >= maxResults };
+        return { results, total: results.length, limited: results.length >= maxResults, ...budget.report() };
       } finally { analysisDb.close(); }
     },
   });

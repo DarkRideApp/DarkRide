@@ -5,7 +5,7 @@
  * what guarantees a filter returns the same rows server-side as it shows
  * client-side.
  */
-import { RE2JS } from 're2js';
+import { compileCallerRegex } from './safe-regex';
 import { detectGraphQL } from './graphql-detect';
 import { detectProtobuf } from './protobuf-detect';
 
@@ -99,14 +99,15 @@ export function sizeFilterMatches(size: SizeFilter, bytes: number): boolean {
 /**
  * The "Host / URL" filter: a case-insensitive regex, or a case-insensitive
  * substring when the pattern does not compile. RE2 semantics (linear time)
- * so a pathological pattern cannot stall the server's event loop; patterns
- * RE2 rejects (lookaround, backreferences) fall back to substring on both
- * sides alike.
+ * with the caller-regex length and program-size caps, so a pathological
+ * pattern cannot stall the server's event loop; patterns RE2 rejects
+ * (lookaround, backreferences, too long, too complex) fall back to substring
+ * on both sides alike.
  */
 export function compileUrlFilter(pattern: string): (url: string) => boolean {
   try {
-    const re = RE2JS.compile(pattern, RE2JS.CASE_INSENSITIVE);
-    return (url) => re.matcher(url).find();
+    const re = compileCallerRegex(pattern, { ignoreCase: true });
+    return (url) => re.test(url);
   } catch {
     const lower = pattern.toLowerCase();
     return (url) => url.toLowerCase().includes(lower);

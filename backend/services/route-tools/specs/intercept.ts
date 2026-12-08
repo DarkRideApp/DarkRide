@@ -1,5 +1,5 @@
 import type { RouteToolSpec } from '../dispatch';
-import { DEFAULT_HOLD_TIMEOUT_MS, listHeld } from '../../intercept-hold-store';
+import { DEFAULT_HOLD_TIMEOUT_MS, MAX_HOLD_RULES, listHeld } from '../../intercept-hold-store';
 import { clampInt, maskHeaders } from './replay';
 import { MASKED_VALUE } from '../../secret-masking';
 import { maskCapturedUrl, maskSampleBody } from '../../captured-sample-masking';
@@ -270,7 +270,7 @@ export function buildResolveBody(args: Record<string, unknown>): Record<string, 
 
 const RULE_SCHEMA = {
   type: 'object',
-  description: 'One match rule; every field set must match (AND). Globs use * as the wildcard.',
+  description: `One match rule; every field set must match (AND). Globs use * as the wildcard; every other character is literal. At most ${MAX_HOLD_RULES} rules.`,
   properties: {
     hostname: { type: 'string', description: 'Host glob, e.g. "api.example.com" or "*.example.com".' },
     path: { type: 'string', description: 'Path glob, e.g. "/v1/orders/*".' },

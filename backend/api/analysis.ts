@@ -19,6 +19,7 @@ import { adbShell } from '../services/device-manager';
 import { safeJoinInside } from '../utils/safe-path';
 import { createLoggers } from '../logs';
 import { compileCallerRegex, CallerRegexError } from '../services/caller-regex';
+import { SearchBudget } from '../services/search-budget';
 import { broadcastToAll } from '../websocket/index';
 import {
   lookupVersionMeta,
@@ -344,7 +345,7 @@ export function registerAnalysisEndpoints(
   }, { requires: ['core.apk:read'] });
 
   // GET /v1/apps/analysis/:versionId/search
-  registerEndpoint('GET', '/v1/apps/analysis/:versionId/search', (req, res) => {
+  registerEndpoint('GET', '/v1/apps/analysis/:versionId/search', async (req, res) => {
     const versionId = parseInt(req.params.versionId as string, 10);
     if (isNaN(versionId)) {
       res.status(400).json({ success: false, error: 'Invalid versionId' });
@@ -398,10 +399,12 @@ export function registerAnalysisEndpoints(
         context: string[];
       }> = [];
       let total = 0;
-
+      const budget = new SearchBudget();
 
       for (const file of files) {
         if (total >= MAX_RESULTS) break;
+        await budget.maybeYield();
+        if (budget.expired()) break;
 
         let text: string;
         try {
@@ -414,6 +417,8 @@ export function registerAnalysisEndpoints(
         const lines = text.split('\n');
         for (let i = 0; i < lines.length; i++) {
           if (total >= MAX_RESULTS) break;
+          if (budget.expired()) break;
+          if (budget.skipLine(lines[i], useRegex)) continue;
 
           if (regex.test(lines[i])) {
             const contextStart = Math.max(0, i - 1);
@@ -441,6 +446,7 @@ export function registerAnalysisEndpoints(
           results,
           total,
           limited: total >= MAX_RESULTS,
+          ...budget.report(),
         },
       });
     } catch (err: any) {
@@ -1268,17 +1274,22 @@ export function registerAnalysisEndpoints(
 
       // Phase 1 — filename match
       const filenameMatchedPaths = new Set<string>(); // key: `${apkName}::${entryPath}`
+      const budget = new SearchBudget();
 
       for (const row of contentRows) {
         if (results.length >= MAX_RESULTS) {
           limited = true;
           break;
         }
+        await budget.maybeYield();
+        if (budget.expired()) break;
         for (const entry of row.entries) {
           if (results.length >= MAX_RESULTS) {
             limited = true;
             break;
           }
+          if (budget.expired()) break;
+          if (budget.skipLine(entry.path, useRegex)) continue;
           if (regex.test(entry.path)) {
             filenameMatchedPaths.add(`${row.apkName}::${entry.path}`);
             results.push({
@@ -1292,7 +1303,7 @@ export function registerAnalysisEndpoints(
       }
 
       // Phase 2 — content search for non-filename-matched entries
-      if (!limited) {
+      if (!limited && !budget.expired()) {
         const MAX_CONTENT_SIZE = 2 * 1024 * 1024; // 2MB
 
         outer: for (const row of contentRows) {
@@ -1301,6 +1312,8 @@ export function registerAnalysisEndpoints(
               limited = true;
               break outer;
             }
+            await budget.maybeYield();
+            if (budget.expired()) break outer;
 
             // Skip already filename-matched
             if (filenameMatchedPaths.has(`${row.apkName}::${entry.path}`)) continue;
@@ -1340,7 +1353,9 @@ export function registerAnalysisEndpoints(
 
             const lines = text.split('\n');
             for (let i = 0; i < lines.length; i++) {
-                  if (regex.test(lines[i])) {
+              if (budget.expired()) break outer;
+              if (budget.skipLine(lines[i], useRegex)) continue;
+              if (regex.test(lines[i])) {
                 const contextStart = Math.max(0, i - 1);
                 const contextEnd = Math.min(lines.length - 1, i + 1);
                 const context: string[] = [];
@@ -1369,6 +1384,7 @@ export function registerAnalysisEndpoints(
           results,
           total: results.length,
           limited,
+          ...budget.report(),
         },
       });
     } catch (err: any) {

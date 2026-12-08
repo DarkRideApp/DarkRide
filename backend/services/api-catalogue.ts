@@ -3,7 +3,7 @@ import { apiEndpoints, apiEndpointGroups, apiEndpointSessions, apiEndpointGroupP
 import type { AppDatabase } from '../db/index';
 import { detectGraphQL } from '../../shared/lib/graphql-detect';
 import { broadcastToAll } from '../websocket/index';
-import { compileCallerRegex, type CallerRegex } from './caller-regex';
+import { compileCallerRegex, compileGlob, escapeRegexLiteral, CallerRegexError, MAX_CALLER_REGEX_LENGTH, type CallerRegex } from './caller-regex';
 import { createLoggers } from '../logs';
 
 const { log } = createLoggers('api-catalogue');
@@ -30,13 +30,14 @@ export function compilePattern(pattern: string, patternType: string): CallerRege
     return compileCallerRegex(pattern);
   }
   if (patternType === 'wildcard') {
-    // *.example.com → ^.*\.example\.com$
-    const escaped = pattern.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*');
-    return compileCallerRegex(`^${escaped}$`);
+    // *.example.com → ^.*\.example\.com$ ; every character but * is literal.
+    return compileGlob(pattern);
   }
-  // exact
-  const escaped = pattern.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  return compileCallerRegex(`^${escaped}$`);
+  // exact: the length cap applies to the hostname as written, not to its escaped form.
+  if (pattern.length > MAX_CALLER_REGEX_LENGTH) {
+    throw new CallerRegexError(`Pattern is too long (${pattern.length} characters; the limit is ${MAX_CALLER_REGEX_LENGTH})`);
+  }
+  return compileCallerRegex(`^${escapeRegexLiteral(pattern)}$`, { maxLength: Infinity });
 }
 
 export function refreshPatternCache(db: AppDatabase): void {
@@ -612,7 +613,10 @@ export function applyGroupPatterns(db: AppDatabase, groupId: number): number {
 
   const compiled = patterns.map(p => {
     try { return compilePattern(p.pattern, p.patternType); }
-    catch { return null; }
+    catch (err) {
+      log(`Skipping API group pattern ${p.id} (group ${groupId}) in apply: ${err instanceof Error ? err.message : String(err)}`);
+      return null;
+    }
   }).filter((r): r is CallerRegex => r !== null);
 
   let count = 0;

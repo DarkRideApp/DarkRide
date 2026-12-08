@@ -279,7 +279,7 @@ describe('Traffic page — host/path tree', () => {
       if (path.startsWith('/v1/traffic/tree')) {
         const u = new URL(path, 'http://x');
         if (u.searchParams.get('hostname')) {
-          return Promise.resolve({ body: { data: { paths: [{ path: '/one', count: 1, latestId: 1 }], truncated: false } } });
+          return Promise.resolve({ body: { data: { paths: [{ path: '/c++/one', count: 1, latestId: 1 }], truncated: false } } });
         }
         return Promise.resolve({ body: { data: { hosts: [{ hostname: 'api.example.com', count: 2 }] } } });
       }
@@ -306,7 +306,22 @@ describe('Traffic page — host/path tree', () => {
     await waitFor(() => {
       const listCalls = (ws.sendRestApi as any).mock.calls.filter(([, p]: [string, string]) => p.startsWith('/v1/traffic/list'));
       const last = listCalls[listCalls.length - 1][1] as string;
-      expect(new URLSearchParams(last.split('?')[1]).get('hostname')).toBe('api.example.com');
+      // The server reads hostname as a regex, so the literal host is escaped.
+      expect(new URLSearchParams(last.split('?')[1]).get('hostname')).toBe('api\\.example\\.com');
+    });
+  });
+
+  it('escapes a clicked path so regex characters in it stay literal', async () => {
+    const ws = renderPage(treeWs());
+    await waitFor(() => screen.getByTestId('traffic-table'));
+    fireEvent.click(screen.getByTestId('traffic-tree-toggle'));
+    const panel = await screen.findByTestId('traffic-tree-panel');
+    fireEvent.click(await within(panel).findByLabelText('Expand api.example.com'));
+    fireEvent.click(await within(panel).findByText('/c++/one'));
+    await waitFor(() => {
+      const listCalls = (ws.sendRestApi as any).mock.calls.filter(([, p]: [string, string]) => p.startsWith('/v1/traffic/list'));
+      const last = listCalls[listCalls.length - 1][1] as string;
+      expect(new URLSearchParams(last.split('?')[1]).get('path')).toBe('/c\\+\\+/one');
     });
   });
 });

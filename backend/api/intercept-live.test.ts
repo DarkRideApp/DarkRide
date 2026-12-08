@@ -3,7 +3,7 @@ import request from 'supertest';
 import express from 'express';
 import { clearEndpoints, getApiRouter } from './api-service';
 import { registerInterceptLiveEndpoints } from './intercept-live';
-import { resetHoldStore, listHeld } from '../services/intercept-hold-store';
+import { resetHoldStore, listHeld, MAX_HOLD_RULES } from '../services/intercept-hold-store';
 
 const mockBroadcast = vi.fn();
 const mockSyncHoldConfig = vi.fn();
@@ -62,6 +62,37 @@ describe('Interactive Intercept API', () => {
       expect(mockBroadcast).toHaveBeenCalledWith(
         expect.objectContaining({ type: 'intercept-armed-changed' }),
       );
+    });
+
+    it('refuses a glob over the length cap with a 400 and leaves the config unchanged', async () => {
+      const long = '*' + 'a'.repeat(2000);
+      for (const body of [
+        { enabled: true, matchPath: long },
+        { enabled: true, rules: [{ hostname: 'ok.example.com' }, { path: long }] },
+      ]) {
+        const res = await request(app).post('/v1/intercept/armed').send(body);
+        expect(res.status).toBe(400);
+        expect(res.body.error).toMatch(/Invalid (matchPath|rules\[1\]\.path) glob: .*too long/);
+      }
+      expect((await request(app).get('/v1/intercept/armed')).body.data.enabled).toBe(false);
+      expect(mockSyncHoldConfig).not.toHaveBeenCalled();
+    });
+
+    it('refuses more than MAX_HOLD_RULES rules', async () => {
+      const rules = Array.from({ length: MAX_HOLD_RULES + 1 }, (_, i) => ({ hostname: `h${i}.example.com` }));
+      const res = await request(app).post('/v1/intercept/armed').send({ enabled: true, rules });
+      expect(res.status).toBe(400);
+      expect(res.body.error).toMatch(/Too many rules/);
+    });
+
+    it('refuses a non-array rules value', async () => {
+      const res = await request(app).post('/v1/intercept/armed').send({ enabled: true, rules: 'x' });
+      expect(res.status).toBe(400);
+    });
+
+    it('accepts globs with regex characters, which match literally', async () => {
+      const res = await request(app).post('/v1/intercept/armed').send({ enabled: true, rules: [{ path: '/v1/(x)?/*' }] });
+      expect(res.status).toBe(200);
     });
   });
 

@@ -17,6 +17,7 @@ import { applyClientFilters, createDefaultFilters, deserializeTrafficFilters, is
 import { useAuthOptional } from '@darkrideapp/plugin-sdk/react';
 import { AccessDenied } from '../components/auth/AccessDenied';
 import { InterceptHoldPanel, InterceptArmControl } from '../components/intercept/InterceptHoldPanel';
+import { escapeRegexLiteral } from '../../shared/lib/safe-regex';
 
 // ---------------------------------------------------------------------------
 // Saved Traffic tab
@@ -246,8 +247,9 @@ export function Traffic({ scopeDeviceId = null, scopeSessionId = null }: Traffic
       params.set('limit', String(LIMIT));
       params.set('offset', String(page * LIMIT));
       for (const [k, v] of trafficFiltersToListParams(serverFilters)) params.set(k, v);
-      if (serverHostname) params.set('hostname', serverHostname);
-      if (serverPath) params.set('path', serverPath);
+      // The server reads hostname and path as regexes; the tree hands us literal values.
+      if (serverHostname) params.set('hostname', escapeRegexLiteral(serverHostname));
+      if (serverPath) params.set('path', escapeRegexLiteral(serverPath));
       if (scopeDeviceId) params.set('deviceId', scopeDeviceId);
       if (scopeSessionId != null) params.set('sessionId', String(scopeSessionId));
       params.set('sortBy', sortBy);

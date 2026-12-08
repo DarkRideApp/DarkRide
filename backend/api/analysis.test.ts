@@ -12,6 +12,7 @@ import * as schema from '../db/schema';
 import { createTestDb } from '../test-utils/create-test-db';
 import { clearEndpoints, getApiRouter } from './api-service';
 import { registerAnalysisEndpoints } from './analysis';
+import { searchLimits } from '../services/search-budget';
 
 vi.mock('../logs', () => ({
   createLoggers: () => ({ log: vi.fn(), error: vi.fn(), warn: vi.fn() }),
@@ -515,6 +516,59 @@ describe('Analysis API Endpoints', () => {
       const res = await request(app).get(`/v1/apps/analysis/1/search?q=${'a'.repeat(5000)}&regex=true`);
       expect(res.status).toBe(400);
       expect(res.body.error).toMatch(/too long.*limit is \d+/);
+    });
+
+    describe('time budget', () => {
+      const saved = { ...searchLimits };
+      afterEach(() => Object.assign(searchLimits, saved));
+      const body = Array.from({ length: 200 }, () => 'x'.repeat(300)).join('\n');
+
+      it('code search stops at the budget with partial results flagged truncated', async () => {
+        searchLimits.timeBudgetMs = 100;
+        const dbPath = path.join(tmpDir, 'data', 'apks', 'com.example.app', 'analysis', '100', 'source.db');
+        const sqlite = new Database(dbPath);
+        const ins = sqlite.prepare('INSERT INTO files (id, path, source, size, content, language) VALUES (?, ?, ?, ?, ?, ?)');
+        const compressed = zlib.zstdCompressSync(Buffer.from(body));
+        sqlite.transaction(() => {
+          for (let i = 0; i < 60; i++) ins.run(100 + i, `com/big/F${i}.java`, 'jadx', body.length, compressed, 'java');
+        })();
+        sqlite.close();
+        const start = performance.now();
+        const res = await request(app).get(`/v1/apps/analysis/1/search?q=${encodeURIComponent('x.{999}')}&regex=true`);
+        expect(performance.now() - start).toBeLessThan(1000);
+        expect(res.status).toBe(200);
+        expect(res.body.data.truncated).toBe(true);
+        expect(res.body.data.truncatedReason).toMatch(/stopped after 100 ms/);
+      }, 60_000);
+
+      it('code search skips over-long lines in regex mode', async () => {
+        const dbPath = path.join(tmpDir, 'data', 'apks', 'com.example.app', 'analysis', '100', 'source.db');
+        const sqlite = new Database(dbPath);
+        const line = 'NEEDLE' + 'y'.repeat(searchLimits.maxRegexLineLength);
+        sqlite.prepare('INSERT INTO files (id, path, source, size, content, language) VALUES (?, ?, ?, ?, ?, ?)')
+          .run(99, 'com/min/bundle.js', 'jadx', line.length, zlib.zstdCompressSync(Buffer.from(line)), 'js');
+        sqlite.close();
+        const res = await request(app).get('/v1/apps/analysis/1/search?q=NEEDLE&regex=true');
+        expect(res.body.data.total).toBe(0);
+        expect(res.body.data.skippedLongLines).toBe(1);
+        const plain = await request(app).get('/v1/apps/analysis/1/search?q=NEEDLE');
+        expect(plain.body.data.total).toBe(1);
+      });
+
+      it('assets search stops at the budget with partial results flagged truncated', async () => {
+        searchLimits.timeBudgetMs = 100;
+        const apkDir = path.join(tmpDir, 'data', 'apks', 'com.example.app');
+        fs.mkdirSync(apkDir, { recursive: true });
+        const zip = new AdmZip();
+        for (let i = 0; i < 60; i++) zip.addFile(`assets/f${i}.txt`, Buffer.from(body));
+        zip.writeZip(path.join(apkDir, '100_1.0.0.apk'));
+
+        const start = performance.now();
+        const res = await request(app).get(`/v1/apps/analysis/1/assets/search?q=${encodeURIComponent('x.{999}')}&regex=true`);
+        expect(performance.now() - start).toBeLessThan(1000);
+        expect(res.status).toBe(200);
+        expect(res.body.data.truncated).toBe(true);
+      }, 60_000);
     });
 
     describe('assets search', () => {
