@@ -7,6 +7,7 @@ import type { Response } from 'express';
 import { automationSessions, screenshots, capturedTraffic, websocketMessages } from '../db/schema';
 import type { AppDatabase } from '../db/index';
 import type { FileStorageService } from './file-storage';
+import { maskStoredLogs } from './execution-log-masking';
 
 interface HarHeader {
   name: string;
@@ -245,12 +246,13 @@ export async function exportSessionZip(
   archive.append(JSON.stringify(har, null, 2), { name: 'traffic.har' });
 
   // logs.json (if session has logs)
-  if (session.logs) {
+  const logs = maskStoredLogs(session.logs);
+  if (logs) {
     try {
-      const parsed = JSON.parse(session.logs);
+      const parsed = JSON.parse(logs);
       archive.append(JSON.stringify(parsed, null, 2), { name: 'logs.json' });
     } catch {
-      archive.append(session.logs, { name: 'logs.txt' });
+      archive.append(logs, { name: 'logs.txt' });
     }
   }
 
