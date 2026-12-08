@@ -61,9 +61,11 @@ function isPrivateAddressError(err: unknown): boolean {
  * - Redirects are followed here, one hop at a time (at most `MAX_REDIRECTS`), so
  *   each hop gets both checks. A hop to another origin drops credential headers.
  * - Through a proxy, the proxy resolves and connects to the target, so the
- *   connect-time check cannot apply; the early check by name or IP literal still
- *   runs on every hop. The proxy's own address is not checked: proxies come from
- *   the host's configuration, not from the script.
+ *   connect-time check cannot apply here; the early check by name or IP literal
+ *   still runs on every hop. The local TLS-profile proxy pins the address itself
+ *   (python/mitm_private_guard.py). A remote proxy's own lookup cannot be pinned.
+ *   The proxy's own address is not checked: proxies come from the host's
+ *   configuration, not from the script.
  */
 export async function guardedFetch(url: string, init: GuardedFetchInit = {}, guard: NetGuard = {}): Promise<Response> {
   const checkHost = guard.isPrivateHost ?? isPrivateHost;

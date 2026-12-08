@@ -18,7 +18,8 @@ import { guardedFetch, type GuardedFetchInit, type NetGuard } from './guarded-fe
  *
  * Private and internal network addresses are refused, on every redirect hop
  * and, for direct connections, at connect time (see `guardedFetch`). With a
- * proxy or TLS profile set, the target is still checked by name or IP literal.
+ * TLS profile, the local proxy pins the checked address (mitm_private_guard.py);
+ * with a remote proxy, the target is checked by name or IP literal.
  *
  * Per-automation scoping: each automation run constructs its own
  * HttpAPIImpl, so `setProxy` state lives on the instance and never bleeds

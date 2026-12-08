@@ -90,24 +90,34 @@ export class ServerMitmproxyPool {
     }
   }
 
-  private async spawn(profile: string): Promise<Instance> {
-    const port = await this.getEphemeralPort();
+  /**
+   * mitmdump arguments for one instance. Server-side instance: no WireGuard, no
+   * webhook, no intercept config. Just a forward proxy whose `tls_start_server`
+   * hook applies the selected fingerprint to outbound TLS.
+   *
+   * mitm_private_guard.py comes first: it resolves each upstream name once,
+   * refuses private and internal addresses and pins the connection to the
+   * address it checked, so a script cannot reach loopback or the local network
+   * through this proxy by rebinding a name after the Node-side check.
+   */
+  spawnArgs(port: number, profile: string): string[] {
     const absoluteScriptPath = path.resolve(this.bridgeScriptPath);
-    const confdir = getMitmproxyConfdir();
-
-    // Server-side instance: no WireGuard, no webhook, no intercept config.
-    // Just a forward proxy whose `tls_start_server` hook applies the
-    // selected fingerprint to outbound TLS.
-    const args = [
-      '--set', `confdir=${confdir}`,
+    return [
+      '--set', `confdir=${getMitmproxyConfdir()}`,
       '--listen-host', '127.0.0.1',
       '--listen-port', String(port),
+      '-s', path.join(path.dirname(absoluteScriptPath), 'mitm_private_guard.py'),
       '-s', absoluteScriptPath,
       // Empty webhook — this instance doesn't capture traffic, only
       // relays. The addon tolerates an empty value.
       '--set', 'node_webhook=',
       '--set', `tls_profile=${profile}`,
     ];
+  }
+
+  private async spawn(profile: string): Promise<Instance> {
+    const port = await this.getEphemeralPort();
+    const args = this.spawnArgs(port, profile);
 
     const mitmdumpBin = resolveVenvBin('mitmdump');
     log(`Spawning server mitmproxy for profile=${profile} on 127.0.0.1:${port} (${mitmdumpBin})`);
