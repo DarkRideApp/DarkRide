@@ -160,6 +160,20 @@ const SAVED_URL_CAVEAT =
   `It matches the URL as shown, with secret values already ${MASKED_VALUE}, so a masked value cannot be searched for. ` +
   'On a very large saved-traffic list the match covers the newest entries only (list_saved_traffic then answers scanTruncated: true).';
 
+/** The budget flags of a saved-traffic URL search, passed through to the tool result when set. */
+function searchFlags(meta: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  if (meta.truncated === true) {
+    out.truncated = true;
+    if (typeof meta.truncatedReason === 'string') out.truncatedReason = meta.truncatedReason;
+  }
+  // The masked match read only the newest entries (its row or time cap).
+  if (meta.scanTruncated === true) out.scanTruncated = true;
+  if (meta.totalIsLowerBound === true) out.totalIsLowerBound = true;
+  if (typeof meta.clippedInputs === 'number' && meta.clippedInputs > 0) out.clippedInputs = meta.clippedInputs;
+  return out;
+}
+
 export const TRAFFIC_TOOLS: readonly RouteToolSpec[] = [
   {
     name: 'save_traffic',
@@ -197,7 +211,10 @@ export const TRAFFIC_TOOLS: readonly RouteToolSpec[] = [
       `fields or token-shaped values in bodies are shown as ${MASKED_VALUE}. For a full body use get_latest_saved_traffic. ` +
       'To send one again, use send_proxied_request with fromSavedTrafficId set to its id; masked values are put back. ' +
       `${SAVED_URL_CAVEAT} A url filter that matches nothing fails with "404 No matching saved traffic", which ` +
-      'only means there were no matches. Returns { items, total, offset, returned, nextOffset }: total counts every ' +
+      'only means there were no matches. A url search stops after a time budget: then truncated: true and ' +
+      'totalIsLowerBound: true, the items are the newest matches found so far (possibly none), more may exist, and ' +
+      'paging is approximate, so use a simpler url pattern. clippedInputs counts URLs matched on their first 4000 ' +
+      'characters only. Returns { items, total, offset, returned, nextOffset }: total counts every ' +
       'match, nextOffset is null on the last page, and stoppedForSize: true means the page was cut short to stay ' +
       'readable, so lower limit or bodyChars, or page on from nextOffset.',
     method: 'GET',
@@ -246,7 +263,7 @@ export const TRAFFIC_TOOLS: readonly RouteToolSpec[] = [
         returned: items.length,
         nextOffset: next < total ? next : null,
         ...(items.length < wanted.length ? { stoppedForSize: true } : {}),
-        ...(meta.scanTruncated ? { scanTruncated: true } : {}),
+        ...searchFlags(meta),
       };
     },
   },
@@ -258,8 +275,10 @@ export const TRAFFIC_TOOLS: readonly RouteToolSpec[] = [
       `masked, and so are secret query values in url and secret-named or token-shaped values in bodies (shown ` +
       `as ${MASKED_VALUE}); bodies are capped at ${SAVED_LATEST_BODY_CHARS} characters each with a note when cut. ` +
       'To send it again, use send_proxied_request with fromSavedTrafficId set to its id; masked values are put back. ' +
-      `${SAVED_URL_CAVEAT} No match fails with "404 No matching saved traffic". Find candidate URLs with ` +
-      'list_saved_traffic.',
+      `${SAVED_URL_CAVEAT} No match fails with "404 No matching saved traffic". A search that stops early before ` +
+      'matching anything (out of its time budget, or scanTruncated on a very large list) returns { entry: null, ' +
+      'totalIsLowerBound: true } with truncated/truncatedReason or scanTruncated instead: a match may exist, so use ' +
+      'a simpler or more specific url pattern. Find candidate URLs with list_saved_traffic.',
     method: 'GET',
     route: '/v1/traffic/saved/latest',
     requiredScope: 'core.traffic:read',
@@ -277,7 +296,12 @@ export const TRAFFIC_TOOLS: readonly RouteToolSpec[] = [
     query: ['url'],
     fixedQuery: MATCH_MASKED,
     mutates: false,
-    shape: (data) => formatSavedEntry(data, SAVED_LATEST_BODY_CHARS, SAVED_LATEST_HEADER_VALUE_CHARS),
+    shape: (data, _args, body) => {
+      const flags = searchFlags(body && typeof body === 'object' ? (body as Record<string, unknown>) : {});
+      if (data == null) return { entry: null, ...flags };
+      const entry = formatSavedEntry(data, SAVED_LATEST_BODY_CHARS, SAVED_LATEST_HEADER_VALUE_CHARS);
+      return entry && typeof entry === 'object' ? { ...entry, ...flags } : entry;
+    },
   },
   {
     name: 'delete_saved_traffic',

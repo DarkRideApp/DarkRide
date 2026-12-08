@@ -104,6 +104,15 @@ describe('compileUrlFilter', () => {
     expect(m(url)).toBe(false);
     expect(Date.now() - start).toBeLessThan(1000);
   });
+
+  it('treats a counted-repeat bomb as a substring instead of compiling it', () => {
+    const bomb = 'x.{999}'.repeat(100);
+    const start = performance.now();
+    const m = compileUrlFilter(bomb);
+    expect(m('x'.repeat(20_000))).toBe(false);
+    expect(m(`https://x/${bomb}`)).toBe(true);
+    expect(performance.now() - start).toBeLessThan(200);
+  });
 });
 
 describe('matchesMethodFilter', () => {

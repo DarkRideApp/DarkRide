@@ -3,6 +3,10 @@ import { apiEndpoints, apiEndpointGroups, apiEndpointSessions, apiEndpointGroupP
 import type { AppDatabase } from '../db/index';
 import { detectGraphQL } from '../../shared/lib/graphql-detect';
 import { broadcastToAll } from '../websocket/index';
+import { compileCallerRegex, compileGlob, escapeRegexLiteral, CallerRegexError, MAX_CALLER_REGEX_LENGTH, type CallerRegex } from './caller-regex';
+import { createLoggers } from '../logs';
+
+const { log } = createLoggers('api-catalogue');
 
 const MAX_SAMPLE_BODY = 2048;
 
@@ -11,23 +15,46 @@ const MAX_SAMPLE_BODY = 2048;
 interface CompiledPattern {
   groupId: number;
   patternId: number;
-  regex: RegExp;
+  regex: CallerRegex;
 }
 
 let patternCache: CompiledPattern[] = [];
 
-export function compilePattern(pattern: string, patternType: string): RegExp {
+/**
+ * Compile a group pattern. Every type runs on RE2 (linear time), so a stored
+ * pattern cannot stall traffic ingest however it is written.
+ * @throws CallerRegexError when the pattern is too long or RE2 cannot compile it.
+ */
+export function compilePattern(pattern: string, patternType: string): CallerRegex {
   if (patternType === 'regex') {
-    return new RegExp(pattern);
+    return compileCallerRegex(pattern);
   }
   if (patternType === 'wildcard') {
-    // *.example.com → ^.*\.example\.com$
-    const escaped = pattern.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*');
-    return new RegExp(`^${escaped}$`);
+    // *.example.com → ^.*\.example\.com$ ; every character but * is literal.
+    return compileGlob(pattern);
   }
-  // exact
-  const escaped = pattern.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  return new RegExp(`^${escaped}$`);
+  // exact: the length cap applies to the hostname as written, not to its escaped form.
+  if (pattern.length > MAX_CALLER_REGEX_LENGTH) {
+    throw new CallerRegexError(`Pattern is too long (${pattern.length} characters; the limit is ${MAX_CALLER_REGEX_LENGTH})`);
+  }
+  // Anchored at both ends, a literal is matched by one thread, so its length costs nothing per character.
+  return compileCallerRegex(`^${escapeRegexLiteral(pattern)}$`, { maxLength: Infinity, maxInstructions: Infinity });
+}
+
+/**
+ * A stored pattern with whether it is in use. One that no longer compiles (saved
+ * before a limit tightened) is skipped when grouping: `active: false` and the
+ * reason, so the catalogue can show it and it can be re-added in a form that works.
+ */
+export function withPatternStatus<T extends { pattern: string; patternType: string }>(
+  p: T,
+): T & { active: boolean; inactiveReason?: string } {
+  try {
+    compilePattern(p.pattern, p.patternType);
+    return { ...p, active: true };
+  } catch (err) {
+    return { ...p, active: false, inactiveReason: err instanceof Error ? err.message : String(err) };
+  }
 }
 
 export function refreshPatternCache(db: AppDatabase): void {
@@ -48,8 +75,10 @@ export function refreshPatternCache(db: AppDatabase): void {
         patternId: row.id,
         regex: compilePattern(row.pattern, row.patternType),
       });
-    } catch {
-      // skip invalid patterns
+    } catch (err) {
+      // A stored pattern that no longer compiles (for example one saved before patterns ran on RE2)
+      // is skipped; the rest still apply.
+      log(`Skipping API group pattern ${row.id} (group ${row.groupId}): ${err instanceof Error ? err.message : String(err)}`);
     }
   }
 }
@@ -508,7 +537,7 @@ export function listGroups(db: AppDatabase) {
 
   return groupsWithCounts.map(g => ({
     ...g,
-    patterns: patternMap.get(g.id) || [],
+    patterns: (patternMap.get(g.id) || []).map(withPatternStatus),
   }));
 }
 
@@ -601,8 +630,11 @@ export function applyGroupPatterns(db: AppDatabase, groupId: number): number {
 
   const compiled = patterns.map(p => {
     try { return compilePattern(p.pattern, p.patternType); }
-    catch { return null; }
-  }).filter((r): r is RegExp => r !== null);
+    catch (err) {
+      log(`Skipping API group pattern ${p.id} (group ${groupId}) in apply: ${err instanceof Error ? err.message : String(err)}`);
+      return null;
+    }
+  }).filter((r): r is CallerRegex => r !== null);
 
   let count = 0;
   for (const ep of ungrouped) {

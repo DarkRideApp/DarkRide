@@ -1,4 +1,4 @@
-import { eq, and, or, gte, lt, like, desc, asc, sql } from 'drizzle-orm';
+import { eq, and, or, gte, lt, like, desc, asc, sql, inArray } from 'drizzle-orm';
 import { registerEndpoint } from './api-service';
 import { capturedTraffic, websocketMessages, hiddenDomains } from '../db/schema';
 import type { AppDatabase } from '../db/index';
@@ -8,8 +8,10 @@ import { upsertEndpoint, shouldSkipForCatalogue } from '../services/api-catalogu
 import { createLoggers } from '../logs';
 import type { TrafficEntryMessage, TrafficRequestStartedMessage, WebSocketFrameMessage, WebSocketConnectionClosedMessage } from '../../shared/types/websocket';
 import type { TrafficHookRegistry } from '../services/traffic-hook-registry';
-import { deriveTrafficColumns } from '../../shared/lib/traffic-classify';
+import { compileUrlFilter, deriveTrafficColumns } from '../../shared/lib/traffic-classify';
 import { deepFilterConditions, parseDeepFilters } from './traffic-filters';
+import { SearchBudget, searchLimits } from '../services/search-budget';
+import { cachedCallerRegex, callerRegexProblem, compileCallerRegex, CallerRegexError, type CallerRegex } from '../services/caller-regex';
 
 const { log, error: logError } = createLoggers('traffic-api');
 
@@ -52,6 +54,21 @@ export function resetFilterRules(): void {
   nextRuleId = 1;
 }
 
+const refusedFilterPatterns = new Set<string>();
+
+/** A stored filter rule pattern the caller-regex limits refuse never matches; say so once per pattern. */
+function filterRuleMatches(pattern: string, value: string): boolean {
+  try {
+    return cachedCallerRegex(pattern).test(value);
+  } catch (err) {
+    if (err instanceof CallerRegexError && !refusedFilterPatterns.has(pattern)) {
+      refusedFilterPatterns.add(pattern);
+      log(`traffic filter rule pattern inactive (${err.message}): ${pattern.slice(0, 200)}`);
+    }
+    return false;
+  }
+}
+
 /**
  * Check if a traffic entry should be ignored based on active filter rules.
  * All conditions in a rule must match for the traffic to be ignored.
@@ -76,8 +93,7 @@ export function shouldIgnoreTraffic(entry: {
             allMatch = false;
           }
         } else {
-          const hostnameRegex = new RegExp(pattern);
-          if (!hostnameRegex.test(urlObj.hostname)) {
+          if (!filterRuleMatches(pattern, urlObj.hostname)) {
             allMatch = false;
           }
         }
@@ -89,8 +105,7 @@ export function shouldIgnoreTraffic(entry: {
     if (rule.path && allMatch) {
       try {
         const urlObj = new URL(entry.url);
-        const pathRegex = new RegExp(rule.path);
-        if (!pathRegex.test(urlObj.pathname)) {
+        if (!filterRuleMatches(rule.path, urlObj.pathname)) {
           allMatch = false;
         }
       } catch {
@@ -153,6 +168,15 @@ function stripBinaryFields(row: any): any {
 }
 
 // ---- API Registration ----
+
+/**
+ * The path the Traffic tree groups a request under: the URL parser's pathname
+ * (percent-encoded, dot segments resolved, no query or fragment), or the raw
+ * URL when it does not parse. pathExact on the list compares against the same.
+ */
+export function treePathOf(requestUrl: string): string {
+  try { return new URL(requestUrl).pathname || '/'; } catch { return requestUrl; }
+}
 
 export function registerTrafficEndpoints(db: AppDatabase, hookRegistry?: TrafficHookRegistry): void {
   // High-frequency channels — only deliver to clients that explicitly
@@ -342,7 +366,7 @@ export function registerTrafficEndpoints(db: AppDatabase, hookRegistry?: Traffic
   }, { requires: ['core.traffic:manage'] });
 
   // GET /v1/traffic/list — list traffic with filtering & pagination
-  registerEndpoint('GET', '/v1/traffic/list', (req, res) => {
+  registerEndpoint('GET', '/v1/traffic/list', async (req, res) => {
     const limit = parseInt(req.query.limit as string, 10) || 50;
     const offset = parseInt(req.query.offset as string, 10) || 0;
     const deviceId = req.query.deviceId as string | undefined;
@@ -355,10 +379,23 @@ export function registerTrafficEndpoints(db: AppDatabase, hookRegistry?: Traffic
     const sortBy = req.query.sortBy as string | undefined;
     const sortDir = (req.query.sortDir as string | undefined) === 'asc' ? 'asc' : 'desc';
     const search = req.query.search as string | undefined;
+    // Literal host and path from the Traffic tree. The host is plain SQL; the path is compared
+    // in the light JavaScript pass below, as the same normalised pathname the tree shows.
+    const hostExact = typeof req.query.hostExact === 'string' && req.query.hostExact ? req.query.hostExact : undefined;
+    const pathExact = typeof req.query.pathExact === 'string' && req.query.pathExact ? req.query.pathExact : undefined;
 
-    // Deep filters (method pills, status groups/codes, content type, size,
-    // URL regex) run in SQL over the stored classification columns.
-    const conditions: any[] = deepFilterConditions(db, parseDeepFilters(req.query));
+    // Deep filters (method pills, status groups/codes, content type, size) run
+    // in SQL over the stored classification columns. The URL regex does not:
+    // it is matched below, in JavaScript, under a time budget.
+    const deep = parseDeepFilters(req.query);
+    const conditions: any[] = deepFilterConditions(deep);
+    const urlMatcher = deep.urlFilter ? compileUrlFilter(deep.urlFilter) : null;
+
+    if (hostExact) {
+      conditions.push(hostExact === '(unknown)'
+        ? sql`(${capturedTraffic.hostname} IS NULL OR ${capturedTraffic.hostname} = '')`
+        : eq(capturedTraffic.hostname, hostExact));
+    }
 
     if (deviceId) {
       conditions.push(eq(capturedTraffic.deviceId, deviceId));
@@ -408,8 +445,25 @@ export function registerTrafficEndpoints(db: AppDatabase, hookRegistry?: Traffic
         : and(...conditions)
       : undefined;
 
+    // hostname (when not pushed down to SQL) and path are caller regexes: compile them on RE2
+    // (linear time) before any work, and refuse one RE2 cannot compile.
+    const compileFilter = (field: string, value: string | undefined): CallerRegex | null | false => {
+      if (!value) return null;
+      try {
+        return compileCallerRegex(String(value));
+      } catch (err) {
+        if (!(err instanceof CallerRegexError)) throw err;
+        res.status(400).json({ success: false, error: `Invalid ${field} filter: ${err.message}` });
+        return false;
+      }
+    };
+    const hostnameFilterRegex = compileFilter('hostname', hostnameInSql ? undefined : hostname);
+    if (hostnameFilterRegex === false) return;
+    const pathFilterRegex = compileFilter('path', pathFilter);
+    if (pathFilterRegex === false) return;
+
     // When no JS-only filters are needed, use SQL-level sorting & pagination
-    const needsJsFilter = (!!hostname && !hostnameInSql) || !!pathFilter;
+    const needsJsFilter = (!!hostname && !hostnameInSql) || !!pathFilter || !!urlMatcher || !!pathExact;
 
     if (!needsJsFilter) {
       const countQuery = db.select({ count: sql<number>`count(*)` }).from(capturedTraffic);
@@ -439,48 +493,52 @@ export function registerTrafficEndpoints(db: AppDatabase, hookRegistry?: Traffic
       return;
     }
 
-    // Fallback: JS filtering for hostname/path regex
-    let results = whereClause
-      ? db.select().from(capturedTraffic).where(whereClause).all()
-      : db.select().from(capturedTraffic).all();
+    // Fallback: JS filtering for the hostname, path and URL regexes. Phase one reads
+    // the light columns only (never a body), newest first, and matches them under a
+    // time budget, yielding to other requests as it goes; each value is matched on its
+    // first maxRegexLineLength characters. Phase two loads the full rows of one page.
+    // When the budget runs out the newest matches found so far are returned, flagged.
+    const lightQuery = db.select({
+      id: capturedTraffic.id,
+      requestUrl: capturedTraffic.requestUrl,
+      hostname: capturedTraffic.hostname,
+      requestMethod: capturedTraffic.requestMethod,
+      responseStatus: capturedTraffic.responseStatus,
+      durationMs: capturedTraffic.durationMs,
+      capturedAt: capturedTraffic.capturedAt,
+      // Only the body-size sort needs this, and SQLite reads the whole body to measure it.
+      bodySize: sortBy === 'bodySize' ? sql<number>`coalesce(length(response_body), 0)` : sql<number>`0`,
+    }).from(capturedTraffic);
+    const rows = (whereClause ? lightQuery.where(whereClause) : lightQuery)
+      .orderBy(desc(capturedTraffic.capturedAt))
+      .all();
 
-    if (hostname && !hostnameInSql) {
-      try {
-        const hostnameRegex = new RegExp(hostname);
-        results = results.filter((r) => {
-          // Use the pre-extracted hostname column; fall back to URL parsing
-          const h = r.hostname ?? (() => { try { return new URL(r.requestUrl).hostname; } catch { return ''; } })();
-          return hostnameRegex.test(h);
-        });
-      } catch {
-        // Invalid regex, skip filter
+    const budget = new SearchBudget();
+    const hostOf = (r: typeof rows[number]) =>
+      // Use the pre-extracted hostname column; fall back to URL parsing
+      r.hostname ?? (() => { try { return new URL(r.requestUrl).hostname; } catch { return ''; } })();
+    const pathOf = (r: typeof rows[number]) => { try { return new URL(r.requestUrl).pathname; } catch { return null; } };
+    const results: typeof rows = [];
+    for (const r of rows) {
+      if (budget.expired()) break;
+      await budget.maybeYield();
+      if (pathExact && treePathOf(r.requestUrl) !== pathExact) continue;
+      if (urlMatcher && !urlMatcher(budget.clip(r.requestUrl ?? ''))) continue;
+      if (hostnameFilterRegex && !hostnameFilterRegex.test(budget.clip(hostOf(r)))) continue;
+      if (pathFilterRegex) {
+        const p = pathOf(r);
+        if (p === null || !pathFilterRegex.test(budget.clip(p))) continue;
       }
+      results.push(r);
     }
-
-    if (pathFilter) {
-      try {
-        const pathRegex = new RegExp(pathFilter);
-        results = results.filter((r) => {
-          try {
-            const urlObj = new URL(r.requestUrl);
-            return pathRegex.test(urlObj.pathname);
-          } catch {
-            return false;
-          }
-        });
-      } catch {
-        // Invalid regex, skip
-      }
-    }
+    const truncatedReason = budget.truncatedReason
+      ? `Filtering stopped after ${searchLimits.timeBudgetMs} ms; these are the newest matches found so far. Narrow the hostname, path or URL filter.`
+      : null;
 
     // Sort
     const dirMul = sortDir === 'asc' ? 1 : -1;
     if (sortBy === 'bodySize') {
-      results.sort((a, b) => {
-        const sizeA = a.responseBody ? a.responseBody.length : 0;
-        const sizeB = b.responseBody ? b.responseBody.length : 0;
-        return (sizeB - sizeA); // bodySize always desc (largest first)
-      });
+      results.sort((a, b) => (b.bodySize ?? 0) - (a.bodySize ?? 0)); // bodySize always desc (largest first)
     } else if (sortBy === 'requestMethod') {
       results.sort((a, b) => dirMul * (a.requestMethod ?? '').localeCompare(b.requestMethod ?? ''));
     } else if (sortBy === 'requestUrl') {
@@ -493,12 +551,20 @@ export function registerTrafficEndpoints(db: AppDatabase, hookRegistry?: Traffic
       results.sort((a, b) => {
         const timeA = a.capturedAt ? new Date(a.capturedAt).getTime() : 0;
         const timeB = b.capturedAt ? new Date(b.capturedAt).getTime() : 0;
-        return dirMul * (timeB - timeA);
+        // Same direction as the SQL path: desc (the default) is newest first.
+        return dirMul * (timeA - timeB);
       });
     }
 
     const total = results.length;
-    const paged = results.slice(offset, offset + limit);
+    const pageIds = results.slice(offset, offset + limit).map(r => r.id);
+    const fullById = new Map(
+      (pageIds.length === 0
+        ? []
+        : db.select().from(capturedTraffic).where(inArray(capturedTraffic.id, pageIds)).limit(pageIds.length).all()
+      ).map(r => [r.id, r]),
+    );
+    const paged = pageIds.map(id => fullById.get(id)).filter((r): r is NonNullable<typeof r> => r !== undefined);
 
     res.json({
       data: {
@@ -506,6 +572,10 @@ export function registerTrafficEndpoints(db: AppDatabase, hookRegistry?: Traffic
         total,
         limit,
         offset,
+        // Out of time: total counts the matches found, and more rows may match. Which
+        // rows are found depends on timing, so paging over a truncated list is approximate.
+        ...(truncatedReason ? { truncated: true, truncatedReason, totalIsLowerBound: true } : {}),
+        ...(budget.clippedInputs > 0 ? { clippedInputs: budget.clippedInputs } : {}),
       },
     });
   }, { requires: ['core.traffic:read'] });
@@ -556,8 +626,7 @@ export function registerTrafficEndpoints(db: AppDatabase, hookRegistry?: Traffic
     const consider = truncated ? rows.slice(0, PATH_ROW_CAP) : rows;
     const byPath = new Map<string, { path: string; count: number; latestId: number }>();
     for (const r of consider) {
-      let path: string;
-      try { path = new URL(r.requestUrl).pathname || '/'; } catch { path = r.requestUrl; }
+      const path = treePathOf(r.requestUrl);
       const existing = byPath.get(path);
       if (existing) {
         existing.count++;
@@ -665,7 +734,7 @@ export function registerTrafficEndpoints(db: AppDatabase, hookRegistry?: Traffic
   //   3. Fetch metadata-only columns (no body blobs)
   //   4. Order DESC + LIMIT at SQL level — iterate in JS until the regex matches
   //   5. Once matched, refetch the single full row to get bodies
-  registerEndpoint('GET', '/v1/traffic/search', (req, res) => {
+  registerEndpoint('GET', '/v1/traffic/search', async (req, res) => {
     const urlPattern = req.query.url as string | undefined;
     const statusFilter = req.query.status ? parseInt(req.query.status as string, 10) : undefined;
 
@@ -674,11 +743,13 @@ export function registerTrafficEndpoints(db: AppDatabase, hookRegistry?: Traffic
       return;
     }
 
-    let urlRegex: RegExp;
+    // RE2 (linear time): a pattern like (a+)+$ cannot stall the event loop.
+    let urlRegex: CallerRegex;
     try {
-      urlRegex = new RegExp(urlPattern);
-    } catch {
-      res.status(400).json({ success: false, error: 'Invalid URL pattern regex' });
+      urlRegex = compileCallerRegex(String(urlPattern));
+    } catch (err) {
+      if (!(err instanceof CallerRegexError)) throw err;
+      res.status(400).json({ success: false, error: `Invalid URL pattern regex: ${err.message}` });
       return;
     }
 
@@ -717,11 +788,28 @@ export function registerTrafficEndpoints(db: AppDatabase, hookRegistry?: Traffic
       .limit(500)
       .all();
 
-    // Apply the precise regex to the narrow candidate set
-    const match = candidates.find(c => urlRegex.test(c.requestUrl));
+    // Apply the precise regex to the narrow candidate set, under the search time
+    // budget, each URL on its first maxRegexLineLength characters.
+    const budget = new SearchBudget();
+    let match: typeof candidates[number] | undefined;
+    for (const c of candidates) {
+      if (budget.expired()) break;
+      await budget.maybeYield();
+      if (urlRegex.test(budget.clip(c.requestUrl))) { match = c; break; }
+    }
 
     if (!match) {
-      res.status(404).json({ success: false, error: 'No matching traffic found' });
+      if (budget.truncatedReason !== null) {
+        // Out of time before any match: one may still exist, so not a 404.
+        res.json({
+          success: true,
+          data: null,
+          ...budget.report(),
+          truncatedReason: `No match found before the search stopped after ${searchLimits.timeBudgetMs} ms; one may exist. Use a simpler URL pattern.`,
+        });
+        return;
+      }
+      res.status(404).json({ success: false, error: 'No matching traffic found', ...budget.report() });
       return;
     }
 
@@ -737,7 +825,7 @@ export function registerTrafficEndpoints(db: AppDatabase, hookRegistry?: Traffic
       return;
     }
 
-    res.json({ success: true, data: stripBinaryFields(full) });
+    res.json({ success: true, data: stripBinaryFields(full), ...(budget.clippedInputs > 0 ? { clippedInputs: budget.clippedInputs } : {}) });
   }, { requires: ['core.traffic:read'] });
 
   // GET /v1/traffic/rules — list filter rules
@@ -752,6 +840,21 @@ export function registerTrafficEndpoints(db: AppDatabase, hookRegistry?: Traffic
     if (!hostname && !path && maxContentSize === undefined && !contentType) {
       res.status(400).json({ success: false, error: 'At least one filter condition is required' });
       return;
+    }
+
+    // Hostname (unless a *.domain wildcard) and path are regexes run on every captured request: RE2 only.
+    for (const [field, value] of [['hostname', hostname], ['path', path]] as const) {
+      if (value === undefined || value === null || value === '') continue;
+      if (typeof value !== 'string') {
+        res.status(400).json({ success: false, error: `${field} must be a string` });
+        return;
+      }
+      if (field === 'hostname' && value.startsWith('*.')) continue;
+      const problem = callerRegexProblem(value);
+      if (problem) {
+        res.status(400).json({ success: false, error: `Invalid ${field} regex: ${problem}` });
+        return;
+      }
     }
 
     const rule = addFilterRule({ hostname, path, maxContentSize, contentType });

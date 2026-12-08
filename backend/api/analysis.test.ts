@@ -12,6 +12,7 @@ import * as schema from '../db/schema';
 import { createTestDb } from '../test-utils/create-test-db';
 import { clearEndpoints, getApiRouter } from './api-service';
 import { registerAnalysisEndpoints } from './analysis';
+import { searchLimits } from '../services/search-budget';
 
 vi.mock('../logs', () => ({
   createLoggers: () => ({ log: vi.fn(), error: vi.fn(), warn: vi.fn() }),
@@ -466,10 +467,10 @@ describe('Analysis API Endpoints', () => {
       expect(data.results.length).toBeGreaterThan(0);
     });
 
-    it('falls back to literal on invalid regex with regex=true', async () => {
+    it('refuses an invalid regex with regex=true with a 400 naming the problem', async () => {
       const res = await request(app).get('/v1/apps/analysis/1/search?q=[invalid&regex=true');
-      expect(res.status).toBe(200);
-      // Should not crash
+      expect(res.status).toBe(400);
+      expect(res.body.error).toMatch(/Invalid regex pattern/);
     });
 
     it('combines caseSensitive=false and regex=true', async () => {
@@ -480,6 +481,176 @@ describe('Analysis API Endpoints', () => {
       const data = res.body.data;
       expect(data.results.length).toBeGreaterThan(0);
       expect(data.results[0].content).toContain('MainActivity');
+    });
+  });
+
+  // Caller regexes run on RE2 (linear time). `(a+)+$` against `aaaa…b` takes
+  // seconds on a backtracking engine; the timeout keeps a regression bounded.
+  describe('caller regexes on the code and assets searches', () => {
+    const EVIL = encodeURIComponent('(a+)+$');
+    const EVIL_RUN = 'a'.repeat(24) + 'b';
+
+    it('code search: a catastrophic regex returns quickly', async () => {
+      const dbPath = path.join(tmpDir, 'data', 'apks', 'com.example.app', 'analysis', '100', 'source.db');
+      const sqlite = new Database(dbPath);
+      sqlite.prepare('INSERT INTO files (id, path, source, size, content, language) VALUES (?, ?, ?, ?, ?, ?)')
+        .run(50, 'com/example/app/Long.java', 'jadx', EVIL_RUN.length, zlib.zstdCompressSync(Buffer.from(EVIL_RUN)), 'java');
+      sqlite.close();
+
+      const start = performance.now();
+      const res = await request(app).get(`/v1/apps/analysis/1/search?q=${EVIL}&regex=true`);
+      expect(performance.now() - start).toBeLessThan(200);
+      expect(res.status).toBe(200);
+      expect(res.body.data.total).toBe(0);
+    }, 60_000);
+
+    it('code search: lookahead and backreferences get a 400 naming the limit', async () => {
+      for (const q of ['API_KEY(?= =)', '(API)_\\1']) {
+        const res = await request(app).get(`/v1/apps/analysis/1/search?q=${encodeURIComponent(q)}&regex=true`);
+        expect(res.status).toBe(400);
+        expect(res.body.error).toMatch(/RE2/);
+      }
+    });
+
+    it('code search: an over-long regex gets a 400 naming the cap', async () => {
+      const res = await request(app).get(`/v1/apps/analysis/1/search?q=${'a'.repeat(5000)}&regex=true`);
+      expect(res.status).toBe(400);
+      expect(res.body.error).toMatch(/too long.*limit is \d+/);
+    });
+
+    describe('time budget', () => {
+      const saved = { ...searchLimits };
+      afterEach(() => Object.assign(searchLimits, saved));
+      const body = Array.from({ length: 200 }, () => 'x'.repeat(300)).join('\n');
+      // Accepted by the instruction cap; matches neither these lines nor the file names; about 0.5 ms per 300-character line.
+      const SLOW = '[xy]{50}[^xy]$';
+
+      /** Longest gap between 2 ms ticks while `work` runs: how long the event loop was held. */
+      async function longestStall(work: () => Promise<unknown>): Promise<number> {
+        let last = performance.now();
+        let worst = 0;
+        const timer = setInterval(() => {
+          const now = performance.now();
+          worst = Math.max(worst, now - last);
+          last = now;
+        }, 2);
+        try { await work(); } finally { clearInterval(timer); }
+        return worst;
+      }
+
+      it('code search yields inside one large file, not only between files', async () => {
+        searchLimits.timeBudgetMs = 600;
+        const big = Array.from({ length: 3000 }, () => 'x'.repeat(300)).join('\n');
+        const dbPath = path.join(tmpDir, 'data', 'apks', 'com.example.app', 'analysis', '100', 'source.db');
+        const sqlite = new Database(dbPath);
+        sqlite.prepare('INSERT INTO files (id, path, source, size, content, language) VALUES (?, ?, ?, ?, ?, ?)')
+          .run(98, 'com/big/One.java', 'jadx', big.length, zlib.zstdCompressSync(Buffer.from(big)), 'java');
+        sqlite.close();
+        let res: any;
+        const stall = await longestStall(async () => {
+          res = await request(app).get(`/v1/apps/analysis/1/search?q=${encodeURIComponent(SLOW)}&regex=true`);
+        });
+        expect(res.status).toBe(200);
+        expect(res.body.data.truncated).toBe(true);
+        // One file of ~3 s of matching: without yields inside it the loop is held for the whole 600 ms budget.
+        expect(stall).toBeLessThan(250);
+      }, 60_000);
+
+      it('assets search yields inside one large file, not only between files', async () => {
+        searchLimits.timeBudgetMs = 600;
+        const apkDir = path.join(tmpDir, 'data', 'apks', 'com.example.app');
+        fs.mkdirSync(apkDir, { recursive: true });
+        const zip = new AdmZip();
+        zip.addFile('assets/one.txt', Buffer.from(Array.from({ length: 3000 }, () => 'x'.repeat(300)).join('\n')));
+        zip.writeZip(path.join(apkDir, '100_1.0.0.apk'));
+        let res: any;
+        const stall = await longestStall(async () => {
+          res = await request(app).get(`/v1/apps/analysis/1/assets/search?q=${encodeURIComponent(SLOW)}&regex=true`);
+        });
+        expect(res.status).toBe(200);
+        expect(res.body.data.truncated).toBe(true);
+        expect(stall).toBeLessThan(250);
+      }, 60_000);
+
+      it('code search stops at the budget with partial results flagged truncated', async () => {
+        searchLimits.timeBudgetMs = 100;
+        const dbPath = path.join(tmpDir, 'data', 'apks', 'com.example.app', 'analysis', '100', 'source.db');
+        const sqlite = new Database(dbPath);
+        const ins = sqlite.prepare('INSERT INTO files (id, path, source, size, content, language) VALUES (?, ?, ?, ?, ?, ?)');
+        const compressed = zlib.zstdCompressSync(Buffer.from(body));
+        sqlite.transaction(() => {
+          for (let i = 0; i < 60; i++) ins.run(100 + i, `com/big/F${i}.java`, 'jadx', body.length, compressed, 'java');
+        })();
+        sqlite.close();
+        const start = performance.now();
+        const res = await request(app).get(`/v1/apps/analysis/1/search?q=${encodeURIComponent(SLOW)}&regex=true`);
+        expect(performance.now() - start).toBeLessThan(1000);
+        expect(res.status).toBe(200);
+        expect(res.body.data.truncated).toBe(true);
+        expect(res.body.data.truncatedReason).toMatch(/stopped after 100 ms/);
+      }, 60_000);
+
+      it('code search skips over-long lines in regex mode', async () => {
+        const dbPath = path.join(tmpDir, 'data', 'apks', 'com.example.app', 'analysis', '100', 'source.db');
+        const sqlite = new Database(dbPath);
+        const line = 'NEEDLE' + 'y'.repeat(searchLimits.maxRegexLineLength);
+        sqlite.prepare('INSERT INTO files (id, path, source, size, content, language) VALUES (?, ?, ?, ?, ?, ?)')
+          .run(99, 'com/min/bundle.js', 'jadx', line.length, zlib.zstdCompressSync(Buffer.from(line)), 'js');
+        sqlite.close();
+        const res = await request(app).get('/v1/apps/analysis/1/search?q=NEEDLE&regex=true');
+        expect(res.body.data.total).toBe(0);
+        expect(res.body.data.skippedLongLines).toBe(1);
+        const plain = await request(app).get('/v1/apps/analysis/1/search?q=NEEDLE');
+        expect(plain.body.data.total).toBe(1);
+      });
+
+      it('assets search stops at the budget with partial results flagged truncated', async () => {
+        searchLimits.timeBudgetMs = 100;
+        const apkDir = path.join(tmpDir, 'data', 'apks', 'com.example.app');
+        fs.mkdirSync(apkDir, { recursive: true });
+        const zip = new AdmZip();
+        for (let i = 0; i < 60; i++) zip.addFile(`assets/f${i}.txt`, Buffer.from(body));
+        zip.writeZip(path.join(apkDir, '100_1.0.0.apk'));
+
+        const start = performance.now();
+        const res = await request(app).get(`/v1/apps/analysis/1/assets/search?q=${encodeURIComponent(SLOW)}&regex=true`);
+        expect(performance.now() - start).toBeLessThan(1000);
+        expect(res.status).toBe(200);
+        expect(res.body.data.truncated).toBe(true);
+      }, 60_000);
+    });
+
+    describe('assets search', () => {
+      beforeEach(() => {
+        const apkDir = path.join(tmpDir, 'data', 'apks', 'com.example.app');
+        fs.mkdirSync(apkDir, { recursive: true });
+        const zip = new AdmZip();
+        zip.addFile('assets/config.json', Buffer.from('{"endpoint":"https://api.example.com/v3"}'));
+        zip.addFile(`assets/${EVIL_RUN}`, Buffer.from(EVIL_RUN));
+        zip.writeZip(path.join(apkDir, '100_1.0.0.apk'));
+      });
+
+      it('a catastrophic regex returns quickly', async () => {
+        const start = performance.now();
+        const res = await request(app).get(`/v1/apps/analysis/1/assets/search?q=${EVIL}&regex=true`);
+        expect(performance.now() - start).toBeLessThan(200);
+        expect(res.status).toBe(200);
+        expect(res.body.data.results).toEqual([]);
+      }, 60_000);
+
+      it('lookbehind gets a 400', async () => {
+        const res = await request(app).get(`/v1/apps/analysis/1/assets/search?q=${encodeURIComponent('(?<=api)\\.example')}&regex=true`);
+        expect(res.status).toBe(400);
+        expect(res.body.error).toMatch(/RE2/);
+      });
+
+      it('normal regexes still match file names and content', async () => {
+        const byName = await request(app).get(`/v1/apps/analysis/1/assets/search?q=${encodeURIComponent('config\\.json$')}&regex=true`);
+        expect(byName.status).toBe(200);
+        expect(byName.body.data.results.map((r: any) => r.path)).toEqual(['assets/config.json']);
+        const byContent = await request(app).get(`/v1/apps/analysis/1/assets/search?q=${encodeURIComponent('/v\\d"')}&regex=true`);
+        expect(byContent.body.data.results).toEqual([expect.objectContaining({ path: 'assets/config.json', matchType: 'content' })]);
+      });
     });
   });
 

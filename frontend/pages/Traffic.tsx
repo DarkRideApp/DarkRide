@@ -41,6 +41,8 @@ function SavedTrafficTab() {
   // The route returns the newest page only (default 200); total counts every match.
   const [total, setTotal] = useState(0);
   const [loading, setLoading] = useState(true);
+  // The server stopped a costly URL search early: the list holds the newest matches found so far.
+  const [partial, setPartial] = useState(false);
   const [expandedId, setExpandedId] = useState<number | null>(null);
   const [search, setSearch] = useState('');
   const [deleteConfirmId, setDeleteConfirmId] = useState<number | null>(null);
@@ -53,9 +55,11 @@ function SavedTrafficTab() {
       const data: SavedTrafficItem[] = res.body?.data || [];
       setItems(data);
       setTotal(typeof res.body?.total === 'number' ? res.body.total : data.length);
+      setPartial(res.body?.truncated === true);
     } catch {
       setItems([]);
       setTotal(0);
+      setPartial(false);
     } finally {
       setLoading(false);
     }
@@ -111,7 +115,7 @@ function SavedTrafficTab() {
         />
         {total > items.length && (
           <span style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
-            Showing the newest {items.length} of {total}
+            Showing the newest {items.length} of {partial ? `at least ${total}` : total}
           </span>
         )}
         {items.length > 0 && (
@@ -123,6 +127,11 @@ function SavedTrafficTab() {
           </button>
         )}
       </div>
+      {partial && (
+        <div className="traffic-partial-notice" role="status" data-testid="saved-partial-notice" style={{ padding: '6px 0 12px' }}>
+          Partial results: the URL search stopped early, so this shows the newest matches found, and more may exist. Use a simpler pattern to see them all.
+        </div>
+      )}
 
       {items.length === 0 ? (
         <div className="empty-state">
@@ -204,6 +213,9 @@ export function Traffic({ scopeDeviceId = null, scopeSessionId = null }: Traffic
   const [entries, setEntries] = useState<CapturedTrafficEntry[]>([]);
   const [loading, setLoading] = useState(true);
   const [total, setTotal] = useState(0);
+  const [partialResults, setPartialResults] = useState(false);
+  // The server stopped early, so total is a lower bound and later pages may hold different rows.
+  const [totalIsLowerBound, setTotalIsLowerBound] = useState(false);
   const [page, setPage] = useState(0);
   const [selectedId, setSelectedId] = useState<number | null>(null);
   const [wsFrames, setWsFrames] = useState<Map<number, WebSocketMessageEntry[]>>(new Map());
@@ -246,8 +258,10 @@ export function Traffic({ scopeDeviceId = null, scopeSessionId = null }: Traffic
       params.set('limit', String(LIMIT));
       params.set('offset', String(page * LIMIT));
       for (const [k, v] of trafficFiltersToListParams(serverFilters)) params.set(k, v);
-      if (serverHostname) params.set('hostname', serverHostname);
-      if (serverPath) params.set('path', serverPath);
+      // The tree hands us a literal host and path: exact matches the server runs in SQL,
+      // never the regex filters, which scan every row.
+      if (serverHostname) params.set('hostExact', serverHostname);
+      if (serverPath) params.set('pathExact', serverPath);
       if (scopeDeviceId) params.set('deviceId', scopeDeviceId);
       if (scopeSessionId != null) params.set('sessionId', String(scopeSessionId));
       params.set('sortBy', sortBy);
@@ -258,9 +272,14 @@ export function Traffic({ scopeDeviceId = null, scopeSessionId = null }: Traffic
       if (data?.items) {
         setEntries(data.items as CapturedTrafficEntry[]);
         setTotal(data.total || data.items.length);
+        // The server stops a costly hostname/path regex filter early and says so.
+        setPartialResults(data.truncated === true);
+        setTotalIsLowerBound(data.totalIsLowerBound === true);
       } else {
         setEntries(data || []);
         setTotal(Array.isArray(data) ? data.length : 0);
+        setPartialResults(false);
+        setTotalIsLowerBound(false);
       }
       // A fresh page-0 load already includes anything the banner was buffering.
       if (page === 0) setPendingLiveCount(0);
@@ -439,15 +458,28 @@ export function Traffic({ scopeDeviceId = null, scopeSessionId = null }: Traffic
 
   const selectedEntry = selectedId != null ? entries.find(e => e.id === selectedId) : null;
 
+  const partialNotice = !loading && partialResults ? (
+    <div className="traffic-partial-notice" role="status" data-testid="traffic-partial-notice" style={{ padding: '6px 24px' }}>
+      Partial results: filtering stopped early, so this shows the newest matches found. Narrow the filter to see them all.
+    </div>
+  ) : null;
+
   const pagination = !loading && entries.length > 0 ? (
     <div className="pagination" style={{ padding: '8px 24px' }}>
       <button className="btn btn-sm" disabled={page === 0} onClick={() => setPage(p => p - 1)}>
         Prev
       </button>
       <span className="page-info">
-        Page {page + 1} of {Math.max(1, Math.ceil(total / LIMIT))}
+        {totalIsLowerBound
+          ? <>Page {page + 1}, more may exist</>
+          : <>Page {page + 1} of {Math.max(1, Math.ceil(total / LIMIT))}</>}
       </span>
-      <button className="btn btn-sm" disabled={(page + 1) * LIMIT >= total} onClick={() => setPage(p => p + 1)}>
+      <button
+        className="btn btn-sm"
+        disabled={totalIsLowerBound || (page + 1) * LIMIT >= total}
+        title={totalIsLowerBound ? 'Filtering stopped early; narrow the filter to page through every match' : undefined}
+        onClick={() => setPage(p => p + 1)}
+      >
         Next
       </button>
     </div>
@@ -609,7 +641,7 @@ export function Traffic({ scopeDeviceId = null, scopeSessionId = null }: Traffic
           // updates), which the same predicate keeps consistent.
           clientSideFilter={true}
           initialFilters={initialFilters ?? undefined}
-          footer={pagination}
+          footer={partialNotice || pagination ? <>{partialNotice}{pagination}</> : null}
           onSortChange={handleSortChange}
           sortBy={sortBy}
           sortDir={sortDir}

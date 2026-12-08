@@ -2,6 +2,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import crypto from 'crypto';
 import { AutomationCompiler } from './automation-compiler';
 import { executeInSandbox } from './automation-sandbox';
+import { TrafficHookRegistry } from './traffic-hook-registry';
 
 /**
  * Helper: compile TypeScript source to JS and run it in the sandbox.
@@ -985,11 +986,12 @@ describe('AutomationSandbox', () => {
   });
 
   describe('http hook registration', () => {
-    it('hookRequest with a RegExp filter rehydrates the filter to a real RegExp', async () => {
+    it('hookRequest with a RegExp filter rehydrates the filter to an RE2 matcher', async () => {
       // Regression guard: isolated-vm applySync({arguments:{reference:true}})
       // wraps every arg as a Reference, including the JSON filter string.
-      // Rehydration restores RegExp objects from the __isRegex markers so the
-      // traffic hook registry can call .test() on them.
+      // Rehydration turns the __isRegex markers back into matchers (on RE2,
+      // since the host runs them on every request) so the traffic hook
+      // registry can call .test() on them.
       const hookSpy = vi.fn(() => 'hook-id-1');
       const mockDevice = {
         http: { hook: hookSpy, hookRequest: undefined, hookResponse: undefined },
@@ -1003,12 +1005,12 @@ describe('AutomationSandbox', () => {
 
       expect(hookSpy).toHaveBeenCalledTimes(1);
       const [filter, onRequest] = hookSpy.mock.calls[0];
-      expect(filter.url).toBeInstanceOf(RegExp);
-      expect((filter.url as RegExp).source).toBe('.*');
+      expect(filter.url.source).toBe('.*');
+      expect(filter.url.test('https://api.example.com/x')).toBe(true);
       expect(typeof onRequest).toBe('function');
     });
 
-    it('rehydrates RegExp on every supported filter field (hostname, path, method, url)', async () => {
+    it('rehydrates a matcher on every supported filter field (hostname, path, method, url)', async () => {
       const hookSpy = vi.fn(() => 'hook-id-2');
       const mockDevice = {
         http: { hook: hookSpy, hookRequest: undefined, hookResponse: undefined },
@@ -1026,11 +1028,60 @@ describe('AutomationSandbox', () => {
       `, mockDevice);
 
       const [filter] = hookSpy.mock.calls[0];
-      expect(filter.hostname).toBeInstanceOf(RegExp);
-      expect(filter.path).toBeInstanceOf(RegExp);
-      expect(filter.method).toBeInstanceOf(RegExp);
-      expect((filter.method as RegExp).flags).toBe('i');
-      expect(filter.url).toBeInstanceOf(RegExp);
+      expect(filter.hostname.test('my-host.example')).toBe(true);
+      expect(filter.path.test('/a/path/b')).toBe(true);
+      // The i flag carries over.
+      expect(filter.method.test('get')).toBe(true);
+      expect(filter.url.test('https://example.com/url')).toBe(true);
+      expect(filter.url.test('https://example.com/other')).toBe(false);
+    });
+  });
+
+  // ─── Script regexes matched on the host ───────────────────────────
+  //
+  // A RegExp a script passes as a hook filter is matched in the host process
+  // against every captured request, outside the sandbox's time limit. It runs
+  // on RE2, so a catastrophic pattern cannot stall the server.
+
+  describe('hook filter regexes run on RE2', () => {
+    it('a catastrophic filter regex matches captured traffic quickly', async () => {
+      const registry = new TrafficHookRegistry();
+      const mockDevice = {
+        http: { hook: (filter: any) => registry.registerHook('dev-1', filter, undefined, undefined) },
+      } as any;
+      await compileAndRun(compiler, `
+        export default async function(device: any) {
+          await device.http.hook({ url: /(a+)+$/ });
+        }
+      `, mockDevice);
+      expect(registry.hasHooks('dev-1')).toBe(true);
+
+      const start = performance.now();
+      const result = await registry.processIntercept({
+        deviceId: 'dev-1', phase: 'request', guid: 'g1', method: 'GET',
+        url: 'a'.repeat(24) + 'b', hostname: 'h', path: '/', headers: {}, body: null,
+      });
+      expect(performance.now() - start).toBeLessThan(200);
+      expect(result.action).toBe('pass');
+    }, 60_000);
+
+    it('a sticky (y) filter regex fails the script instead of losing the flag', async () => {
+      const mockDevice = { http: { hook: vi.fn(() => 'id') } } as any;
+      await expect(compileAndRun(compiler, `
+        export default async function(device: any) {
+          await device.http.hook({ url: /api/y });
+        }
+      `, mockDevice)).rejects.toThrow(/sticky/);
+    });
+
+    it('a filter regex RE2 cannot compile fails the script with the reason', async () => {
+      const mockDevice = { http: { hook: vi.fn(() => 'id') } } as any;
+      await expect(compileAndRun(compiler, `
+        export default async function(device: any) {
+          await device.http.hook({ url: /api(?=\\.example)/ });
+        }
+      `, mockDevice)).rejects.toThrow(/RE2/);
+      expect(mockDevice.http.hook).not.toHaveBeenCalled();
     });
   });
 

@@ -5,7 +5,8 @@ import express from 'express';
 import { BetterSQLite3Database } from 'drizzle-orm/better-sqlite3';
 import * as schema from '../db/schema';
 import { clearEndpoints, getApiRouter } from './api-service';
-import { WS_MESSAGES_MAX_LIMIT, registerTrafficEndpoints, resetFilterRules, wsFlowMap } from './traffic';
+import { subscribe } from '../logs';
+import { WS_MESSAGES_MAX_LIMIT, addFilterRule, registerTrafficEndpoints, resetFilterRules, shouldIgnoreTraffic, wsFlowMap } from './traffic';
 import { TrafficHookRegistry } from '../services/traffic-hook-registry';
 import { importSessionHar } from '../services/session-import';
 import { createTestDb } from '../test-utils/create-test-db';
@@ -1211,5 +1212,20 @@ describe('Traffic API Endpoints', () => {
       const traffic = db.select().from(capturedTraffic).all();
       expect(traffic[0].hostname).toBeNull();
     });
+  });
+});
+
+describe('traffic filter rules with a pattern the regex limits refuse', () => {
+  it('never matches and logs the inactive pattern once', () => {
+    resetFilterRules();
+    const seen: string[] = [];
+    const stop = subscribe('traffic-api', (e) => seen.push(String((e as { message?: unknown }).message ?? '')));
+    addFilterRule({ path: '\\w{1,255}' });
+    const entry = { url: 'https://api.example.com/aaaa' };
+    expect(shouldIgnoreTraffic(entry)).toBe(false);
+    expect(shouldIgnoreTraffic(entry)).toBe(false);
+    stop();
+    expect(seen.filter((l) => l.includes('filter rule pattern inactive'))).toHaveLength(1);
+    resetFilterRules();
   });
 });

@@ -1,4 +1,5 @@
-import { RE2JS } from 're2js';
+import { compileCallerRegex } from './caller-regex';
+import { SearchBudget, searchLimits } from './search-budget';
 import { MASKED_SCAN_BUDGET, maskedUrlText } from './masked-url-filter';
 import { eq, and, desc, inArray, isNull, sql, type SQL } from 'drizzle-orm';
 import { savedTraffic } from '../db/schema';
@@ -31,6 +32,11 @@ export interface SavedTrafficQuery {
   /** Only rows saved from this device. */
   deviceId?: string;
   /**
+   * URL search only: stop once the page is full instead of counting every match
+   * (total is then a lower bound). For callers that need the newest match alone.
+   */
+  stopWhenPageFull?: boolean;
+  /**
    * Match the URL pattern against the URL with secrets masked
    * (`maskCapturedUrl`), as the agent tools show it, instead of the stored
    * URL. Set for callers that only ever see masked URLs, so the pattern
@@ -45,6 +51,12 @@ export interface SavedTrafficPage {
   total: number;
   limit: number;
   offset: number;
+  /** A URL search ran out of time: total counts the matches found so far, and more may exist. */
+  truncated?: boolean;
+  truncatedReason?: string;
+  totalIsLowerBound?: boolean;
+  /** URLs longer than the regex input cap, matched on their start only. */
+  clippedInputs?: number;
   /**
    * Set when a masked match (matchMasked) stopped on the scan budget before
    * reading every saved entry: total and items cover the newest entries only.
@@ -114,7 +126,7 @@ export class SavedTrafficStore {
    * Saved entries whose URL matches a pattern (an RE2 regex, or a substring
    * when it is not one), newest first, one page at a time.
    */
-  searchPage(urlPattern: string, q: SavedTrafficQuery = {}): SavedTrafficPage {
+  async searchPage(urlPattern: string, q: SavedTrafficQuery = {}): Promise<SavedTrafficPage> {
     const { limit, offset } = pageBounds(q);
     // Match on URLs only, then load the full rows (bodies included) for the page alone.
     const candidates = this.db.select({ id: savedTraffic.id, url: savedTraffic.url })
@@ -124,38 +136,60 @@ export class SavedTrafficStore {
       .all();
     let matches: (url: string) => boolean;
     try {
-      // RE2 runs in linear time, so a pattern like (a+)+$ cannot stall the event loop.
-      const regex = RE2JS.compile(urlPattern);
-      matches = (url) => regex.matcher(url).find();
+      // RE2 runs in linear time, so a pattern like (a+)+$ cannot stall the event loop; the
+      // length, size and width caps keep each match fast.
+      const regex = compileCallerRegex(urlPattern);
+      matches = (url) => regex.test(url);
     } catch {
       matches = (url) => url.includes(urlPattern);
     }
-    let ids: number[];
+    // One budgeted pass, newest first: under the search time budget, yielding to other
+    // requests, each URL (masked first in matchMasked mode) on its first maxRegexLineLength
+    // characters. Masking costs time per URL, so a masked match also stops at
+    // MASKED_SCAN_BUDGET.maxRows rows. Stopped early, the newest matches found so far are kept.
+    const budget = new SearchBudget();
+    const ids: number[] = [];
     let scanTruncated = false;
-    if (q.matchMasked) {
-      // Masking costs time per URL: stop on the same budget as the captured-traffic scans.
-      const started = Date.now();
-      ids = [];
-      for (let i = 0; i < candidates.length; i++) {
-        if (i >= MASKED_SCAN_BUDGET.maxRows || (i % 1000 === 999 && Date.now() - started >= MASKED_SCAN_BUDGET.maxMs)) {
-          scanTruncated = true;
-          break;
-        }
-        if (matches(maskedUrlText(candidates[i].url))) ids.push(candidates[i].id);
+    for (let i = 0; i < candidates.length; i++) {
+      // In masked mode, any early stop means not every row was read: scanTruncated.
+      if (budget.expired()) {
+        if (q.matchMasked) scanTruncated = true;
+        break;
       }
-    } else {
-      ids = candidates.filter((r) => matches(r.url)).map((r) => r.id);
+      if (q.matchMasked && i >= MASKED_SCAN_BUDGET.maxRows) {
+        scanTruncated = true;
+        break;
+      }
+      await budget.maybeYield();
+      const r = candidates[i];
+      const text = q.matchMasked ? maskedUrlText(r.url) : r.url;
+      if (matches(budget.clip(text))) {
+        ids.push(r.id);
+        if (q.stopWhenPageFull && ids.length >= offset + limit) break;
+      }
     }
     const pageIds = ids.slice(offset, offset + limit);
     const items = pageIds.length === 0
       ? []
       : this.db.select().from(savedTraffic).where(inArray(savedTraffic.id, pageIds)).orderBy(...NEWEST_FIRST).all();
-    return { items, total: ids.length, limit, offset, ...(scanTruncated ? { scanTruncated: true as const } : {}) };
+    const page: SavedTrafficPage = { items, total: ids.length, limit, offset };
+    if (budget.truncatedReason) {
+      page.truncated = true;
+      page.truncatedReason = `Search stopped after ${searchLimits.timeBudgetMs} ms; these are the newest matches found so far. Use a simpler URL pattern.`;
+      page.totalIsLowerBound = true;
+    }
+    if (scanTruncated) {
+      // Not every row was read: the total covers the newest entries only.
+      page.scanTruncated = true;
+      page.totalIsLowerBound = true;
+    }
+    if (budget.clippedInputs > 0) page.clippedInputs = budget.clippedInputs;
+    return page;
   }
 
   /** Matching entries, newest first: the first page only (default limit). */
-  search(urlPattern: string, q: SavedTrafficQuery = {}): SavedTrafficRow[] {
-    return this.searchPage(urlPattern, q).items;
+  async search(urlPattern: string, q: SavedTrafficQuery = {}): Promise<SavedTrafficRow[]> {
+    return (await this.searchPage(urlPattern, q)).items;
   }
 
   /** Saved entries, newest first: the first page only (default limit). */

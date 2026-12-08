@@ -33,6 +33,8 @@ import { lookupVersionMeta, analysisDir as getAnalysisDir, analysisDbPath, resol
 import { getNote, setNote, patchNoteSection } from './apk-notes';
 import type { SourceRegistry } from './apk-sources/registry';
 import type { RemoteApkSource } from './apk-sources/types';
+import { compileCallerRegex, CallerRegexError, MAX_CALLER_REGEX_LENGTH } from './caller-regex';
+import { SearchBudget } from './search-budget';
 import { maskStoredLogs, withMaskedLogs } from './execution-log-masking';
 
 /**
@@ -1593,7 +1595,7 @@ export function registerAllTools(
       properties: {
         versionId: { type: 'number', description: 'The APK version ID (from Context ID)' },
         query: { type: 'string', description: 'Search term (plain text or regex)' },
-        useRegex: { type: 'boolean', description: 'Treat query as regex (default false)' },
+        useRegex: { type: 'boolean', description: `Treat query as an RE2 regex: no lookaround or backreferences, at most ${MAX_CALLER_REGEX_LENGTH} characters, no large counted repeats such as {0,100} or repeats of repeats (default false). For a long literal, leave this false` },
         limit: { type: 'number', description: 'Max results (default 20)' },
         includePaths: { type: 'array', items: { type: 'string' }, description: 'Only search files whose path contains at least one of these substrings (e.g. ["com/disney", "fr/disneylandparis"])' },
         excludePaths: { type: 'array', items: { type: 'string' }, description: 'Skip files whose path contains any of these substrings (e.g. ["androidx", "com/google", "kotlin", "okhttp3"])' },
@@ -1603,17 +1605,33 @@ export function registerAllTools(
     context: ['apk-analysis'],
     requiredScope: 'core.apk:read',
     async execute(params: { versionId: number; query: string; useRegex?: boolean; limit?: number; includePaths?: string[]; excludePaths?: string[] }) {
+      // A caller regex runs on RE2 (linear time); one it cannot compile is an error, not a V8 fallback.
+      let matchLine: (line: string) => boolean;
+      if (params.useRegex) {
+        try {
+          const regex = compileCallerRegex(params.query, { ignoreCase: true });
+          matchLine = (line) => regex.test(line);
+        } catch (err) {
+          if (err instanceof CallerRegexError) return { error: err.message };
+          throw err;
+        }
+      } else {
+        // A plain-text query is escaped to a literal, which V8 matches in linear time.
+        const literal = new RegExp(String(params.query).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
+        matchLine = (line) => literal.test(line);
+      }
       const analysisDb = openAnalysisDb(params.versionId);
       if (!analysisDb) return { error: 'Analysis not found for this version' };
       try {
         const files = analysisDb.prepare('SELECT path, source, content FROM files').all() as any[];
         const maxResults = params.limit ?? 10;
-        const escapeRegex = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-        let regex: RegExp;
-        try { regex = new RegExp(params.useRegex ? params.query : escapeRegex(params.query), 'ig'); } catch { regex = new RegExp(escapeRegex(params.query), 'ig'); }
         const results: any[] = [];
+        const budget = new SearchBudget();
+        const regexMode = !!params.useRegex;
         for (const file of files) {
           if (results.length >= maxResults) break;
+          await budget.maybeYield();
+          if (budget.expired()) break;
           // Path filters — check BEFORE decompression
           if (params.includePaths && params.includePaths.length > 0) {
             if (!params.includePaths.some(p => file.path.includes(p))) continue;
@@ -1626,13 +1644,15 @@ export function registerAllTools(
           const lines = text.split('\n');
           for (let i = 0; i < lines.length; i++) {
             if (results.length >= maxResults) break;
-            regex.lastIndex = 0;
-            if (regex.test(lines[i])) {
+            await budget.maybeYield();
+            if (budget.expired()) break;
+            if (budget.skipLine(lines[i], regexMode)) continue;
+            if (matchLine(lines[i])) {
               results.push({ file: file.path, source: file.source, line: i + 1, content: lines[i].slice(0, 300) });
             }
           }
         }
-        return { results, total: results.length, limited: results.length >= maxResults };
+        return { results, total: results.length, limited: results.length >= maxResults, ...budget.report() };
       } finally { analysisDb.close(); }
     },
   });

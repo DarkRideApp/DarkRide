@@ -18,6 +18,8 @@ import type { FileStorageService } from '../services/file-storage';
 import { adbShell } from '../services/device-manager';
 import { safeJoinInside } from '../utils/safe-path';
 import { createLoggers } from '../logs';
+import { compileCallerRegex, CallerRegexError } from '../services/caller-regex';
+import { SearchBudget } from '../services/search-budget';
 import { broadcastToAll } from '../websocket/index';
 import {
   lookupVersionMeta,
@@ -65,6 +67,30 @@ function openAnalysisDb(dbPath: string): Database.Database | null {
     error(`Failed to open analysis DB at ${dbPath}: ${err.message}`);
     return null;
   }
+}
+
+/**
+ * Line matcher for the code and assets searches. With `regex=true` the query runs on
+ * RE2 (linear time); a pattern RE2 cannot compile, or one over the length limit, gets
+ * a 400 and null. Plain text is escaped to a literal, which V8 matches in linear time.
+ */
+function queryMatcherOr400(
+  query: string,
+  useRegex: boolean,
+  caseSensitive: boolean,
+  res: { status(code: number): { json(body: unknown): unknown } },
+): { test(line: string): boolean } | null {
+  const text = String(query);
+  if (useRegex) {
+    try {
+      return compileCallerRegex(text, { ignoreCase: !caseSensitive });
+    } catch (err) {
+      if (!(err instanceof CallerRegexError)) throw err;
+      res.status(400).json({ success: false, error: err.message });
+      return null;
+    }
+  }
+  return new RegExp(text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), caseSensitive ? '' : 'i');
 }
 
 /** Text-viewable file extensions */
@@ -319,7 +345,7 @@ export function registerAnalysisEndpoints(
   }, { requires: ['core.apk:read'] });
 
   // GET /v1/apps/analysis/:versionId/search
-  registerEndpoint('GET', '/v1/apps/analysis/:versionId/search', (req, res) => {
+  registerEndpoint('GET', '/v1/apps/analysis/:versionId/search', async (req, res) => {
     const versionId = parseInt(req.params.versionId as string, 10);
     if (isNaN(versionId)) {
       res.status(400).json({ success: false, error: 'Invalid versionId' });
@@ -335,6 +361,8 @@ export function registerAnalysisEndpoints(
       res.status(400).json({ success: false, error: 'q query parameter is required' });
       return;
     }
+    const regex = queryMatcherOr400(query, useRegex, caseSensitive, res);
+    if (!regex) return;
 
     const dbPath = resolveDbPath(db, versionId);
     if (!dbPath) {
@@ -371,22 +399,12 @@ export function registerAnalysisEndpoints(
         context: string[];
       }> = [];
       let total = 0;
-
-      const escapeRegex = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      const flags = (caseSensitive ? '' : 'i') + 'g';
-      let regex: RegExp;
-      if (useRegex) {
-        try {
-          regex = new RegExp(query, flags);
-        } catch {
-          regex = new RegExp(escapeRegex(query), flags);
-        }
-      } else {
-        regex = new RegExp(escapeRegex(query), flags);
-      }
+      const budget = new SearchBudget();
 
       for (const file of files) {
         if (total >= MAX_RESULTS) break;
+        await budget.maybeYield();
+        if (budget.expired()) break;
 
         let text: string;
         try {
@@ -399,9 +417,10 @@ export function registerAnalysisEndpoints(
         const lines = text.split('\n');
         for (let i = 0; i < lines.length; i++) {
           if (total >= MAX_RESULTS) break;
+          await budget.maybeYield();
+          if (budget.expired()) break;
+          if (budget.skipLine(lines[i], useRegex)) continue;
 
-          // Reset regex lastIndex for each line
-          regex.lastIndex = 0;
           if (regex.test(lines[i])) {
             const contextStart = Math.max(0, i - 1);
             const contextEnd = Math.min(lines.length - 1, i + 1);
@@ -428,6 +447,7 @@ export function registerAnalysisEndpoints(
           results,
           total,
           limited: total >= MAX_RESULTS,
+          ...budget.report(),
         },
       });
     } catch (err: any) {
@@ -1180,6 +1200,8 @@ export function registerAnalysisEndpoints(
 
     const caseSensitive = req.query.caseSensitive !== 'false';
     const useRegex = req.query.regex === 'true';
+    const regex = queryMatcherOr400(query, useRegex, caseSensitive, res);
+    if (!regex) return;
 
     const apkInfo = resolveApkPath(versionId);
     if (!apkInfo) {
@@ -1207,19 +1229,6 @@ export function registerAnalysisEndpoints(
         }
       }
 
-      // Build regex
-      const escapeRegex = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      const flags = caseSensitive ? '' : 'i';
-      let regex: RegExp;
-      if (useRegex) {
-        try {
-          regex = new RegExp(query, flags);
-        } catch {
-          regex = new RegExp(escapeRegex(query), flags);
-        }
-      } else {
-        regex = new RegExp(escapeRegex(query), flags);
-      }
 
       const MAX_RESULTS = 200;
       const results: Array<{
@@ -1266,18 +1275,23 @@ export function registerAnalysisEndpoints(
 
       // Phase 1 — filename match
       const filenameMatchedPaths = new Set<string>(); // key: `${apkName}::${entryPath}`
+      const budget = new SearchBudget();
 
       for (const row of contentRows) {
         if (results.length >= MAX_RESULTS) {
           limited = true;
           break;
         }
+        await budget.maybeYield();
+        if (budget.expired()) break;
         for (const entry of row.entries) {
           if (results.length >= MAX_RESULTS) {
             limited = true;
             break;
           }
-          regex.lastIndex = 0;
+          await budget.maybeYield();
+          if (budget.expired()) break;
+          if (budget.skipLine(entry.path, useRegex)) continue;
           if (regex.test(entry.path)) {
             filenameMatchedPaths.add(`${row.apkName}::${entry.path}`);
             results.push({
@@ -1291,7 +1305,7 @@ export function registerAnalysisEndpoints(
       }
 
       // Phase 2 — content search for non-filename-matched entries
-      if (!limited) {
+      if (!limited && !budget.expired()) {
         const MAX_CONTENT_SIZE = 2 * 1024 * 1024; // 2MB
 
         outer: for (const row of contentRows) {
@@ -1300,6 +1314,8 @@ export function registerAnalysisEndpoints(
               limited = true;
               break outer;
             }
+            await budget.maybeYield();
+            if (budget.expired()) break outer;
 
             // Skip already filename-matched
             if (filenameMatchedPaths.has(`${row.apkName}::${entry.path}`)) continue;
@@ -1339,7 +1355,9 @@ export function registerAnalysisEndpoints(
 
             const lines = text.split('\n');
             for (let i = 0; i < lines.length; i++) {
-              regex.lastIndex = 0;
+              await budget.maybeYield();
+              if (budget.expired()) break outer;
+              if (budget.skipLine(lines[i], useRegex)) continue;
               if (regex.test(lines[i])) {
                 const contextStart = Math.max(0, i - 1);
                 const contextEnd = Math.min(lines.length - 1, i + 1);
@@ -1369,6 +1387,7 @@ export function registerAnalysisEndpoints(
           results,
           total: results.length,
           limited,
+          ...budget.report(),
         },
       });
     } catch (err: any) {

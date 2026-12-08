@@ -269,6 +269,48 @@ describe('Traffic page — scope props', () => {
   });
 });
 
+describe('Traffic page — partial results', () => {
+  it('says the results are partial when the server stopped a regex filter early', async () => {
+    const ws = createMockWs();
+    ws.sendRestApi.mockImplementation((_m: string, path: string) => Promise.resolve(path.startsWith('/v1/traffic/list')
+      ? { status: 200, body: { data: { items: mockEntries, total: mockEntries.length, truncated: true, truncatedReason: 'x', totalIsLowerBound: true } } }
+      : { status: 200, body: {} }));
+    renderPage(ws);
+    expect(await screen.findByTestId('traffic-partial-notice')).toHaveTextContent(/Partial results.*Narrow the filter/);
+  });
+
+  it('disables Next and shows no page count when the total is a lower bound', async () => {
+    const ws = createMockWs();
+    const items = Array.from({ length: 50 }, (_, i) => ({ ...mockEntries[0], id: 1000 + i }));
+    ws.sendRestApi.mockImplementation((_m: string, path: string) => Promise.resolve(path.startsWith('/v1/traffic/list')
+      ? { status: 200, body: { data: { items, total: 120, truncated: true, truncatedReason: 'x', totalIsLowerBound: true } } }
+      : { status: 200, body: {} }));
+    renderPage(ws);
+    const next = await screen.findByRole('button', { name: 'Next' });
+    expect(next).toBeDisabled();
+    expect(screen.getByText(/Page 1, more may exist/)).toBeInTheDocument();
+    expect(screen.queryByText(/Page 1 of/)).not.toBeInTheDocument();
+  });
+
+  it('keeps Next enabled for an exact total with more pages', async () => {
+    const ws = createMockWs();
+    const items = Array.from({ length: 50 }, (_, i) => ({ ...mockEntries[0], id: 1000 + i }));
+    ws.sendRestApi.mockImplementation((_m: string, path: string) => Promise.resolve(path.startsWith('/v1/traffic/list')
+      ? { status: 200, body: { data: { items, total: 120 } } }
+      : { status: 200, body: {} }));
+    renderPage(ws);
+    const next = await screen.findByRole('button', { name: 'Next' });
+    expect(next).not.toBeDisabled();
+    expect(screen.getByText(/Page 1 of 3/)).toBeInTheDocument();
+  });
+
+  it('shows no notice for a complete result', async () => {
+    renderPage();
+    await waitFor(() => screen.getByTestId('traffic-table'));
+    expect(screen.queryByTestId('traffic-partial-notice')).not.toBeInTheDocument();
+  });
+});
+
 describe('Traffic page — host/path tree', () => {
   beforeEach(() => localStorage.clear());
 
@@ -279,7 +321,7 @@ describe('Traffic page — host/path tree', () => {
       if (path.startsWith('/v1/traffic/tree')) {
         const u = new URL(path, 'http://x');
         if (u.searchParams.get('hostname')) {
-          return Promise.resolve({ body: { data: { paths: [{ path: '/one', count: 1, latestId: 1 }], truncated: false } } });
+          return Promise.resolve({ body: { data: { paths: [{ path: '/c++/one', count: 1, latestId: 1 }], truncated: false } } });
         }
         return Promise.resolve({ body: { data: { hosts: [{ hostname: 'api.example.com', count: 2 }] } } });
       }
@@ -297,7 +339,7 @@ describe('Traffic page — host/path tree', () => {
     expect(await within(panel).findByText('api.example.com')).toBeInTheDocument();
   });
 
-  it('narrows the table to a host via a server hostname param when a host is clicked', async () => {
+  it('narrows the table to a host via an exact hostExact param when a host is clicked', async () => {
     const ws = renderPage(treeWs());
     await waitFor(() => screen.getByTestId('traffic-table'));
     fireEvent.click(screen.getByTestId('traffic-tree-toggle'));
@@ -306,7 +348,27 @@ describe('Traffic page — host/path tree', () => {
     await waitFor(() => {
       const listCalls = (ws.sendRestApi as any).mock.calls.filter(([, p]: [string, string]) => p.startsWith('/v1/traffic/list'));
       const last = listCalls[listCalls.length - 1][1] as string;
-      expect(new URLSearchParams(last.split('?')[1]).get('hostname')).toBe('api.example.com');
+      // An exact host, which the server matches in SQL; never the hostname regex, which scans every row.
+      const p = new URLSearchParams(last.split('?')[1]);
+      expect(p.get('hostExact')).toBe('api.example.com');
+      expect(p.get('hostname')).toBeNull();
+    });
+  });
+
+  it('sends a clicked path as a literal pathExact param, not a path regex', async () => {
+    const ws = renderPage(treeWs());
+    await waitFor(() => screen.getByTestId('traffic-table'));
+    fireEvent.click(screen.getByTestId('traffic-tree-toggle'));
+    const panel = await screen.findByTestId('traffic-tree-panel');
+    fireEvent.click(await within(panel).findByLabelText('Expand api.example.com'));
+    fireEvent.click(await within(panel).findByText('/c++/one'));
+    await waitFor(() => {
+      const listCalls = (ws.sendRestApi as any).mock.calls.filter(([, p]: [string, string]) => p.startsWith('/v1/traffic/list'));
+      const last = listCalls[listCalls.length - 1][1] as string;
+      const p = new URLSearchParams(last.split('?')[1]);
+      expect(p.get('pathExact')).toBe('/c++/one');
+      expect(p.get('hostExact')).toBe('api.example.com');
+      expect(p.get('path')).toBeNull();
     });
   });
 });
@@ -431,7 +493,7 @@ describe('Traffic page — live rows respect filters', () => {
 
 // The saved-traffic route returns the newest page only; the tab must say when there are more.
 describe('Traffic page — Saved tab total', () => {
-  function savedWs(itemCount: number, total: number): MockWs {
+  function savedWs(itemCount: number, total: number, extra: Record<string, unknown> = {}): MockWs {
     const ws = createMockWs();
     const saved = Array.from({ length: itemCount }, (_, i) => ({
       id: i + 1, url: `https://api.example.com/s/${i}`, method: 'GET', requestHeaders: null, requestBody: null,
@@ -440,7 +502,7 @@ describe('Traffic page — Saved tab total', () => {
     const base = ws.sendRestApi.getMockImplementation()!;
     ws.sendRestApi.mockImplementation((method: string, path: string) =>
       method === 'GET' && path.startsWith('/v1/traffic/saved')
-        ? Promise.resolve({ type: 'restapi', id: '2', status: 200, body: { success: true, data: saved, total } })
+        ? Promise.resolve({ type: 'restapi', id: '2', status: 200, body: { success: true, data: saved, total, ...extra } })
         : base(method, path),
     );
     return ws;
@@ -461,10 +523,26 @@ describe('Traffic page — Saved tab total', () => {
     expect(await screen.findByText('Showing the newest 3 of 250')).toBeTruthy();
   });
 
+  it('shows the partial-results note when the server stopped the URL search early', async () => {
+    renderSaved(savedWs(3, 3, { truncated: true, truncatedReason: 'x', totalIsLowerBound: true }));
+    expect(await screen.findByTestId('saved-partial-notice')).toHaveTextContent(/Partial results.*more may exist/);
+  });
+
+  it('shows the note even when the early stop found nothing yet', async () => {
+    renderSaved(savedWs(0, 0, { truncated: true, truncatedReason: 'x', totalIsLowerBound: true }));
+    expect(await screen.findByTestId('saved-partial-notice')).toBeInTheDocument();
+  });
+
+  it('says "at least" when a cut list is also partial', async () => {
+    renderSaved(savedWs(3, 250, { truncated: true, totalIsLowerBound: true }));
+    expect(await screen.findByText('Showing the newest 3 of at least 250')).toBeTruthy();
+  });
+
   it('says nothing extra when every entry is shown', async () => {
     const ws = savedWs(3, 3);
     renderSaved(ws);
     await waitFor(() => expect(ws.sendRestApi).toHaveBeenCalledWith('GET', '/v1/traffic/saved'));
     expect(screen.queryByText(/Showing the newest/)).toBeNull();
+    expect(screen.queryByTestId('saved-partial-notice')).toBeNull();
   });
 });

@@ -51,42 +51,53 @@ export function registerSavedTrafficEndpoints(store: SavedTrafficStore, db: AppD
   // ?deviceId=<id> — only entries saved from that device
   // ?limit=<n>&offset=<n> — page (limit default 200, max 1000); the answer carries total
   // ?match=masked — match url against the URL with secrets masked (what the agent tools show)
-  registerEndpoint('GET', '/v1/traffic/saved', (req, res) => {
+  registerEndpoint('GET', '/v1/traffic/saved', async (req, res) => {
     const urlPattern = stringParam(req.query.url);
     const q = pageQuery(req.query);
-    const page = urlPattern ? store.searchPage(urlPattern, q) : store.listPage(q);
-    if (urlPattern && page.total === 0) {
-      res.status(404).json({ success: false, error: 'No matching saved traffic' });
+    const page = urlPattern ? await store.searchPage(urlPattern, q) : store.listPage(q);
+    const { items, ...meta } = page;
+    // A search that stopped early found nothing yet, which is not "no match": 200, flagged.
+    if (urlPattern && page.total === 0 && !page.totalIsLowerBound) {
+      res.status(404).json({ success: false, error: 'No matching saved traffic', ...meta });
       return;
     }
-    res.json({
-      success: true, data: page.items, total: page.total, limit: page.limit, offset: page.offset,
-      ...(page.scanTruncated ? { scanTruncated: true } : {}),
-    });
+    res.json({ success: true, data: items, ...meta });
   }, { requires: ['core.traffic:read'] });
 
   // GET /v1/traffic/saved/latest — get the single most recent match
   // ?url=<pattern> — required URL pattern (regex or substring)
   // ?deviceId=<id> — only entries saved from that device
   // ?match=masked — match url against the URL with secrets masked (what the agent tools show)
-  registerEndpoint('GET', '/v1/traffic/saved/latest', (req, res) => {
+  registerEndpoint('GET', '/v1/traffic/saved/latest', async (req, res) => {
     const urlPattern = stringParam(req.query.url);
     if (!urlPattern) {
       res.status(400).json({ success: false, error: 'url query parameter is required' });
       return;
     }
 
-    const page = store.searchPage(urlPattern, {
+    const page = await store.searchPage(urlPattern, {
       limit: 1,
       deviceId: stringParam(req.query.deviceId),
       matchMasked: req.query.match === 'masked',
+      stopWhenPageFull: true,
     });
+    const flags = {
+      ...(page.truncated ? { truncated: true, truncatedReason: page.truncatedReason } : {}),
+      ...(page.scanTruncated ? { scanTruncated: true } : {}),
+      ...(page.totalIsLowerBound ? { totalIsLowerBound: true } : {}),
+      ...(page.clippedInputs ? { clippedInputs: page.clippedInputs } : {}),
+    };
     if (page.items.length === 0) {
-      res.status(404).json({ success: false, error: 'No matching saved traffic' });
+      if (page.totalIsLowerBound) {
+        // Stopped (time or masked row cap) before any match: one may still exist, so not a 404.
+        res.json({ success: true, data: null, ...flags });
+        return;
+      }
+      res.status(404).json({ success: false, error: 'No matching saved traffic', ...flags });
       return;
     }
 
-    res.json({ success: true, data: page.items[0] });
+    res.json({ success: true, data: page.items[0], ...flags });
   }, { requires: ['core.traffic:read'] });
 
   // DELETE /v1/traffic/saved/:id — delete a saved traffic entry

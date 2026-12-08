@@ -15,6 +15,7 @@ import {
   assignHostnameToGroup,
   listHostnames,
   listGroupPatterns,
+  withPatternStatus,
   addGroupPattern,
   removeGroupPattern,
   applyGroupPatterns,
@@ -248,7 +249,7 @@ export function registerApiCatalogueEndpoints(db: AppDatabase): void {
       res.status(400).json({ success: false, error: 'Invalid group id' });
       return;
     }
-    const patterns = listGroupPatterns(db, id);
+    const patterns = listGroupPatterns(db, id).map(withPatternStatus);
     res.json({ success: true, data: patterns });
   }, { requires: ['core.traffic:read'] });
 
@@ -265,17 +266,16 @@ export function registerApiCatalogueEndpoints(db: AppDatabase): void {
       res.status(400).json({ success: false, error: 'patternType must be exact, wildcard, or regex' });
       return;
     }
-    // Validate regex
-    if (patternType === 'regex') {
-      try {
-        new RegExp(pattern);
-      } catch {
-        res.status(400).json({ success: false, error: 'Invalid regex pattern' });
-        return;
-      }
+    // Compile exactly what is stored, on the same engine (RE2) that ingest uses.
+    const trimmed = pattern.trim();
+    try {
+      compilePattern(trimmed, patternType);
+    } catch (err) {
+      res.status(400).json({ success: false, error: err instanceof Error ? err.message : 'Invalid pattern' });
+      return;
     }
     try {
-      const result = addGroupPattern(db, id, pattern.trim(), patternType);
+      const result = addGroupPattern(db, id, trimmed, patternType);
       res.status(201).json({ success: true, data: result });
     } catch (err: any) {
       if (err.message?.includes('UNIQUE constraint')) {

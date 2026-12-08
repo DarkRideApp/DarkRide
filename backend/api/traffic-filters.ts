@@ -1,5 +1,4 @@
 import { and, eq, gte, inArray, isNotNull, lt, not, notInArray, or, sql, type SQL } from 'drizzle-orm';
-import type { AppDatabase } from '../db';
 import { capturedTraffic } from '../db/schema';
 import {
   CATEGORISED_CONTENT_TYPES,
@@ -8,7 +7,6 @@ import {
   METHOD_FILTER_KEYS,
   SIZE_FILTER_KEYS,
   LARGE_RESPONSE_BYTES,
-  compileUrlFilter,
   type SizeFilter,
 } from '../../shared/lib/traffic-classify';
 
@@ -25,6 +23,7 @@ export interface DeepTrafficFilters {
   statusGroups: string[];
   contentTypes: string[];
   size: SizeFilter;
+  /** Caller regex (RE2, case-insensitive; a substring when it is not one) on the full URL. Not in SQL. */
   urlFilter: string;
 }
 
@@ -80,31 +79,13 @@ function methodCondition(key: string): SQL {
   }
 }
 
-const URL_MATCH_FN = 'darkride_url_match';
-const registered = new WeakSet<object>();
-const matcherCache = new Map<string, (url: string) => boolean>();
-
 /**
- * Register the URL-filter SQL function on this connection. It runs the shared
- * RE2 matcher, so matching is linear time and identical to the frontend.
+ * SQL conditions for every deep filter except urlFilter. urlFilter is a caller
+ * regex: the list route matches it in JavaScript under a time budget (see
+ * GET /v1/traffic/list), never inside a synchronous SQLite function, where a
+ * slow pattern would hold the event loop for the whole count and page query.
  */
-function ensureUrlMatchFunction(db: AppDatabase): void {
-  const client = (db as unknown as { $client: { function: Function } }).$client;
-  if (registered.has(client)) return;
-  client.function(URL_MATCH_FN, { deterministic: true }, (pattern: string, url: string | null) => {
-    if (url == null) return 0;
-    let match = matcherCache.get(pattern);
-    if (!match) {
-      if (matcherCache.size >= 32) matcherCache.clear();
-      match = compileUrlFilter(pattern);
-      matcherCache.set(pattern, match);
-    }
-    return match(url) ? 1 : 0;
-  });
-  registered.add(client);
-}
-
-export function deepFilterConditions(db: AppDatabase, f: DeepTrafficFilters): SQL[] {
+export function deepFilterConditions(f: DeepTrafficFilters): SQL[] {
   const conditions: SQL[] = [];
 
   if (f.methodInclude.length > 0) conditions.push(or(...f.methodInclude.map(methodCondition))!);
@@ -134,10 +115,6 @@ export function deepFilterConditions(db: AppDatabase, f: DeepTrafficFilters): SQ
   else if (f.size === 'hasBody') conditions.push(sql`${t.responseSizeBytes} > 0`);
   else if (f.size === 'empty') conditions.push(eq(t.responseSizeBytes, 0));
 
-  if (f.urlFilter) {
-    ensureUrlMatchFunction(db);
-    conditions.push(sql`${sql.raw(URL_MATCH_FN)}(${f.urlFilter}, ${t.requestUrl}) = 1`);
-  }
-
   return conditions;
 }
+

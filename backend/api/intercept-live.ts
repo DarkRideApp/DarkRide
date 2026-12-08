@@ -23,12 +23,45 @@ import {
   setArmed,
   holdMatches,
   releaseUnmatched,
+  MAX_HOLD_RULES,
   type HoldResolution,
 } from '../services/intercept-hold-store';
 import type { HeldFlow, InterceptArmedConfig } from '../../shared/types/websocket';
 import { createLoggers } from '../logs';
+import { compileGlob } from '../services/caller-regex';
 
 const { error: logError } = createLoggers('intercept-live-api');
+
+/**
+ * Check the hostname and path globs of an armed config before it is stored: each
+ * must be a string the RE2 glob matcher accepts (length and size caps), and there
+ * may be at most MAX_HOLD_RULES rules. Returns the error message, or null.
+ */
+function armedGlobProblem(rules: unknown, matchHostname: unknown, matchPath: unknown): string | null {
+  const check = (where: string, glob: unknown): string | null => {
+    if (glob === undefined || glob === null) return null;
+    if (typeof glob !== 'string') return `${where} must be a string`;
+    const trimmed = glob.trim();
+    if (trimmed === '') return null;
+    try {
+      compileGlob(trimmed);
+      return null;
+    } catch (err) {
+      return `Invalid ${where} glob: ${err instanceof Error ? err.message : String(err)}`;
+    }
+  };
+  if (rules !== undefined && rules !== null) {
+    if (!Array.isArray(rules)) return 'rules must be an array';
+    if (rules.length > MAX_HOLD_RULES) return `Too many rules (${rules.length}; the limit is ${MAX_HOLD_RULES})`;
+    for (let i = 0; i < rules.length; i++) {
+      const r = rules[i];
+      if (!r || typeof r !== 'object') return `rules[${i}] must be an object`;
+      const problem = check(`rules[${i}].hostname`, (r as any).hostname) ?? check(`rules[${i}].path`, (r as any).path);
+      if (problem) return problem;
+    }
+  }
+  return check('matchHostname', matchHostname) ?? check('matchPath', matchPath);
+}
 
 type BroadcastFn = (msg: any) => void;
 type SyncHoldConfigFn = (config: InterceptArmedConfig) => void;
@@ -118,6 +151,11 @@ export function registerInterceptLiveEndpoints(
   // POST /v1/intercept/armed — set the armed config.
   registerEndpoint('POST', '/v1/intercept/armed', (req, res) => {
     const { enabled, rules, matchHostname, matchPath, matchMethod, phases } = req.body || {};
+    const problem = armedGlobProblem(rules, matchHostname, matchPath);
+    if (problem) {
+      res.status(400).json({ success: false, error: problem });
+      return;
+    }
     const config = setArmed({ enabled, rules, matchHostname, matchPath, matchMethod, phases });
 
     // Persist to the addon-visible file so the mitmproxy bridge picks it up.

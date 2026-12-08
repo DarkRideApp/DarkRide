@@ -11,6 +11,7 @@ import type { RouteToolSpec } from '../dispatch';
 export { SPEC_MAX_DEPTH, SPEC_MAX_PROPERTIES, looksLikeToken, sanitiseSpecField } from '../../captured-sample-masking';
 import { MASKED_VALUE } from '../../secret-masking';
 import { SPEC_MAX_DEPTH, SPEC_MAX_PROPERTIES, sanitiseSpecField, type SpecField } from '../../captured-sample-masking';
+import { MAX_CALLER_REGEX_LENGTH } from '../../caller-regex';
 
 // ── input checks the routes do not make ─────────────────────────────────────
 
@@ -34,7 +35,9 @@ const ENDPOINT_ID_FROM =
 const PATTERN_RULES =
   'Patterns are matched against the endpoint HOSTNAME only, never the path. `exact` matches the whole hostname; ' +
   '`wildcard` turns `*` into "anything" and is anchored (so `*.example.com` matches `api.example.com` but NOT the ' +
-  'bare `example.com`; add that separately); `regex` is a JavaScript regex and is NOT anchored unless you add ^ and $.';
+  'bare `example.com`; add that separately); `regex` is an RE2 regex (no lookaround or ' +
+  `backreferences, at most ${MAX_CALLER_REGEX_LENGTH} characters, no large counted repeats such as {0,100} or ` +
+  'repeats of repeats) and is NOT anchored unless you add ^ and $.';
 
 export const CATALOGUE_TOOLS: readonly RouteToolSpec[] = [
   {

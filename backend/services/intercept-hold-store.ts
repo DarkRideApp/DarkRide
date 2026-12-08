@@ -13,6 +13,13 @@
  */
 
 import type { HeldFlow, InterceptArmedConfig, InterceptMatchRule } from '../../shared/types/websocket';
+import { cachedGlob } from './caller-regex';
+import { createLoggers } from '../logs';
+
+const { log } = createLoggers('intercept-hold');
+
+/** Most hold rules one armed config may carry (checked by POST /v1/intercept/armed). */
+export const MAX_HOLD_RULES = 50;
 
 export type Phase = 'request' | 'response';
 
@@ -176,10 +183,10 @@ function normalizeRules(rules: InterceptArmedConfig['rules']): InterceptMatchRul
 /** Does a single flow satisfy one rule (all set fields must match)? */
 function ruleMatches(rule: InterceptMatchRule, hostname: string, pathname: string, method: string): boolean {
   if (rule.hostname) {
-    if (!hostname || !globToRegExp(rule.hostname).test(hostname)) return false;
+    if (!hostname || !globMatches(rule.hostname, hostname)) return false;
   }
   if (rule.path) {
-    if (!pathname || !globToRegExp(rule.path).test(pathname)) return false;
+    if (!pathname || !globMatches(rule.path, pathname)) return false;
   }
   if (rule.method) {
     if ((method || '').toUpperCase() !== rule.method.toUpperCase()) return false;
@@ -187,10 +194,11 @@ function ruleMatches(rule: InterceptMatchRule, hostname: string, pathname: strin
   return true;
 }
 
-/** Convert a simple glob (`*` wildcard) to a full-match regex. */
-function globToRegExp(glob: string): RegExp {
-  const escaped = glob.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*');
-  return new RegExp(`^${escaped}$`);
+/** Does a simple glob (`*` wildcard) match the whole value? Runs on RE2, so matching is linear time. */
+function globMatches(glob: string, value: string): boolean {
+  // POST /v1/intercept/armed refuses a bad glob, so this only fires for state that
+  // predates a tightened limit; it is logged once, and the rule never matches.
+  return cachedGlob(glob, (g, reason) => log(`Hold rule glob ${JSON.stringify(g)} is inactive: ${reason}`))?.test(value) ?? false;
 }
 
 /**
@@ -222,10 +230,10 @@ export function holdMatches(flow: HeldFlow, phase: Phase): boolean {
   }
 
   if (armed.matchHostname) {
-    if (!hostname || !globToRegExp(armed.matchHostname).test(hostname)) return false;
+    if (!hostname || !globMatches(armed.matchHostname, hostname)) return false;
   }
   if (armed.matchPath) {
-    if (!pathname || !globToRegExp(armed.matchPath).test(pathname)) return false;
+    if (!pathname || !globMatches(armed.matchPath, pathname)) return false;
   }
   if (armed.matchMethod) {
     if ((flow.method || '').toUpperCase() !== armed.matchMethod.toUpperCase()) return false;

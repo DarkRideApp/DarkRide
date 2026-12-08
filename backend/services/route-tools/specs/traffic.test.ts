@@ -9,6 +9,7 @@ import { registerTrafficEndpoints, resetFilterRules } from '../../../api/traffic
 import { SavedTrafficStore } from '../../saved-traffic-store';
 import { createTestDb } from '../../../test-utils/create-test-db';
 import { MASKED_VALUE } from '../../secret-masking';
+import { searchLimits } from '../../search-budget';
 import type { ToolCaller } from '../../ai-tools';
 import { runRouteTool, type RouteToolSpec } from '../dispatch';
 import {
@@ -265,6 +266,54 @@ describe('traffic route tools: saved traffic', () => {
       await expect(runRouteTool(tool('get_latest_saved_traffic'), { url: 'example.org' }, READ)).rejects.toThrow(/404/);
     });
   });
+
+  describe('when a URL search runs out of time', () => {
+    const saved = { ...searchLimits };
+    afterEach(() => Object.assign(searchLimits, saved));
+
+    // Slow on long runs of x and matches none of them: the budget runs out with no match.
+    const SLOW = '[xy]{50}[^xy]$';
+    function seedSlow(n: number): void {
+      for (let i = 0; i < n; i++) seedSaved(db, { url: `https://api.example.com/${'x'.repeat(3000)}?n=${i}`, savedAt: new Date(1_700_000_000_000 + i) });
+    }
+
+    it('list_saved_traffic passes truncated, totalIsLowerBound and the reason through, not a 404', async () => {
+      searchLimits.timeBudgetMs = 50;
+      seedSlow(300);
+      const out = (await runRouteTool(tool('list_saved_traffic'), { url: SLOW }, READ)) as any;
+      expect(out.items).toEqual([]);
+      expect(out.truncated).toBe(true);
+      expect(out.totalIsLowerBound).toBe(true);
+      expect(out.truncatedReason).toMatch(/stopped after 50 ms/);
+    }, 60_000);
+
+    it('get_latest_saved_traffic returns entry: null flagged truncated, not a 404', async () => {
+      searchLimits.timeBudgetMs = 50;
+      seedSlow(300);
+      const out = (await runRouteTool(tool('get_latest_saved_traffic'), { url: SLOW }, READ)) as any;
+      expect(out.entry).toBeNull();
+      expect(out.truncated).toBe(true);
+      expect(out.truncatedReason).toMatch(/stopped after 50 ms/);
+    }, 60_000);
+
+    it('both pass clippedInputs through', async () => {
+      seedSaved(db, { url: `https://api.example.com/${'a'.repeat(5000)}END` });
+      seedSaved(db, { url: 'https://api.example.com/short/END' });
+      const list = (await runRouteTool(tool('list_saved_traffic'), { url: 'END$' }, READ)) as any;
+      expect(list.items).toHaveLength(1);
+      expect(list.clippedInputs).toBe(1);
+      expect(list.truncated).toBeUndefined();
+      const latest = (await runRouteTool(tool('get_latest_saved_traffic'), { url: 'END$' }, READ)) as any;
+      expect(latest.url).toBe('https://api.example.com/short/END');
+    });
+
+    it('a real no-match is still a 404', async () => {
+      seedSlow(3);
+      await expect(runRouteTool(tool('list_saved_traffic'), { url: 'nothing-like-this' }, READ)).rejects.toThrow(/404/);
+      await expect(runRouteTool(tool('get_latest_saved_traffic'), { url: 'nothing-like-this' }, READ)).rejects.toThrow(/404/);
+    });
+  });
+
 
   describe('delete_saved_traffic', () => {
     it('deletes the saved entry by its saved id', async () => {
