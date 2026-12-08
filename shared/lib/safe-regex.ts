@@ -24,9 +24,9 @@ export const MAX_CALLER_REGEX_LENGTH = 1000;
 
 /**
  * Largest compiled RE2 program accepted, in instructions. Everyday patterns are
- * far below it: `^api\d+\.example\.com$` is 21, a UUID pattern 38, `\w{1,255}`
- * 511, and the largest single repeat RE2 allows, `.{0,1000}`, is 2002. At this
- * size one match over a 300-character URL takes about 2 ms on re2js.
+ * far below it: `^api\d+\.example\.com$` is 21 and a UUID pattern 38. The
+ * cost per input character is bounded separately by MAX_CALLER_REGEX_WIDTH;
+ * this cap bounds compile time and memory (long literal runs, repeated literals).
  */
 export const MAX_CALLER_REGEX_PROGRAM_SIZE = 2500;
 
@@ -49,6 +49,11 @@ export interface CallerRegexOptions {
   dotAll?: boolean;
   /** Length cap for a pattern built from a shorter caller value (escaped exact or glob patterns). */
   maxLength?: number;
+  /**
+   * Width cap (see MAX_CALLER_REGEX_WIDTH). Only for patterns built here whose
+   * real cost the estimate overstates, such as an anchored escaped literal.
+   */
+  maxWidth?: number;
 }
 
 const RE2_LIMITS =
@@ -57,7 +62,8 @@ const RE2_LIMITS =
 
 /**
  * Rewrite the JavaScript escapes `\uXXXX` and `\u{X…}` to RE2's `\x{…}`. A `\u`
- * whose backslash is itself escaped (`\\u0041`, a literal backslash then `u`) is left alone.
+ * whose backslash is itself escaped (`\\u0041`, a literal backslash then `u`) is
+ * left alone, and so is everything inside a `\Q…\E` literal run.
  */
 export function translateUnicodeEscapes(pattern: string): string {
   let out = '';
@@ -65,6 +71,13 @@ export function translateUnicodeEscapes(pattern: string): string {
     const ch = pattern[i];
     if (ch !== '\\') { out += ch; continue; }
     const next = pattern[i + 1];
+    if (next === 'Q') {
+      const end = pattern.indexOf('\\E', i + 2);
+      const stop = end === -1 ? pattern.length : end + 2;
+      out += pattern.slice(i, stop);
+      i = stop - 1;
+      continue;
+    }
     if (next === 'u') {
       const rest = pattern.slice(i + 2);
       const four = /^[0-9a-fA-F]{4}/.exec(rest);
@@ -81,15 +94,101 @@ export function translateUnicodeEscapes(pattern: string): string {
 }
 
 /**
- * A lower-bound estimate of the compiled program size, without compiling: one
- * per atom, groups summed, counted repeats multiplied. It never over-counts much
- * (a class or a flag group is one), so refusing on it never refuses a pattern
- * the real check would accept, and it catches repeat bombs before the slow compile.
+ * Turn every capturing group, named or not, into a non-capturing one. Only
+ * whether a pattern matches is ever used, and on re2js each capture costs work
+ * for every live thread on every character (`(.?){64}` is three times slower
+ * than `(?:.?){64}`). Escapes, classes and `\Q…\E` runs are copied unchanged.
  */
-export function estimateProgramSize(pattern: string): number {
-  const stack: number[] = [0];
-  let last = 0; // cost of the most recent atom or group, for a following repeat
-  const add = (cost: number) => { stack[stack.length - 1] += cost; last = cost; };
+export function dropCaptureGroups(pattern: string): string {
+  let out = '';
+  for (let i = 0; i < pattern.length; i++) {
+    const ch = pattern[i];
+    if (ch === '\\') {
+      if (pattern[i + 1] === 'Q') {
+        const end = pattern.indexOf('\\E', i + 2);
+        const stop = end === -1 ? pattern.length : end + 2;
+        out += pattern.slice(i, stop);
+        i = stop - 1;
+      } else {
+        out += ch + (pattern[i + 1] ?? '');
+        i++;
+      }
+      continue;
+    }
+    if (ch === '[') {
+      let j = i + 1;
+      if (pattern[j] === '^') j++;
+      if (pattern[j] === ']') j++;
+      while (j < pattern.length && pattern[j] !== ']') {
+        if (pattern[j] === '\\') j += 2;
+        else if (pattern[j] === '[' && pattern[j + 1] === ':') {
+          const close = pattern.indexOf(':]', j + 2);
+          j = close === -1 ? j + 1 : close + 2;
+        } else j++;
+      }
+      out += pattern.slice(i, j + 1);
+      i = j;
+      continue;
+    }
+    if (ch === '(') {
+      if (pattern[i + 1] !== '?') { out += '(?:'; continue; }
+      const named = /^\(\?P?<[A-Za-z_][A-Za-z0-9_]*>/.exec(pattern.slice(i, i + 40));
+      if (named) { out += '(?:'; i += named[0].length - 1; continue; }
+    }
+    out += ch;
+  }
+  return out;
+}
+
+/** Width units a `*` or `+` multiplies what it repeats by. */
+const UNBOUNDED_REPEAT_WEIGHT = 4;
+/** Width units an optional position (`?`, or the optional part of `{n,m}`) costs. */
+const OPTIONAL_REPEAT_WEIGHT = 2;
+
+/**
+ * Most match "width" a pattern may have. RE2 keeps one thread per live match
+ * position and advances every thread on every input character, so width bounds
+ * the cost per character. One character-matching atom (a literal, `.`, a class,
+ * `\d`) is one unit; a counted repeat multiplies it (`\d{50}` is 50), an
+ * optional position costs 2 (`.{0,50}` is 100), and `*` or `+` multiplies by 4
+ * (`(?:a*){600}` is 2400). Measured on re2js, a width of 112 costs at most about
+ * 5 µs per character, worst case, on a 4000-character input.
+ */
+export const MAX_CALLER_REGEX_WIDTH = 112;
+
+export interface PatternEstimate {
+  /** Lower-bound estimate of the compiled program size, in instructions. */
+  size: number;
+  /** Estimated match width; see MAX_CALLER_REGEX_WIDTH. */
+  width: number;
+}
+
+const ASSERTION_ESCAPES = new Set(['b', 'B', 'A', 'z', 'Z']);
+
+/**
+ * Estimate a pattern's program size and width without compiling it, so repeat
+ * bombs are refused before the slow compile. Group syntax (`?:`, `?P<name>`,
+ * `?<name>`, flag groups) is not counted as atoms.
+ */
+export function estimatePattern(pattern: string): PatternEstimate {
+  interface Frame { size: number; width: number; lastSize: number; lastWidth: number }
+  const newFrame = (): Frame => ({ size: 0, width: 0, lastSize: 0, lastWidth: 0 });
+  const stack: Frame[] = [newFrame()];
+  const top = () => stack[stack.length - 1];
+  let quantified = false; // the previous token was a quantifier (so a following ? is lazy)
+  const atom = (size: number, width: number) => {
+    const f = top();
+    f.size += size; f.width += width; f.lastSize = size; f.lastWidth = width;
+    quantified = false;
+  };
+  const repeat = (sizeFactor: number, widthFactor: number) => {
+    const f = top();
+    const size = f.lastSize * sizeFactor;
+    const width = Math.max(f.lastWidth, 1) * widthFactor;
+    f.size += size - f.lastSize; f.width += width - f.lastWidth;
+    f.lastSize = size; f.lastWidth = width;
+    quantified = true;
+  };
   let i = 0;
   while (i < pattern.length) {
     const ch = pattern[i];
@@ -98,9 +197,12 @@ export function estimateProgramSize(pattern: string): number {
       if (next === 'Q') {
         const end = pattern.indexOf('\\E', i + 2);
         const lit = end === -1 ? pattern.length - (i + 2) : end - (i + 2);
-        stack[stack.length - 1] += lit;
-        last = lit > 0 ? 1 : 0;
         i = end === -1 ? pattern.length : end + 2;
+        if (lit > 0) {
+          // A following repeat applies to the last character only, as in RE2.
+          top().size += lit - 1; top().width += lit - 1;
+          atom(1, 1);
+        }
         continue;
       }
       if ((next === 'p' || next === 'P' || next === 'x') && pattern[i + 2] === '{') {
@@ -109,7 +211,8 @@ export function estimateProgramSize(pattern: string): number {
       } else {
         i += 2;
       }
-      add(1);
+      const assertion = ASSERTION_ESCAPES.has(next);
+      atom(1, assertion ? 0 : 1);
       continue;
     }
     if (ch === '[') {
@@ -124,13 +227,35 @@ export function estimateProgramSize(pattern: string): number {
         } else j++;
       }
       i = j + 1;
-      add(1);
+      atom(1, 1);
       continue;
     }
-    if (ch === '(') { stack.push(0); i++; continue; }
+    if (ch === '(') {
+      if (pattern[i + 1] === '?') {
+        const rest = pattern.slice(i + 2);
+        const named = /^P?<([A-Za-z_][A-Za-z0-9_]*)>/.exec(rest);
+        const flags = /^[A-Za-z-]*([:)])/.exec(rest);
+        if (named) {
+          i += 2 + named[0].length;
+        } else if (flags && flags[1] === ')') {
+          // (?i) and the like: a flag change, not a group or an atom.
+          i += 2 + flags[0].length;
+          continue;
+        } else if (flags) {
+          i += 2 + flags[0].length; // (?:  or (?i:
+        } else {
+          i += 2;
+        }
+      } else {
+        i++;
+      }
+      stack.push(newFrame());
+      quantified = false;
+      continue;
+    }
     if (ch === ')') {
-      const inner = stack.length > 1 ? stack.pop()! : 0;
-      add(Math.max(inner, 1));
+      const inner = stack.length > 1 ? stack.pop()! : newFrame();
+      atom(Math.max(inner.size, 1), inner.width);
       i++;
       continue;
     }
@@ -138,26 +263,54 @@ export function estimateProgramSize(pattern: string): number {
       const m = /^\{(\d+)(,(\d*))?\}/.exec(pattern.slice(i));
       if (m) {
         const min = Number(m[1]);
-        const max = m[2] === undefined ? min : m[3] === '' ? min + 1 : Number(m[3]);
-        // Replace the repeated atom's cost with its expanded cost.
-        const expanded = last * Math.max(max, 1);
-        stack[stack.length - 1] += expanded - last;
-        last = expanded;
+        const open = m[2] !== undefined && m[3] === '';
+        const max = m[2] === undefined ? min : open ? min + 1 : Number(m[3]);
+        const widthFactor = open ? min + UNBOUNDED_REPEAT_WEIGHT : min + OPTIONAL_REPEAT_WEIGHT * (max - min);
+        repeat(Math.max(max, 1), Math.max(widthFactor, 1));
         i += m[0].length;
         continue;
       }
     }
-    if (ch === '*' || ch === '+' || ch === '?' || ch === '|') { i++; continue; }
-    add(1);
+    if (ch === '*' || ch === '+') {
+      if (!quantified) repeat(1, UNBOUNDED_REPEAT_WEIGHT);
+      i++;
+      continue;
+    }
+    if (ch === '?') {
+      if (!quantified) repeat(1, OPTIONAL_REPEAT_WEIGHT);
+      else quantified = false; // lazy marker on the previous quantifier
+      i++;
+      continue;
+    }
+    if (ch === '|' ) { quantified = false; i++; continue; }
+    if (ch === '^' || ch === '$') { atom(1, 0); i++; continue; }
+    atom(1, 1);
     i++;
   }
-  return stack.reduce((a, b) => a + b, 0);
+  while (stack.length > 1) {
+    const inner = stack.pop()!;
+    atom(Math.max(inner.size, 1), inner.width);
+  }
+  return { size: stack[0].size, width: stack[0].width };
+}
+
+/** Lower-bound estimate of the compiled program size (see estimatePattern). */
+export function estimateProgramSize(pattern: string): number {
+  return estimatePattern(pattern).size;
 }
 
 function tooBig(size: number): CallerRegexError {
   return new CallerRegexError(
     `Regex pattern is too complex (it expands to about ${size} instructions; the limit is ` +
-    `${MAX_CALLER_REGEX_PROGRAM_SIZE}). Use smaller counted repeats such as {1,100}, or + and *.`,
+    `${MAX_CALLER_REGEX_PROGRAM_SIZE}). Use smaller counted repeats such as {1,30}, or + and *.`,
+  );
+}
+
+function tooWide(width: number): CallerRegexError {
+  return new CallerRegexError(
+    `Regex pattern is too costly to match (its width is about ${width}; the limit is ${MAX_CALLER_REGEX_WIDTH}). ` +
+    'Large counted repeats such as {0,100}, a repeat of a repeat such as (a*)* or (.{0,30}){30}, ' +
+    'and long runs of literals or classes all add width. Use + or * instead of large counted repeats.',
   );
 }
 
@@ -176,8 +329,9 @@ export function compileCallerRegex(pattern: string, opts: CallerRegexOptions = {
     );
   }
   const translated = translateUnicodeEscapes(pattern);
-  const estimate = estimateProgramSize(translated);
-  if (estimate > MAX_CALLER_REGEX_PROGRAM_SIZE) throw tooBig(estimate);
+  const estimate = estimatePattern(translated);
+  if (estimate.size > MAX_CALLER_REGEX_PROGRAM_SIZE) throw tooBig(estimate.size);
+  if (estimate.width > (opts.maxWidth ?? MAX_CALLER_REGEX_WIDTH)) throw tooWide(estimate.width);
 
   let flags = 0;
   if (opts.ignoreCase) flags |= RE2JS.CASE_INSENSITIVE;
@@ -185,7 +339,7 @@ export function compileCallerRegex(pattern: string, opts: CallerRegexOptions = {
   if (opts.dotAll) flags |= RE2JS.DOTALL;
   let re: RE2JS;
   try {
-    re = RE2JS.compile(translated, flags);
+    re = RE2JS.compile(dropCaptureGroups(translated), flags);
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);
     throw new CallerRegexError(`Invalid regex pattern: ${detail}. ${RE2_LIMITS}`);
@@ -267,13 +421,38 @@ export function compileGlob(glob: string): CallerRegex {
   if (/[[\]]/.test(glob)) {
     throw new CallerRegexError('Glob character sets ([...]) are not supported; use * for any run of characters or ? for one.');
   }
+  // A run of * means the same as one * to fnmatch, and each extra one would add width.
+  const collapsed = glob.replace(/\*{2,}/g, '*');
+  const width = globWidth(collapsed);
+  if (width > MAX_CALLER_REGEX_WIDTH) {
+    throw new CallerRegexError(
+      `Glob is too costly to match (its width is about ${width}; the limit is ${MAX_CALLER_REGEX_WIDTH}). ` +
+      'Each * adds 4 and each character after the first * adds 1; use fewer * or a shorter glob.',
+    );
+  }
   let body = '';
-  for (const ch of glob) {
+  for (const ch of collapsed) {
     body += ch === '*' ? '.*' : ch === '?' ? '.' : escapeRegexLiteral(ch);
   }
-  // dotAll: fnmatch's * and ? match a newline too.
-  const compiled = compileCallerRegex(`^${body}$`, { dotAll: true, maxLength: Infinity });
+  // dotAll: fnmatch's * and ? match a newline too. The width was checked above
+  // on the glob itself: the regex estimate would also count the anchored text
+  // before the first *, which costs nothing per character.
+  const compiled = compileCallerRegex(`^${body}$`, { dotAll: true, maxLength: Infinity, maxWidth: Infinity });
   return { source: glob, test: compiled.test };
+}
+
+/**
+ * Match width of a glob (see MAX_CALLER_REGEX_WIDTH). The glob is anchored, so
+ * text before the first * is matched by a single thread and is free; after it,
+ * each * is 4 and every other character 1. A run of * counts once.
+ */
+export function globWidth(glob: string): number {
+  glob = glob.replace(/\*{2,}/g, '*');
+  const first = glob.indexOf('*');
+  if (first === -1) return 0;
+  let width = 0;
+  for (const ch of glob.slice(first)) width += ch === '*' ? UNBOUNDED_REPEAT_WEIGHT : 1;
+  return width;
 }
 
 const globCache = new Map<string, CallerRegex | null>();

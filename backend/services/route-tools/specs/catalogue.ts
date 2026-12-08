@@ -36,7 +36,8 @@ const PATTERN_RULES =
   'Patterns are matched against the endpoint HOSTNAME only, never the path. `exact` matches the whole hostname; ' +
   '`wildcard` turns `*` into "anything" and is anchored (so `*.example.com` matches `api.example.com` but NOT the ' +
   'bare `example.com`; add that separately); `regex` is an RE2 regex (no lookaround or ' +
-  `backreferences, at most ${MAX_CALLER_REGEX_LENGTH} characters) and is NOT anchored unless you add ^ and $.`;
+  `backreferences, at most ${MAX_CALLER_REGEX_LENGTH} characters, no large counted repeats such as {0,100} or ` +
+  'repeats of repeats) and is NOT anchored unless you add ^ and $.';
 
 export const CATALOGUE_TOOLS: readonly RouteToolSpec[] = [
   {

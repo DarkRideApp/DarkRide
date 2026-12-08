@@ -48,7 +48,7 @@ Every proxy route needs `core.proxies:manage`. Each route that returns a proxy (
 | POST | /v1/traffic/ws-end | Close WebSocket connection |
 | GET | /v1/traffic/ws-messages/:trafficId | List WebSocket frames for a connection, oldest first (`limit` 1-1000, default 50; `offset`; `direction`) |
 
-`GET /v1/traffic/list` query parameters. All filters run in SQL and combine with AND; `total` counts every matching row.
+`GET /v1/traffic/list` query parameters. Filters combine with AND. All run in SQL, and `total` counts every matching row, except the regex filters `hostname` (when it is a regex), `path` and `urlFilter`: those are matched in JavaScript under a time budget (see **Regex patterns you supply**).
 
 | Param | Meaning |
 |-------|---------|
@@ -56,7 +56,8 @@ Every proxy route needs `core.proxies:manage`. Each route that returns a proxy (
 | `deviceId`, `sessionId` | Scope to one device or capture session |
 | `sortBy`, `sortDir` | `capturedAt` (default), `requestMethod`, `requestUrl`, `responseStatus`, `durationMs`, `bodySize`; `asc` / `desc` |
 | `search` | Substring over URL, bodies and headers |
-| `hostname`, `path` | Host substring or RE2 regex; path RE2 regex (tree navigator). A regex RE2 cannot compile gets a 400 |
+| `hostname`, `path` | Host substring or RE2 regex; path RE2 regex. A regex RE2 cannot compile gets a 400 |
+| `hostExact`, `pathExact` | Exact host (`(unknown)` for rows with none) and exact path, query string ignored, as `GET /v1/traffic/tree` groups them. Plain SQL: the tree navigator sends these |
 | `methodInclude`, `methodExclude` | Comma list of `GET POST PUT DELETE GQL PROTO CONNECT OPTIONS WS DNS TLS_FAIL`. GET/POST exclude GraphQL and protobuf; `TLS_FAIL` is a CONNECT with status 0 |
 | `statusCodes` | Comma list of exact codes. Takes priority over `statusGroups` |
 | `statusGroups` | Comma list of `1xx`..`5xx` |
@@ -71,12 +72,13 @@ Classification comes from `shared/lib/traffic-classify.ts`, the same code the Tr
 
 Every regex you pass to DarkRide runs on [RE2](https://github.com/google/re2/wiki/Syntax), which matches in time linear in the input, so no pattern can stall the server. Limits:
 
-- At most 1000 characters, and at most 2500 instructions once compiled. Counted repeats expand into copies, so `x.{999}` repeated many times is refused as too complex even though it is short; everyday patterns compile to well under 600. Use `+`, `*` or smaller counts such as `{1,100}`.
+- At most 1000 characters, and at most 2500 instructions once compiled. Counted repeats expand into copies, so `x.{999}` repeated many times is refused as too complex even though it is short; everyday patterns compile to well under 600.
+- A width of at most 112, which keeps every accepted pattern near 5 µs per input character. RE2 tracks every place a match could still be in progress, so the cost per character grows with the pattern: each character-matching atom (a literal, `.`, a class, `\d`) adds 1, a counted repeat multiplies (`\d{50}` is 50), an optional position costs 2 (`.{0,50}` is 100), and `*` or `+` multiplies by 4. So `.{0,1000}`, `\w{1,255}`, a repeat of a repeat such as `(?:a*){600}` or `(?:.{0,30}){30}`, and a literal regex over about 110 characters are refused; use `+` or `*` in place of large counted repeats. Group syntax (`(?:`, `(?P<name>`, `(?<name>`, `(?i)`) adds nothing. A glob's width counts 4 per `*` and 1 per character after the first `*`; a run of `*` counts once.
 - RE2 does not support lookahead (`(?=`, `(?!`), lookbehind (`(?<=`, `(?<!`), backreferences (`\1`), `\cX`, `[^]` (use `[\s\S]`) or `\Z` (use `$` or `\z`). JavaScript's `\uXXXX` and `\u{X}` are accepted: they are rewritten to RE2's `\x{XXXX}`.
 
 These apply to:
 
-- `GET /v1/traffic/list` `hostname` and `path`, `GET /v1/traffic/search` `url`, and the `hostname` and `path` of `POST /v1/traffic/rules`;
+- `GET /v1/traffic/list` `hostname`, `path` and `urlFilter`, `GET /v1/traffic/search` `url`, the saved-traffic `url` filter, and the `hostname` and `path` of `POST /v1/traffic/rules`;
 - `regex` patterns of `POST /v1/api-catalogue/groups/:id/patterns` (MCP `add_api_group_pattern`). `exact` and `wildcard` patterns run on RE2 too; the length limit counts the pattern as written, and a `wildcard` is a glob (see below);
 - `GET /v1/apps/analysis/:versionId/search` and `.../assets/search` with `regex=true`, and the `search_apk_code` tool with `useRegex`;
 - in automations, the `*Matches` fields of a UI selector and a RegExp passed as a traffic hook filter (the `i`, `m` and `s` flags are kept; `y` is refused);
@@ -84,9 +86,9 @@ These apply to:
 
 Globs (hold rules and catalogue wildcards) mean what Python's `fnmatch` means, which the capture addon uses for the same rules: `*` is any run of characters, `?` is exactly one character, and everything else is literal. Character sets (`[abc]`, `[!a]`) are refused with a 400.
 
-A pattern that is too long, too complex or that RE2 cannot compile is refused with a 400 (or a tool or script error) whose message names the problem; it is not run on another engine. The `urlFilter` deep filter and the saved-traffic URL filter apply the same limits but keep their substring fallback: a pattern they cannot use matches as plain text. A catalogue pattern already stored that no longer compiles is skipped at startup and in apply-patterns with a log line, and the other patterns still apply; delete and re-add it in a form RE2 accepts.
+A pattern that is too long, too complex, too wide or that RE2 cannot compile is refused with a 400 (or a tool or script error) whose message names the problem; it is not run on another engine. The `urlFilter` deep filter and the saved-traffic URL filter apply the same limits but keep their substring fallback: a pattern they cannot use matches as plain text. A catalogue pattern already stored that no longer compiles, including one over the width limit, is skipped at startup and in apply-patterns with a log line, and the other patterns still apply; delete and re-add it in a form RE2 accepts. A hold rule glob over the limit never matches. An `exact` catalogue pattern has no width limit: anchored at both ends, a literal costs the same however long it is.
 
-When `GET /v1/traffic/list` has to match `hostname` or `path` as a regex and runs out of its 2-second budget, it returns the newest matches found so far with `truncated: true`, a `truncatedReason` and `totalIsLowerBound: true` (more rows may match than `total` says); the Traffic page shows a "partial results" note. The APK code and assets searches and `search_apk_code` stop after 2 seconds and return what they found with `truncated: true` and a `truncatedReason`; narrow the search with a source or path filter. In regex mode they skip lines longer than 4000 characters (minified code, embedded data) and report how many in `skippedLongLines`; a plain-text search still reads those lines.
+Every search that runs a regex over many values has a 2-second budget and lets other requests run while it works. When `GET /v1/traffic/list` matches `hostname`, `path` or `urlFilter` it reads the URL columns only (bodies are loaded for the returned page alone); if it runs out of time it returns the newest matches found so far with `truncated: true`, a `truncatedReason` and `totalIsLowerBound: true` (more rows may match than `total` says), and the Traffic page shows a "partial results" note and disables Next. How far a truncated scan gets depends on timing, so paging over a truncated list is approximate: the same `offset` can return different rows from one call to the next. Narrow the filter to get an exact, stable list. The saved-traffic URL search does the same and flags its answer the same way. `GET /v1/traffic/search` that runs out of time before it matches anything returns a 404 with `truncated: true`, since a match may exist. Each URL, host or path is matched on its first 4000 characters; when any value was longer, the answer carries `clippedInputs`, the number matched on their start only. The APK code and assets searches and `search_apk_code` stop after 2 seconds and return what they found with `truncated: true` and a `truncatedReason`; narrow the search with a source or path filter. In regex mode they skip lines longer than 4000 characters (minified code, embedded data) and report how many in `skippedLongLines`; a plain-text search still reads those lines.
 
 ### Saved Traffic
 

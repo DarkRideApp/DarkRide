@@ -56,6 +56,26 @@ function seedTraffic(db: BetterSQLite3Database<typeof schema>, url: string, stat
   }).run();
 }
 
+/** Insert many rows fast: one transaction, 200 per statement. */
+function seedMany(db: BetterSQLite3Database<typeof schema>, n: number, url: (i: number) => string, extra: Record<string, unknown> = {}) {
+  const base = Date.now() - 10_000_000;
+  const rows = Array.from({ length: n }, (_, i) => {
+    const u = url(i);
+    return { requestMethod: 'GET', requestUrl: u, hostname: new URL(u).hostname, responseStatus: 200, capturedAt: new Date(base + i * 1000), ...extra };
+  });
+  for (let i = 0; i < rows.length; i += 200) db.insert(capturedTraffic).values(rows.slice(i, i + 200) as any).run();
+}
+
+/** SQL text of every statement prepared while `fn` runs. */
+async function preparedSql(db: BetterSQLite3Database<typeof schema>, fn: () => Promise<unknown>): Promise<string[]> {
+  const client = (db as any).$client;
+  const spy = vi.spyOn(client, 'prepare');
+  try { await fn(); return spy.mock.calls.map(([q]) => String(q).toLowerCase()); } finally { spy.mockRestore(); }
+}
+
+// Accepted by the width cap; never matches the paths below; about 1 ms per 300 characters.
+const SLOW = '[xy]{50}[^xy]$';
+
 describe('caller regexes on traffic and catalogue routes run on RE2', () => {
   let db: BetterSQLite3Database<typeof schema>;
   let app: express.Express;
@@ -226,13 +246,13 @@ describe('caller regexes on traffic and catalogue routes run on RE2', () => {
         }));
         for (let i = 0; i < rows.length; i += 200) db.insert(capturedTraffic).values(rows.slice(i, i + 200)).run();
 
-        const { result, ms } = await timed(() => request(app).get('/v1/traffic/list').query({ path: 'x.{999}', limit: 5 }));
+        const { result, ms } = await timed(() => request(app).get('/v1/traffic/list').query({ path: '.{0,50}x$', limit: 5 }));
         expect(ms).toBeLessThan(1000);
         expect(result.status).toBe(200);
         const data = result.body.data;
         expect(data.truncated).toBe(true);
         expect(data.totalIsLowerBound).toBe(true);
-        expect(data.truncatedReason).toMatch(/Narrow the hostname or path filter/);
+        expect(data.truncatedReason).toMatch(/Narrow the hostname, path or URL filter/);
         expect(data.total).toBeGreaterThan(0);
         expect(data.total).toBeLessThan(2000);
         // Newest first: the scan starts from the most recent capture, and the default sort shows it first.
@@ -244,6 +264,102 @@ describe('caller regexes on traffic and catalogue routes run on RE2', () => {
         const res = await request(app).get('/v1/traffic/list').query({ path: '^/v1/' });
         expect(res.body.data.truncated).toBeUndefined();
         expect(res.body.data.total).toBe(1);
+      });
+    });
+
+    describe('urlFilter', () => {
+      const saved = { ...searchLimits };
+      afterEach(() => Object.assign(searchLimits, saved));
+
+      it('runs in JavaScript under the time budget, never as a SQLite function', async () => {
+        searchLimits.timeBudgetMs = 100;
+        seedMany(db, 2000, (i) => `https://api.example.com/${'x'.repeat(1000)}?n=${i}`);
+        let res: any;
+        const statements = await preparedSql(db, async () => {
+          const t = await timed(() => request(app).get('/v1/traffic/list').query({ urlFilter: SLOW, limit: 5 }));
+          res = t.result;
+          expect(t.ms).toBeLessThan(1000);
+        });
+        expect(res.status).toBe(200);
+        expect(res.body.data.truncated).toBe(true);
+        expect(res.body.data.totalIsLowerBound).toBe(true);
+        expect(statements.some((q) => q.includes('darkride_url_match'))).toBe(false);
+      }, TIMEOUT);
+
+      it('still filters by URL, case-insensitively, with an exact total', async () => {
+        seedTraffic(db, 'https://api.example.com/v1/users/9');
+        seedTraffic(db, 'https://cdn.example.com/img.png');
+        const res = await request(app).get('/v1/traffic/list').query({ urlFilter: 'API\\.EXAMPLE' });
+        expect(res.status).toBe(200);
+        expect(res.body.data.total).toBe(1);
+        expect(res.body.data.truncated).toBeUndefined();
+        expect(res.body.data.items[0].requestUrl).toBe('https://api.example.com/v1/users/9');
+      });
+    });
+
+    it('the regex fallback never reads bodies for the whole table, only for the page', async () => {
+      seedMany(db, 30, (i) => `https://api.example.com/v1/users/${i}`, { responseBody: 'B'.repeat(1000), requestBody: 'R' });
+      let res: any;
+      const statements = await preparedSql(db, async () => {
+        res = await request(app).get('/v1/traffic/list').query({ path: '^/v1/users/\\d+$', limit: 5 });
+      });
+      expect(res.body.data.total).toBe(30);
+      expect(res.body.data.items).toHaveLength(5);
+      expect(res.body.data.items[0].responseBody).toBe('B'.repeat(1000));
+      const reads = statements.filter((q) => q.startsWith('select') && q.includes('from "captured_traffic"'));
+      for (const q of reads) {
+        if (q.includes('"response_body"')) expect(q).toMatch(/\blimit\b/);
+      }
+    });
+
+    it('matches a very long path on its first 4000 characters and says so', async () => {
+      seedTraffic(db, `https://api.example.com/${'a'.repeat(5000)}END`);
+      seedTraffic(db, `https://api.example.com/${'a'.repeat(100)}END`);
+      const res = await request(app).get('/v1/traffic/list').query({ path: 'END$' });
+      expect(res.status).toBe(200);
+      expect(res.body.data.total).toBe(1);
+      expect(res.body.data.clippedInputs).toBe(1);
+    });
+
+    describe('hostExact and pathExact (the Traffic tree)', () => {
+      beforeEach(() => {
+        seedTraffic(db, 'https://api.example.com/c++/one?x=1');
+        seedTraffic(db, 'https://api.example.com/c++/one');
+        seedTraffic(db, 'https://api.example.com/c++/one/two');
+        seedTraffic(db, 'https://api.example.com:8443/c++/one');
+        seedTraffic(db, 'https://apiXexample.com/c++/one');
+        seedTraffic(db, 'https://cdn.example.com/c++/one');
+        seedTraffic(db, 'https://api.example.com');
+      });
+
+      it('match the host and the exact path, as the tree counts them, in SQL with a LIMIT', async () => {
+        let res: any;
+        const statements = await preparedSql(db, async () => {
+          res = await request(app).get('/v1/traffic/list').query({ hostExact: 'api.example.com', pathExact: '/c++/one', limit: 50 });
+        });
+        expect(res.status).toBe(200);
+        expect(res.body.data.items.map((r: any) => r.requestUrl).sort()).toEqual([
+          'https://api.example.com/c++/one',
+          'https://api.example.com/c++/one?x=1',
+          'https://api.example.com:8443/c++/one',
+        ]);
+        expect(res.body.data.total).toBe(3);
+        const reads = statements.filter((q) => q.startsWith('select') && q.includes('from "captured_traffic"') && !q.includes('count('));
+        expect(reads.length).toBeGreaterThan(0);
+        for (const q of reads) expect(q).toMatch(/\blimit\b/);
+      });
+
+      it('give "/" for a URL with nothing after the host', async () => {
+        const res = await request(app).get('/v1/traffic/list').query({ hostExact: 'api.example.com', pathExact: '/' });
+        expect(res.body.data.items.map((r: any) => r.requestUrl)).toEqual(['https://api.example.com']);
+      });
+
+      it('agree with the tree for every path it lists', async () => {
+        const tree = await request(app).get('/v1/traffic/tree').query({ hostname: 'api.example.com' });
+        for (const p of tree.body.data.paths as Array<{ path: string; count: number }>) {
+          const res = await request(app).get('/v1/traffic/list').query({ hostExact: 'api.example.com', pathExact: p.path });
+          expect(res.body.data.total, p.path).toBe(p.count);
+        }
       });
     });
 
@@ -284,6 +400,34 @@ describe('caller regexes on traffic and catalogue routes run on RE2', () => {
       expect(res.status).toBe(400);
       expect(res.body.error).toMatch(/Invalid URL pattern regex/);
       expect(res.body.error).toMatch(/RE2/);
+    });
+
+    describe('time budget', () => {
+      const saved = { ...searchLimits };
+      afterEach(() => Object.assign(searchLimits, saved));
+
+      it('stops at the budget, yields while it runs, and says a match may exist', async () => {
+        searchLimits.timeBudgetMs = 100;
+        seedMany(db, 500, (i) => `https://api.example.com/${'x'.repeat(3000)}?n=${i}`);
+        let last = performance.now();
+        let stall = 0;
+        const timer = setInterval(() => { const now = performance.now(); stall = Math.max(stall, now - last); last = now; }, 2);
+        let t: { result: any; ms: number };
+        try {
+          t = await timed(() => request(app).get('/v1/traffic/search').query({ url: SLOW }));
+        } finally { clearInterval(timer); }
+        expect(t.ms).toBeLessThan(1000);
+        expect(t.result.status).toBe(404);
+        expect(t.result.body.truncated).toBe(true);
+        expect(t.result.body.error).toMatch(/stopped after 100 ms/);
+        expect(stall).toBeLessThan(100);
+      }, TIMEOUT);
+
+      it('matches a URL on its first 4000 characters', async () => {
+        seedTraffic(db, `https://api.example.com/${'a'.repeat(5000)}END`);
+        const res = await request(app).get('/v1/traffic/search').query({ url: 'END$' });
+        expect(res.status).toBe(404);
+      });
     });
 
     it('normal patterns still find the latest match', async () => {

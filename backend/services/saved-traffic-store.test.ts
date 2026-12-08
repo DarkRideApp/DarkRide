@@ -1,4 +1,5 @@
-import { describe, it, expect, beforeEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { searchLimits } from './search-budget';
 import * as schema from '../db/schema';
 import { SavedTrafficStore } from './saved-traffic-store';
 import { createTestDb } from '../test-utils/create-test-db';
@@ -90,48 +91,78 @@ describe('SavedTrafficStore', () => {
       store.save({ url: 'https://other.com/data', method: 'GET', responseStatus: 200, responseBody: '[]' });
     });
 
-    it('matches by regex pattern', () => {
-      const results = store.search('api\\.example\\.com');
+    it('matches by regex pattern', async () => {
+      const results = await store.search('api\\.example\\.com');
       expect(results).toHaveLength(2);
     });
 
-    it('matches by substring when regex is invalid', () => {
-      const results = store.search('api.example.com');
+    it('matches by substring when regex is invalid', async () => {
+      const results = await store.search('api.example.com');
       expect(results).toHaveLength(2);
     });
 
-    it('treats a counted-repeat bomb as a substring instead of compiling it', () => {
+    it('treats a counted-repeat bomb as a substring instead of compiling it', async () => {
       store.save({ url: `https://api.example.com/${'x'.repeat(20_000)}`, method: 'GET', responseStatus: 200 });
       const started = performance.now();
-      expect(store.search('x.{999}'.repeat(100))).toHaveLength(0);
+      expect(await store.search('x.{999}'.repeat(100))).toHaveLength(0);
       expect(performance.now() - started).toBeLessThan(200);
     });
 
-    it('runs a catastrophic-backtracking pattern in linear time', () => {
+    it('runs a catastrophic-backtracking pattern in linear time', async () => {
       store.save({ url: `https://api.example.com/${'a'.repeat(30_000)}!`, method: 'GET', responseStatus: 200 });
       const started = Date.now();
-      expect(store.search('(a+)+b$')).toHaveLength(0);
+      expect(await store.search('(a+)+b$')).toHaveLength(0);
       expect(Date.now() - started).toBeLessThan(1000);
     });
 
-    it('falls back to a substring for a pattern RE2 does not accept', () => {
+    it('falls back to a substring for a pattern RE2 does not accept', async () => {
       store.save({ url: 'https://api.example.com/(?<=x)', method: 'GET', responseStatus: 200 });
-      expect(store.search('(?<=x)')).toHaveLength(1);
+      expect(await store.search('(?<=x)')).toHaveLength(1);
     });
 
-    it('returns empty array for no matches', () => {
-      const results = store.search('nonexistent');
+    describe('time budget', () => {
+      const saved = { ...searchLimits };
+      afterEach(() => Object.assign(searchLimits, saved));
+
+      it('stops at the budget, keeps the newest matches found and flags the total as a lower bound', async () => {
+        searchLimits.timeBudgetMs = 100;
+        for (let i = 0; i < 400; i++) {
+          store.save({ url: `https://api.example.com/${'x'.repeat(3000)}?n=${i}`, method: 'GET', responseStatus: 200 });
+        }
+        const started = performance.now();
+        // Accepted by the width cap; on these URLs it only matches at the end of the run of x.
+        const page = await store.searchPage('[xy]{50}[^xy]');
+        expect(performance.now() - started).toBeLessThan(1000);
+        expect(page.truncated).toBe(true);
+        expect(page.totalIsLowerBound).toBe(true);
+        expect(page.truncatedReason).toMatch(/stopped after 100 ms/);
+        expect(page.total).toBeGreaterThan(0);
+        expect(page.total).toBeLessThan(400);
+      }, 60_000);
+
+      it('matches each URL on its first 4000 characters and counts the clipped ones', async () => {
+        store.save({ url: `https://api.example.com/${'a'.repeat(5000)}END`, method: 'GET', responseStatus: 200 });
+        store.save({ url: 'https://api.example.com/short/END', method: 'GET', responseStatus: 200 });
+        const page = await store.searchPage('END$');
+        expect(page.total).toBe(1);
+        expect(page.clippedInputs).toBe(1);
+        expect(page.truncated).toBeUndefined();
+      });
+    });
+
+    it('returns empty array for no matches', async () => {
+      const results = await store.search('nonexistent');
       expect(results).toHaveLength(0);
     });
 
-    it('matches specific path', () => {
-      const results = store.search('/users');
+    it('matches specific path', async () => {
+      const results = await store.search('/users');
       expect(results).toHaveLength(1);
       expect(results[0].url).toBe('https://api.example.com/users');
     });
 
-    it('results are sorted by savedAt descending', () => {
-      const results = store.search('api\\.example\\.com');
+    it('results are sorted by savedAt descending', async () => {
+      const results = await store.search('api\\.example\\.com');
       expect(results).toHaveLength(2);
       // Most recent should be first
       const time0 = new Date(results[0].savedAt).getTime();

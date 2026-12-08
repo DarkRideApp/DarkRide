@@ -1,4 +1,5 @@
 import { compileCallerRegex } from './caller-regex';
+import { SearchBudget, searchLimits } from './search-budget';
 import { eq, and, desc, inArray, isNull, sql, type SQL } from 'drizzle-orm';
 import { savedTraffic } from '../db/schema';
 import type { AppDatabase } from '../db/index';
@@ -37,6 +38,12 @@ export interface SavedTrafficPage {
   total: number;
   limit: number;
   offset: number;
+  /** A URL search ran out of time: total counts the matches found so far, and more may exist. */
+  truncated?: boolean;
+  truncatedReason?: string;
+  totalIsLowerBound?: boolean;
+  /** URLs longer than the regex input cap, matched on their start only. */
+  clippedInputs?: number;
 }
 
 function pageBounds(q: SavedTrafficQuery): { limit: number; offset: number } {
@@ -101,7 +108,7 @@ export class SavedTrafficStore {
    * Saved entries whose URL matches a pattern (an RE2 regex, or a substring
    * when it is not one), newest first, one page at a time.
    */
-  searchPage(urlPattern: string, q: SavedTrafficQuery = {}): SavedTrafficPage {
+  async searchPage(urlPattern: string, q: SavedTrafficQuery = {}): Promise<SavedTrafficPage> {
     const { limit, offset } = pageBounds(q);
     // Match on URLs only, then load the full rows (bodies included) for the page alone.
     const candidates = this.db.select({ id: savedTraffic.id, url: savedTraffic.url })
@@ -112,23 +119,38 @@ export class SavedTrafficStore {
     let matches: (url: string) => boolean;
     try {
       // RE2 runs in linear time, so a pattern like (a+)+$ cannot stall the event loop; the
-      // length and program-size caps keep a huge counted repeat from making each match slow.
+      // length, size and width caps keep each match fast.
       const regex = compileCallerRegex(urlPattern);
       matches = (url) => regex.test(url);
     } catch {
       matches = (url) => url.includes(urlPattern);
     }
-    const ids = candidates.filter((r) => matches(r.url)).map((r) => r.id);
+    // Under the search time budget, yielding to other requests, each URL on its first
+    // maxRegexLineLength characters. Out of time, the newest matches found so far are kept.
+    const budget = new SearchBudget();
+    const ids: number[] = [];
+    for (const r of candidates) {
+      if (budget.expired()) break;
+      await budget.maybeYield();
+      if (matches(budget.clip(r.url))) ids.push(r.id);
+    }
     const pageIds = ids.slice(offset, offset + limit);
     const items = pageIds.length === 0
       ? []
       : this.db.select().from(savedTraffic).where(inArray(savedTraffic.id, pageIds)).orderBy(...NEWEST_FIRST).all();
-    return { items, total: ids.length, limit, offset };
+    const page: SavedTrafficPage = { items, total: ids.length, limit, offset };
+    if (budget.truncatedReason) {
+      page.truncated = true;
+      page.truncatedReason = `Search stopped after ${searchLimits.timeBudgetMs} ms; these are the newest matches found so far. Use a simpler URL pattern.`;
+      page.totalIsLowerBound = true;
+    }
+    if (budget.clippedInputs > 0) page.clippedInputs = budget.clippedInputs;
+    return page;
   }
 
   /** Matching entries, newest first: the first page only (default limit). */
-  search(urlPattern: string, q: SavedTrafficQuery = {}): SavedTrafficRow[] {
-    return this.searchPage(urlPattern, q).items;
+  async search(urlPattern: string, q: SavedTrafficQuery = {}): Promise<SavedTrafficRow[]> {
+    return (await this.searchPage(urlPattern, q)).items;
   }
 
   /** Saved entries, newest first: the first page only (default limit). */

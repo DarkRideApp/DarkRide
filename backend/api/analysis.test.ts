@@ -522,6 +522,55 @@ describe('Analysis API Endpoints', () => {
       const saved = { ...searchLimits };
       afterEach(() => Object.assign(searchLimits, saved));
       const body = Array.from({ length: 200 }, () => 'x'.repeat(300)).join('\n');
+      // Accepted by the width cap; matches neither these lines nor the file names; about 0.5 ms per 300-character line.
+      const SLOW = '[xy]{50}[^xy]$';
+
+      /** Longest gap between 2 ms ticks while `work` runs: how long the event loop was held. */
+      async function longestStall(work: () => Promise<unknown>): Promise<number> {
+        let last = performance.now();
+        let worst = 0;
+        const timer = setInterval(() => {
+          const now = performance.now();
+          worst = Math.max(worst, now - last);
+          last = now;
+        }, 2);
+        try { await work(); } finally { clearInterval(timer); }
+        return worst;
+      }
+
+      it('code search yields inside one large file, not only between files', async () => {
+        searchLimits.timeBudgetMs = 600;
+        const big = Array.from({ length: 3000 }, () => 'x'.repeat(300)).join('\n');
+        const dbPath = path.join(tmpDir, 'data', 'apks', 'com.example.app', 'analysis', '100', 'source.db');
+        const sqlite = new Database(dbPath);
+        sqlite.prepare('INSERT INTO files (id, path, source, size, content, language) VALUES (?, ?, ?, ?, ?, ?)')
+          .run(98, 'com/big/One.java', 'jadx', big.length, zlib.zstdCompressSync(Buffer.from(big)), 'java');
+        sqlite.close();
+        let res: any;
+        const stall = await longestStall(async () => {
+          res = await request(app).get(`/v1/apps/analysis/1/search?q=${encodeURIComponent(SLOW)}&regex=true`);
+        });
+        expect(res.status).toBe(200);
+        expect(res.body.data.truncated).toBe(true);
+        // One file of ~3 s of matching: without yields inside it the loop is held for the whole 600 ms budget.
+        expect(stall).toBeLessThan(250);
+      }, 60_000);
+
+      it('assets search yields inside one large file, not only between files', async () => {
+        searchLimits.timeBudgetMs = 600;
+        const apkDir = path.join(tmpDir, 'data', 'apks', 'com.example.app');
+        fs.mkdirSync(apkDir, { recursive: true });
+        const zip = new AdmZip();
+        zip.addFile('assets/one.txt', Buffer.from(Array.from({ length: 3000 }, () => 'x'.repeat(300)).join('\n')));
+        zip.writeZip(path.join(apkDir, '100_1.0.0.apk'));
+        let res: any;
+        const stall = await longestStall(async () => {
+          res = await request(app).get(`/v1/apps/analysis/1/assets/search?q=${encodeURIComponent(SLOW)}&regex=true`);
+        });
+        expect(res.status).toBe(200);
+        expect(res.body.data.truncated).toBe(true);
+        expect(stall).toBeLessThan(250);
+      }, 60_000);
 
       it('code search stops at the budget with partial results flagged truncated', async () => {
         searchLimits.timeBudgetMs = 100;
@@ -534,7 +583,7 @@ describe('Analysis API Endpoints', () => {
         })();
         sqlite.close();
         const start = performance.now();
-        const res = await request(app).get(`/v1/apps/analysis/1/search?q=${encodeURIComponent('x.{999}')}&regex=true`);
+        const res = await request(app).get(`/v1/apps/analysis/1/search?q=${encodeURIComponent(SLOW)}&regex=true`);
         expect(performance.now() - start).toBeLessThan(1000);
         expect(res.status).toBe(200);
         expect(res.body.data.truncated).toBe(true);
@@ -564,7 +613,7 @@ describe('Analysis API Endpoints', () => {
         zip.writeZip(path.join(apkDir, '100_1.0.0.apk'));
 
         const start = performance.now();
-        const res = await request(app).get(`/v1/apps/analysis/1/assets/search?q=${encodeURIComponent('x.{999}')}&regex=true`);
+        const res = await request(app).get(`/v1/apps/analysis/1/assets/search?q=${encodeURIComponent(SLOW)}&regex=true`);
         expect(performance.now() - start).toBeLessThan(1000);
         expect(res.status).toBe(200);
         expect(res.body.data.truncated).toBe(true);

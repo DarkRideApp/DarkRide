@@ -417,6 +417,7 @@ export function registerAnalysisEndpoints(
         const lines = text.split('\n');
         for (let i = 0; i < lines.length; i++) {
           if (total >= MAX_RESULTS) break;
+          await budget.maybeYield();
           if (budget.expired()) break;
           if (budget.skipLine(lines[i], useRegex)) continue;
 
@@ -1288,6 +1289,7 @@ export function registerAnalysisEndpoints(
             limited = true;
             break;
           }
+          await budget.maybeYield();
           if (budget.expired()) break;
           if (budget.skipLine(entry.path, useRegex)) continue;
           if (regex.test(entry.path)) {
@@ -1353,6 +1355,7 @@ export function registerAnalysisEndpoints(
 
             const lines = text.split('\n');
             for (let i = 0; i < lines.length; i++) {
+              await budget.maybeYield();
               if (budget.expired()) break outer;
               if (budget.skipLine(lines[i], useRegex)) continue;
               if (regex.test(lines[i])) {

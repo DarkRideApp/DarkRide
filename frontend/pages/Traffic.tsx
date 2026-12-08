@@ -17,7 +17,6 @@ import { applyClientFilters, createDefaultFilters, deserializeTrafficFilters, is
 import { useAuthOptional } from '@darkrideapp/plugin-sdk/react';
 import { AccessDenied } from '../components/auth/AccessDenied';
 import { InterceptHoldPanel, InterceptArmControl } from '../components/intercept/InterceptHoldPanel';
-import { escapeRegexLiteral } from '../../shared/lib/safe-regex';
 
 // ---------------------------------------------------------------------------
 // Saved Traffic tab
@@ -206,6 +205,8 @@ export function Traffic({ scopeDeviceId = null, scopeSessionId = null }: Traffic
   const [loading, setLoading] = useState(true);
   const [total, setTotal] = useState(0);
   const [partialResults, setPartialResults] = useState(false);
+  // The server stopped early, so total is a lower bound and later pages may hold different rows.
+  const [totalIsLowerBound, setTotalIsLowerBound] = useState(false);
   const [page, setPage] = useState(0);
   const [selectedId, setSelectedId] = useState<number | null>(null);
   const [wsFrames, setWsFrames] = useState<Map<number, WebSocketMessageEntry[]>>(new Map());
@@ -248,9 +249,10 @@ export function Traffic({ scopeDeviceId = null, scopeSessionId = null }: Traffic
       params.set('limit', String(LIMIT));
       params.set('offset', String(page * LIMIT));
       for (const [k, v] of trafficFiltersToListParams(serverFilters)) params.set(k, v);
-      // The server reads hostname and path as regexes; the tree hands us literal values.
-      if (serverHostname) params.set('hostname', escapeRegexLiteral(serverHostname));
-      if (serverPath) params.set('path', escapeRegexLiteral(serverPath));
+      // The tree hands us a literal host and path: exact matches the server runs in SQL,
+      // never the regex filters, which scan every row.
+      if (serverHostname) params.set('hostExact', serverHostname);
+      if (serverPath) params.set('pathExact', serverPath);
       if (scopeDeviceId) params.set('deviceId', scopeDeviceId);
       if (scopeSessionId != null) params.set('sessionId', String(scopeSessionId));
       params.set('sortBy', sortBy);
@@ -263,10 +265,12 @@ export function Traffic({ scopeDeviceId = null, scopeSessionId = null }: Traffic
         setTotal(data.total || data.items.length);
         // The server stops a costly hostname/path regex filter early and says so.
         setPartialResults(data.truncated === true);
+        setTotalIsLowerBound(data.totalIsLowerBound === true);
       } else {
         setEntries(data || []);
         setTotal(Array.isArray(data) ? data.length : 0);
         setPartialResults(false);
+        setTotalIsLowerBound(false);
       }
       // A fresh page-0 load already includes anything the banner was buffering.
       if (page === 0) setPendingLiveCount(0);
@@ -457,9 +461,16 @@ export function Traffic({ scopeDeviceId = null, scopeSessionId = null }: Traffic
         Prev
       </button>
       <span className="page-info">
-        Page {page + 1} of {Math.max(1, Math.ceil(total / LIMIT))}
+        {totalIsLowerBound
+          ? <>Page {page + 1}, more may exist</>
+          : <>Page {page + 1} of {Math.max(1, Math.ceil(total / LIMIT))}</>}
       </span>
-      <button className="btn btn-sm" disabled={(page + 1) * LIMIT >= total} onClick={() => setPage(p => p + 1)}>
+      <button
+        className="btn btn-sm"
+        disabled={totalIsLowerBound || (page + 1) * LIMIT >= total}
+        title={totalIsLowerBound ? 'Filtering stopped early; narrow the filter to page through every match' : undefined}
+        onClick={() => setPage(p => p + 1)}
+      >
         Next
       </button>
     </div>

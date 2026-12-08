@@ -5,7 +5,11 @@ import path from 'path';
 import {
   MAX_CALLER_REGEX_LENGTH,
   MAX_CALLER_REGEX_PROGRAM_SIZE,
+  MAX_CALLER_REGEX_WIDTH,
   estimateProgramSize,
+  estimatePattern,
+  dropCaptureGroups,
+  globWidth,
   translateUnicodeEscapes,
   cachedGlob,
   CallerRegexError,
@@ -55,7 +59,8 @@ describe('compileCallerRegex', () => {
   });
 
   it('accepts a pattern at the length cap and refuses one past it', () => {
-    expect(() => compileCallerRegex('a'.repeat(MAX_CALLER_REGEX_LENGTH))).not.toThrow();
+    // (?:) adds no width, so this pattern is at the length cap and nowhere near the width cap.
+    expect(() => compileCallerRegex('(?:)'.repeat(MAX_CALLER_REGEX_LENGTH / 4))).not.toThrow();
     expect(() => compileCallerRegex('a'.repeat(MAX_CALLER_REGEX_LENGTH + 1)))
       .toThrow(new RegExp(`too long \\(${MAX_CALLER_REGEX_LENGTH + 1} characters; the limit is ${MAX_CALLER_REGEX_LENGTH}\\)`));
   });
@@ -77,8 +82,10 @@ describe('compileCallerRegex', () => {
   it.each([
     '^api\\d+\\.example\\.com$',
     '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}',
-    '\\w{1,255}',
-    '.{0,1000}',
+    '\\w{1,40}',
+    '.{0,50}',
+    '[0-9a-f]{64}',
+    '^/api/v1/users/\\d+/orders/\\d+/items/\\d+$',
     '(?i)https?://[a-z0-9.-]+/v[0-9]+/(users|orders)/[^/?#]+(\\?.*)?$',
   ])('accepts an ordinary pattern well under the program budget: %s', (pattern) => {
     expect(() => compileCallerRegex(pattern)).not.toThrow();
@@ -159,6 +166,155 @@ describe('compileGlob', () => {
   });
 });
 
+// Inputs built to keep the most RE2 threads alive: long runs of one character a
+// pattern matches, the same run ending in a near miss, and runs broken by a
+// character that matches nothing.
+const ADVERSARIAL_INPUTS: string[] = (() => {
+  const n = 4000;
+  const out: string[] = [];
+  for (const c of ['a', 'A', '1', 'x', 'é', '/', '.', ' ']) {
+    out.push(c.repeat(n), c.repeat(n - 1) + '!', (c.repeat(39) + '!').repeat(n / 40), (c.repeat(199) + '!').repeat(n / 200));
+  }
+  out.push('ab1!'.repeat(n / 4), 'https://api.example.com/v1/users/123?x=1'.padEnd(n, 'a'));
+  return out;
+})();
+
+/** Worst µs per input character over ADVERSARIAL_INPUTS, best of three runs to shed scheduler noise. */
+function worstMicrosPerChar(test: (s: string) => boolean): number {
+  let best = Infinity;
+  for (let run = 0; run < 3; run++) {
+    let worst = 0;
+    for (const input of ADVERSARIAL_INPUTS) {
+      const start = performance.now();
+      test(input);
+      worst = Math.max(worst, ((performance.now() - start) * 1000) / input.length);
+    }
+    best = Math.min(best, worst);
+  }
+  return best;
+}
+
+// Target: an accepted pattern runs at about 5 µs per character on re2js. The
+// assertion allows 4x that, so a loaded CI machine does not flake; a pattern
+// the cap is meant to stop costs 30 to 140 µs per character.
+const LOOSE_MICROS_PER_CHAR = 20;
+
+describe('cost per input character', () => {
+  it.each([
+    // Each passes the program-size cap but costs 30 to 140 µs per character on re2js.
+    '(?:.{0,30}){30}$',
+    '(?:a*){600}$',
+    '(?:\\p{L}{0,30}){30}$',
+    '.{0,1000}$',
+    '\\w{1,255}$',
+    '(.*a){1000}',
+    '(.?){1000}',
+    '\\p{L}{1000}$',
+    '\\d{200}$',
+    '(?P<identifier>\\d){200}',
+    '.*'.repeat(500) + '$',
+    '(?i)' + 'a'.repeat(990) + '$',
+    '(?:a|b)' + 'a'.repeat(990) + '$',
+    '(?:(?:(?:a+)+)+)+$',
+  ])('refuses the costly pattern %s', (pattern) => {
+    expect(() => compileCallerRegex(pattern)).toThrow(CallerRegexError);
+  });
+
+  it('names the width limit when it refuses', () => {
+    expect(() => compileCallerRegex('(?:.{0,30}){30}$')).toThrow(
+      new RegExp(`too costly to match \\(its width is about 1800; the limit is ${MAX_CALLER_REGEX_WIDTH}\\)`),
+    );
+  });
+
+  it.each([
+    '(a+)+$',
+    '(.*)*$',
+    '(a|aa)+$',
+    '(?:[a-z]+[0-9]*)+$',
+    '((a+)+)+$',
+    '.{0,50}$',
+    '(.?){50}$',
+    '[0-9a-f]{64}$',
+    '\\d{100}$',
+    '(?P<identifier>\\d){100}$',
+    'a*'.repeat(25) + '$',
+    '.*'.repeat(25) + '$',
+    '(?i)' + 'a'.repeat(110) + '$',
+    '(?:\\d{2,3}){20}$',
+    '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}',
+    '(?i)https?://[a-z0-9.-]+/v[0-9]+/(users|orders)/[^/?#]+(\\?.*)?$',
+  ])('accepts %s and runs it fast on adversarial input', (pattern) => {
+    const re = compileCallerRegex(pattern);
+    expect(worstMicrosPerChar(re.test)).toBeLessThan(LOOSE_MICROS_PER_CHAR);
+  });
+
+  it.each([
+    '*'.repeat(1000),
+    '*a'.repeat(20) + '*',
+    '*' + 'x'.repeat(100),
+    '*.example.com',
+    '/v1/*/users/*/orders/*',
+  ])('accepts the glob %s and runs it fast on adversarial input', (glob) => {
+    const g = compileGlob(glob);
+    expect(worstMicrosPerChar(g.test)).toBeLessThan(LOOSE_MICROS_PER_CHAR);
+  });
+
+  it('collapses a run of * in a glob, as fnmatch does', () => {
+    expect(globWidth('*'.repeat(1000))).toBe(4);
+    const g = compileGlob('a' + '*'.repeat(998) + 'b');
+    expect(g.test('ab')).toBe(true);
+    expect(g.test('a-x-b')).toBe(true);
+    expect(g.test('a-x-c')).toBe(false);
+  });
+
+  it('refuses a glob with too many * runs, in glob terms', () => {
+    expect(() => compileGlob('*a'.repeat(30))).toThrow(/Glob is too costly to match.*Each \* adds 4/);
+  });
+
+  it('does not charge the anchored text before the first * of a glob', () => {
+    expect(globWidth('/' + 'x'.repeat(900))).toBe(0);
+    expect(globWidth('/' + 'x'.repeat(900) + '*')).toBe(4);
+    expect(() => compileGlob('/' + 'x'.repeat(900) + '*')).not.toThrow();
+  });
+});
+
+describe('estimatePattern', () => {
+  it('does not count group syntax as atoms', () => {
+    const plain = estimatePattern('(\\d){200}');
+    expect(estimatePattern('(?P<identifier>\\d){200}')).toEqual(plain);
+    expect(estimatePattern('(?<identifier>\\d){200}')).toEqual(plain);
+    expect(estimatePattern('(?:\\d){200}')).toEqual(plain);
+    expect(estimatePattern('(?i:\\d){200}')).toEqual(plain);
+    expect(estimatePattern('(?i)\\d')).toEqual(estimatePattern('\\d'));
+    expect(estimatePattern('(?i)\\d').size).toBe(1);
+  });
+
+  it('accepts a named group under a counted repeat', () => {
+    expect(estimateProgramSize('(?P<identifier>\\d){200}')).toBeLessThanOrEqual(MAX_CALLER_REGEX_PROGRAM_SIZE);
+    const re = compileCallerRegex('^(?P<identifier>\\d){20}$');
+    expect(re.test('1'.repeat(20))).toBe(true);
+    expect(re.test('1'.repeat(19))).toBe(false);
+  });
+
+  it('multiplies the width of nested repeats, counting * and + as a bounded factor', () => {
+    expect(estimatePattern('a').width).toBe(1);
+    expect(estimatePattern('\\d{50}').width).toBe(50);
+    expect(estimatePattern('.{0,50}').width).toBe(100);
+    expect(estimatePattern('a*').width).toBe(4);
+    expect(estimatePattern('(?:a*){600}').width).toBe(2400);
+    expect(estimatePattern('(?:.{0,30}){30}').width).toBe(1800);
+    expect(estimatePattern('^$\\b').width).toBe(0);
+  });
+});
+
+describe('dropCaptureGroups', () => {
+  it('makes every capturing group non-capturing and leaves the rest alone', () => {
+    expect(dropCaptureGroups('(a)(?P<n>b)(?<m>c)(?:d)(?i:e)')).toBe('(?:a)(?:b)(?:c)(?:d)(?i:e)');
+    expect(dropCaptureGroups('\\(a[(]\\Q(x)\\E')).toBe('\\(a[(]\\Q(x)\\E');
+    expect(dropCaptureGroups('[^]()]+')).toBe('[^]()]+');
+  });
+});
+
 describe('estimateProgramSize', () => {
   it('never estimates above the real program size for ordinary patterns', async () => {
     const { RE2JS } = await import('re2js');
@@ -178,6 +334,13 @@ describe('translateUnicodeEscapes', () => {
     expect(translateUnicodeEscapes('\\u0041b')).toBe('\\x{0041}b');
     expect(translateUnicodeEscapes('[\\u00e0-\\u00ff]')).toBe('[\\x{00e0}-\\x{00ff}]');
     expect(translateUnicodeEscapes('\\u{1F600}')).toBe('\\x{1F600}');
+  });
+
+  it('leaves the text inside \\Q...\\E alone', () => {
+    expect(translateUnicodeEscapes('\\Q\\u0041\\E\\u0042')).toBe('\\Q\\u0041\\E\\x{0042}');
+    const re = compileCallerRegex('\\Q\\u0041\\E');
+    expect(re.test('\\u0041')).toBe(true);
+    expect(re.test('A')).toBe(false);
   });
 
   it('leaves an escaped backslash followed by u alone', () => {

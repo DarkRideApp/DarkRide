@@ -45,30 +45,32 @@ export function registerSavedTrafficEndpoints(store: SavedTrafficStore, db: AppD
   // ?url=<pattern> — filter by URL (RE2 regex, or substring when not a regex)
   // ?deviceId=<id> — only entries saved from that device
   // ?limit=<n>&offset=<n> — page (limit default 200, max 1000); the answer carries total
-  registerEndpoint('GET', '/v1/traffic/saved', (req, res) => {
+  registerEndpoint('GET', '/v1/traffic/saved', async (req, res) => {
     const urlPattern = stringParam(req.query.url);
     const q = pageQuery(req.query);
-    const page = urlPattern ? store.searchPage(urlPattern, q) : store.listPage(q);
+    const page = urlPattern ? await store.searchPage(urlPattern, q) : store.listPage(q);
+    const { items, ...meta } = page;
     if (urlPattern && page.total === 0) {
-      res.status(404).json({ success: false, error: 'No matching saved traffic' });
+      res.status(404).json({ success: false, error: 'No matching saved traffic', ...meta });
       return;
     }
-    res.json({ success: true, data: page.items, total: page.total, limit: page.limit, offset: page.offset });
+    res.json({ success: true, data: items, ...meta });
   }, { requires: ['core.traffic:read'] });
 
   // GET /v1/traffic/saved/latest — get the single most recent match
   // ?url=<pattern> — required URL pattern (regex or substring)
   // ?deviceId=<id> — only entries saved from that device
-  registerEndpoint('GET', '/v1/traffic/saved/latest', (req, res) => {
+  registerEndpoint('GET', '/v1/traffic/saved/latest', async (req, res) => {
     const urlPattern = stringParam(req.query.url);
     if (!urlPattern) {
       res.status(400).json({ success: false, error: 'url query parameter is required' });
       return;
     }
 
-    const page = store.searchPage(urlPattern, { limit: 1, deviceId: stringParam(req.query.deviceId) });
+    const page = await store.searchPage(urlPattern, { limit: 1, deviceId: stringParam(req.query.deviceId) });
     if (page.items.length === 0) {
-      res.status(404).json({ success: false, error: 'No matching saved traffic' });
+      const { items: _none, ...meta } = page;
+      res.status(404).json({ success: false, error: 'No matching saved traffic', ...meta });
       return;
     }
 

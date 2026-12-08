@@ -2057,10 +2057,25 @@ describe('registerAllTools', () => {
         const body = Array.from({ length: 200 }, () => 'x'.repeat(300)).join('\n');
         addFiles(Array.from({ length: 60 }, (_, i) => [`com/big/F${i}.java`, body] as [string, string]));
         const start = performance.now();
-        const result = await registry.executeTool('search_apk_code', { versionId: 1, query: 'x.{999}', useRegex: true, limit: 1000 });
+        const result = await registry.executeTool('search_apk_code', { versionId: 1, query: '.{0,50}[^x]$', useRegex: true, limit: 1000 });
         expect(performance.now() - start).toBeLessThan(1000);
         expect(result.truncated).toBe(true);
         expect(result.truncatedReason).toMatch(/stopped after 100 ms/);
+      }, 60_000);
+
+      it('yields inside one large file, not only between files', async () => {
+        searchLimits.timeBudgetMs = 600;
+        addFiles([['com/big/One.java', Array.from({ length: 3000 }, () => 'x'.repeat(300)).join('\n')]]);
+        let last = performance.now();
+        let stall = 0;
+        const timer = setInterval(() => { const now = performance.now(); stall = Math.max(stall, now - last); last = now; }, 2);
+        let result: any;
+        try {
+          result = await registry.executeTool('search_apk_code', { versionId: 1, query: '.{0,50}[^x]$', useRegex: true, includePaths: ['com/big'] });
+        } finally { clearInterval(timer); }
+        expect(result.truncated).toBe(true);
+        // Without yields inside the file the loop is held for the whole 600 ms budget.
+        expect(stall).toBeLessThan(250);
       }, 60_000);
 
       it('skips over-long lines in regex mode and says how many', async () => {

@@ -279,6 +279,31 @@ describe('Traffic page — partial results', () => {
     expect(await screen.findByTestId('traffic-partial-notice')).toHaveTextContent(/Partial results.*Narrow the filter/);
   });
 
+  it('disables Next and shows no page count when the total is a lower bound', async () => {
+    const ws = createMockWs();
+    const items = Array.from({ length: 50 }, (_, i) => ({ ...mockEntries[0], id: 1000 + i }));
+    ws.sendRestApi.mockImplementation((_m: string, path: string) => Promise.resolve(path.startsWith('/v1/traffic/list')
+      ? { status: 200, body: { data: { items, total: 120, truncated: true, truncatedReason: 'x', totalIsLowerBound: true } } }
+      : { status: 200, body: {} }));
+    renderPage(ws);
+    const next = await screen.findByRole('button', { name: 'Next' });
+    expect(next).toBeDisabled();
+    expect(screen.getByText(/Page 1, more may exist/)).toBeInTheDocument();
+    expect(screen.queryByText(/Page 1 of/)).not.toBeInTheDocument();
+  });
+
+  it('keeps Next enabled for an exact total with more pages', async () => {
+    const ws = createMockWs();
+    const items = Array.from({ length: 50 }, (_, i) => ({ ...mockEntries[0], id: 1000 + i }));
+    ws.sendRestApi.mockImplementation((_m: string, path: string) => Promise.resolve(path.startsWith('/v1/traffic/list')
+      ? { status: 200, body: { data: { items, total: 120 } } }
+      : { status: 200, body: {} }));
+    renderPage(ws);
+    const next = await screen.findByRole('button', { name: 'Next' });
+    expect(next).not.toBeDisabled();
+    expect(screen.getByText(/Page 1 of 3/)).toBeInTheDocument();
+  });
+
   it('shows no notice for a complete result', async () => {
     renderPage();
     await waitFor(() => screen.getByTestId('traffic-table'));
@@ -314,7 +339,7 @@ describe('Traffic page — host/path tree', () => {
     expect(await within(panel).findByText('api.example.com')).toBeInTheDocument();
   });
 
-  it('narrows the table to a host via a server hostname param when a host is clicked', async () => {
+  it('narrows the table to a host via an exact hostExact param when a host is clicked', async () => {
     const ws = renderPage(treeWs());
     await waitFor(() => screen.getByTestId('traffic-table'));
     fireEvent.click(screen.getByTestId('traffic-tree-toggle'));
@@ -323,12 +348,14 @@ describe('Traffic page — host/path tree', () => {
     await waitFor(() => {
       const listCalls = (ws.sendRestApi as any).mock.calls.filter(([, p]: [string, string]) => p.startsWith('/v1/traffic/list'));
       const last = listCalls[listCalls.length - 1][1] as string;
-      // The server reads hostname as a regex, so the literal host is escaped.
-      expect(new URLSearchParams(last.split('?')[1]).get('hostname')).toBe('api\\.example\\.com');
+      // An exact host, which the server matches in SQL; never the hostname regex, which scans every row.
+      const p = new URLSearchParams(last.split('?')[1]);
+      expect(p.get('hostExact')).toBe('api.example.com');
+      expect(p.get('hostname')).toBeNull();
     });
   });
 
-  it('escapes a clicked path so regex characters in it stay literal', async () => {
+  it('sends a clicked path as a literal pathExact param, not a path regex', async () => {
     const ws = renderPage(treeWs());
     await waitFor(() => screen.getByTestId('traffic-table'));
     fireEvent.click(screen.getByTestId('traffic-tree-toggle'));
@@ -338,7 +365,10 @@ describe('Traffic page — host/path tree', () => {
     await waitFor(() => {
       const listCalls = (ws.sendRestApi as any).mock.calls.filter(([, p]: [string, string]) => p.startsWith('/v1/traffic/list'));
       const last = listCalls[listCalls.length - 1][1] as string;
-      expect(new URLSearchParams(last.split('?')[1]).get('path')).toBe('/c\\+\\+/one');
+      const p = new URLSearchParams(last.split('?')[1]);
+      expect(p.get('pathExact')).toBe('/c++/one');
+      expect(p.get('hostExact')).toBe('api.example.com');
+      expect(p.get('path')).toBeNull();
     });
   });
 });

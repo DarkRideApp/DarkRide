@@ -1,4 +1,4 @@
-import { eq, and, or, gte, lt, like, desc, asc, sql } from 'drizzle-orm';
+import { eq, and, or, gte, lt, like, desc, asc, sql, inArray } from 'drizzle-orm';
 import { registerEndpoint } from './api-service';
 import { capturedTraffic, websocketMessages, hiddenDomains } from '../db/schema';
 import type { AppDatabase } from '../db/index';
@@ -8,8 +8,8 @@ import { upsertEndpoint, shouldSkipForCatalogue } from '../services/api-catalogu
 import { createLoggers } from '../logs';
 import type { TrafficEntryMessage, TrafficRequestStartedMessage, WebSocketFrameMessage, WebSocketConnectionClosedMessage } from '../../shared/types/websocket';
 import type { TrafficHookRegistry } from '../services/traffic-hook-registry';
-import { deriveTrafficColumns } from '../../shared/lib/traffic-classify';
-import { deepFilterConditions, parseDeepFilters } from './traffic-filters';
+import { compileUrlFilter, deriveTrafficColumns } from '../../shared/lib/traffic-classify';
+import { deepFilterConditions, parseDeepFilters, pathExactCondition } from './traffic-filters';
 import { SearchBudget, searchLimits } from '../services/search-budget';
 import { cachedCallerRegex, callerRegexProblem, compileCallerRegex, CallerRegexError, type CallerRegex } from '../services/caller-regex';
 
@@ -355,10 +355,25 @@ export function registerTrafficEndpoints(db: AppDatabase, hookRegistry?: Traffic
     const sortBy = req.query.sortBy as string | undefined;
     const sortDir = (req.query.sortDir as string | undefined) === 'asc' ? 'asc' : 'desc';
     const search = req.query.search as string | undefined;
+    // Literal host and path from the Traffic tree: plain SQL, never a regex scan.
+    const hostExact = typeof req.query.hostExact === 'string' && req.query.hostExact ? req.query.hostExact : undefined;
+    const pathExact = typeof req.query.pathExact === 'string' && req.query.pathExact ? req.query.pathExact : undefined;
 
-    // Deep filters (method pills, status groups/codes, content type, size,
-    // URL regex) run in SQL over the stored classification columns.
-    const conditions: any[] = deepFilterConditions(db, parseDeepFilters(req.query));
+    // Deep filters (method pills, status groups/codes, content type, size) run
+    // in SQL over the stored classification columns. The URL regex does not:
+    // it is matched below, in JavaScript, under a time budget.
+    const deep = parseDeepFilters(req.query);
+    const conditions: any[] = deepFilterConditions(deep);
+    const urlMatcher = deep.urlFilter ? compileUrlFilter(deep.urlFilter) : null;
+
+    if (hostExact) {
+      conditions.push(hostExact === '(unknown)'
+        ? sql`(${capturedTraffic.hostname} IS NULL OR ${capturedTraffic.hostname} = '')`
+        : eq(capturedTraffic.hostname, hostExact));
+    }
+    if (pathExact) {
+      conditions.push(pathExactCondition(pathExact));
+    }
 
     if (deviceId) {
       conditions.push(eq(capturedTraffic.deviceId, deviceId));
@@ -426,7 +441,7 @@ export function registerTrafficEndpoints(db: AppDatabase, hookRegistry?: Traffic
     if (pathFilterRegex === false) return;
 
     // When no JS-only filters are needed, use SQL-level sorting & pagination
-    const needsJsFilter = (!!hostname && !hostnameInSql) || !!pathFilter;
+    const needsJsFilter = (!!hostname && !hostnameInSql) || !!pathFilter || !!urlMatcher;
 
     if (!needsJsFilter) {
       const countQuery = db.select({ count: sql<number>`count(*)` }).from(capturedTraffic);
@@ -456,11 +471,23 @@ export function registerTrafficEndpoints(db: AppDatabase, hookRegistry?: Traffic
       return;
     }
 
-    // Fallback: JS filtering for hostname/path regex. Rows are read newest first and
-    // matched under a time budget, so a costly pattern on a large capture cannot hold
-    // the event loop; when the budget runs out the newest matches found so far are returned.
-    const fallbackQuery = db.select().from(capturedTraffic);
-    const rows = (whereClause ? fallbackQuery.where(whereClause) : fallbackQuery)
+    // Fallback: JS filtering for the hostname, path and URL regexes. Phase one reads
+    // the light columns only (never a body), newest first, and matches them under a
+    // time budget, yielding to other requests as it goes; each value is matched on its
+    // first maxRegexLineLength characters. Phase two loads the full rows of one page.
+    // When the budget runs out the newest matches found so far are returned, flagged.
+    const lightQuery = db.select({
+      id: capturedTraffic.id,
+      requestUrl: capturedTraffic.requestUrl,
+      hostname: capturedTraffic.hostname,
+      requestMethod: capturedTraffic.requestMethod,
+      responseStatus: capturedTraffic.responseStatus,
+      durationMs: capturedTraffic.durationMs,
+      capturedAt: capturedTraffic.capturedAt,
+      // Only the body-size sort needs this, and SQLite reads the whole body to measure it.
+      bodySize: sortBy === 'bodySize' ? sql<number>`coalesce(length(response_body), 0)` : sql<number>`0`,
+    }).from(capturedTraffic);
+    const rows = (whereClause ? lightQuery.where(whereClause) : lightQuery)
       .orderBy(desc(capturedTraffic.capturedAt))
       .all();
 
@@ -473,25 +500,22 @@ export function registerTrafficEndpoints(db: AppDatabase, hookRegistry?: Traffic
     for (const r of rows) {
       if (budget.expired()) break;
       await budget.maybeYield();
-      if (hostnameFilterRegex && !hostnameFilterRegex.test(hostOf(r))) continue;
+      if (urlMatcher && !urlMatcher(budget.clip(r.requestUrl ?? ''))) continue;
+      if (hostnameFilterRegex && !hostnameFilterRegex.test(budget.clip(hostOf(r)))) continue;
       if (pathFilterRegex) {
         const p = pathOf(r);
-        if (p === null || !pathFilterRegex.test(p)) continue;
+        if (p === null || !pathFilterRegex.test(budget.clip(p))) continue;
       }
       results.push(r);
     }
     const truncatedReason = budget.truncatedReason
-      ? `Filtering stopped after ${searchLimits.timeBudgetMs} ms; these are the newest matches found so far. Narrow the hostname or path filter.`
+      ? `Filtering stopped after ${searchLimits.timeBudgetMs} ms; these are the newest matches found so far. Narrow the hostname, path or URL filter.`
       : null;
 
     // Sort
     const dirMul = sortDir === 'asc' ? 1 : -1;
     if (sortBy === 'bodySize') {
-      results.sort((a, b) => {
-        const sizeA = a.responseBody ? a.responseBody.length : 0;
-        const sizeB = b.responseBody ? b.responseBody.length : 0;
-        return (sizeB - sizeA); // bodySize always desc (largest first)
-      });
+      results.sort((a, b) => (b.bodySize ?? 0) - (a.bodySize ?? 0)); // bodySize always desc (largest first)
     } else if (sortBy === 'requestMethod') {
       results.sort((a, b) => dirMul * (a.requestMethod ?? '').localeCompare(b.requestMethod ?? ''));
     } else if (sortBy === 'requestUrl') {
@@ -510,7 +534,14 @@ export function registerTrafficEndpoints(db: AppDatabase, hookRegistry?: Traffic
     }
 
     const total = results.length;
-    const paged = results.slice(offset, offset + limit);
+    const pageIds = results.slice(offset, offset + limit).map(r => r.id);
+    const fullById = new Map(
+      (pageIds.length === 0
+        ? []
+        : db.select().from(capturedTraffic).where(inArray(capturedTraffic.id, pageIds)).limit(pageIds.length).all()
+      ).map(r => [r.id, r]),
+    );
+    const paged = pageIds.map(id => fullById.get(id)).filter((r): r is NonNullable<typeof r> => r !== undefined);
 
     res.json({
       data: {
@@ -518,8 +549,10 @@ export function registerTrafficEndpoints(db: AppDatabase, hookRegistry?: Traffic
         total,
         limit,
         offset,
-        // Out of time: total counts the matches found, and more rows may match.
+        // Out of time: total counts the matches found, and more rows may match. Which
+        // rows are found depends on timing, so paging over a truncated list is approximate.
         ...(truncatedReason ? { truncated: true, truncatedReason, totalIsLowerBound: true } : {}),
+        ...(budget.clippedInputs > 0 ? { clippedInputs: budget.clippedInputs } : {}),
       },
     });
   }, { requires: ['core.traffic:read'] });
@@ -679,7 +712,7 @@ export function registerTrafficEndpoints(db: AppDatabase, hookRegistry?: Traffic
   //   3. Fetch metadata-only columns (no body blobs)
   //   4. Order DESC + LIMIT at SQL level — iterate in JS until the regex matches
   //   5. Once matched, refetch the single full row to get bodies
-  registerEndpoint('GET', '/v1/traffic/search', (req, res) => {
+  registerEndpoint('GET', '/v1/traffic/search', async (req, res) => {
     const urlPattern = req.query.url as string | undefined;
     const statusFilter = req.query.status ? parseInt(req.query.status as string, 10) : undefined;
 
@@ -733,11 +766,26 @@ export function registerTrafficEndpoints(db: AppDatabase, hookRegistry?: Traffic
       .limit(500)
       .all();
 
-    // Apply the precise regex to the narrow candidate set
-    const match = candidates.find(c => urlRegex.test(c.requestUrl));
+    // Apply the precise regex to the narrow candidate set, under the search time
+    // budget, each URL on its first maxRegexLineLength characters.
+    const budget = new SearchBudget();
+    let match: typeof candidates[number] | undefined;
+    for (const c of candidates) {
+      if (budget.expired()) break;
+      await budget.maybeYield();
+      if (urlRegex.test(budget.clip(c.requestUrl))) { match = c; break; }
+    }
 
     if (!match) {
-      res.status(404).json({ success: false, error: 'No matching traffic found' });
+      const truncated = budget.truncatedReason !== null;
+      // Still a 404 (nothing found), but say the search stopped early, so a match may exist.
+      res.status(404).json({
+        success: false,
+        error: truncated
+          ? `No match found before the search stopped after ${searchLimits.timeBudgetMs} ms. Use a simpler URL pattern.`
+          : 'No matching traffic found',
+        ...budget.report(),
+      });
       return;
     }
 
@@ -753,7 +801,7 @@ export function registerTrafficEndpoints(db: AppDatabase, hookRegistry?: Traffic
       return;
     }
 
-    res.json({ success: true, data: stripBinaryFields(full) });
+    res.json({ success: true, data: stripBinaryFields(full), ...(budget.clippedInputs > 0 ? { clippedInputs: budget.clippedInputs } : {}) });
   }, { requires: ['core.traffic:read'] });
 
   // GET /v1/traffic/rules — list filter rules

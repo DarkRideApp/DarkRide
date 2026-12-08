@@ -179,12 +179,29 @@ describe('GET /v1/traffic/list deep filters', () => {
   it('never loads the table without a LIMIT for deep filters', async () => {
     const client = (db as any).$client;
     const prepare = vi.spyOn(client, 'prepare');
-    await request(app).get(`/v1/traffic/list?${toQuery(CASES[CASES.length - 1][1], { limit: 5 })}`);
+    const { urlFilter: _url, ...sqlOnly } = CASES[CASES.length - 1][1];
+    await request(app).get(`/v1/traffic/list?${toQuery(sqlOnly, { limit: 5 })}`);
     const selects = prepare.mock.calls
       .map(([s]) => String(s).toLowerCase())
       .filter(s => s.includes('from "captured_traffic"') && !s.includes('count('));
     expect(selects.length).toBeGreaterThan(0);
     for (const s of selects) expect(s).toMatch(/\blimit\b/);
+    prepare.mockRestore();
+  });
+
+  it('with a URL filter, reads only light columns for the whole table and bodies for the page alone', async () => {
+    const client = (db as any).$client;
+    const prepare = vi.spyOn(client, 'prepare');
+    await request(app).get(`/v1/traffic/list?${toQuery(CASES[CASES.length - 1][1], { limit: 5 })}`);
+    const selects = prepare.mock.calls
+      .map(([s]) => String(s).toLowerCase())
+      .filter(s => s.includes('from "captured_traffic"') && !s.includes('count('));
+    expect(selects.length).toBeGreaterThan(0);
+    for (const s of selects) {
+      if (!/\blimit\b/.test(s)) {
+        expect(s).not.toMatch(/"response_body"|"request_body"|"response_headers"|"request_headers"/);
+      }
+    }
     prepare.mockRestore();
   });
 

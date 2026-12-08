@@ -1526,7 +1526,7 @@ export function registerAllTools(
       properties: {
         versionId: { type: 'number', description: 'The APK version ID (from Context ID)' },
         query: { type: 'string', description: 'Search term (plain text or regex)' },
-        useRegex: { type: 'boolean', description: `Treat query as an RE2 regex: no lookaround or backreferences, at most ${MAX_CALLER_REGEX_LENGTH} characters (default false)` },
+        useRegex: { type: 'boolean', description: `Treat query as an RE2 regex: no lookaround or backreferences, at most ${MAX_CALLER_REGEX_LENGTH} characters, no large counted repeats such as {0,100} or repeats of repeats (default false). For a long literal, leave this false` },
         limit: { type: 'number', description: 'Max results (default 20)' },
         includePaths: { type: 'array', items: { type: 'string' }, description: 'Only search files whose path contains at least one of these substrings (e.g. ["com/disney", "fr/disneylandparis"])' },
         excludePaths: { type: 'array', items: { type: 'string' }, description: 'Skip files whose path contains any of these substrings (e.g. ["androidx", "com/google", "kotlin", "okhttp3"])' },
@@ -1575,6 +1575,7 @@ export function registerAllTools(
           const lines = text.split('\n');
           for (let i = 0; i < lines.length; i++) {
             if (results.length >= maxResults) break;
+            await budget.maybeYield();
             if (budget.expired()) break;
             if (budget.skipLine(lines[i], regexMode)) continue;
             if (matchLine(lines[i])) {
