@@ -220,6 +220,31 @@ describe('DeviceAPIImpl', () => {
       expect(result).toBe(false);
       expect(mockFetch).not.toHaveBeenCalled();
     });
+
+    // Selector regexes come from automation scripts and run on the host: RE2, linear time.
+    it('a catastrophic selector regex returns quickly on every *Matches field', async () => {
+      const evil = 'a'.repeat(24) + 'b';
+      api.setCachedDOM({ ...emptyDom, children: [{
+        className: evil, text: evil, resourceId: evil, description: evil,
+        bounds: [0, 0, 1, 1], clickable: true, enabled: true, children: [],
+      }] } as any);
+      for (const field of ['textMatches', 'resourceIdMatches', 'classNameMatches', 'descriptionMatches']) {
+        const start = performance.now();
+        expect(await api.exists({ [field]: '(a+)+$' } as any)).toBe(false);
+        expect(performance.now() - start).toBeLessThan(200);
+      }
+    }, 60_000);
+
+    it('refuses a lookahead selector regex with an error naming the limit', async () => {
+      api.setCachedDOM(domWithButton as any);
+      await expect(api.exists({ textMatches: 'But(?=ton)' })).rejects.toThrow(/RE2/);
+    });
+
+    it('normal selector regexes still match', async () => {
+      api.setCachedDOM(domWithButton as any);
+      expect(await api.exists({ textMatches: '^But+on$' })).toBe(true);
+      expect(await api.exists({ classNameMatches: '^Image' })).toBe(false);
+    });
   });
 
   describe('waitFor', () => {

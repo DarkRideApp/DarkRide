@@ -10,6 +10,7 @@ import type { TrafficEntryMessage, TrafficRequestStartedMessage, WebSocketFrameM
 import type { TrafficHookRegistry } from '../services/traffic-hook-registry';
 import { deriveTrafficColumns } from '../../shared/lib/traffic-classify';
 import { deepFilterConditions, parseDeepFilters } from './traffic-filters';
+import { cachedCallerRegex, callerRegexProblem, compileCallerRegex, CallerRegexError, type CallerRegex } from '../services/caller-regex';
 
 const { log, error: logError } = createLoggers('traffic-api');
 
@@ -76,8 +77,7 @@ export function shouldIgnoreTraffic(entry: {
             allMatch = false;
           }
         } else {
-          const hostnameRegex = new RegExp(pattern);
-          if (!hostnameRegex.test(urlObj.hostname)) {
+          if (!cachedCallerRegex(pattern).test(urlObj.hostname)) {
             allMatch = false;
           }
         }
@@ -89,8 +89,7 @@ export function shouldIgnoreTraffic(entry: {
     if (rule.path && allMatch) {
       try {
         const urlObj = new URL(entry.url);
-        const pathRegex = new RegExp(rule.path);
-        if (!pathRegex.test(urlObj.pathname)) {
+        if (!cachedCallerRegex(rule.path).test(urlObj.pathname)) {
           allMatch = false;
         }
       } catch {
@@ -408,6 +407,23 @@ export function registerTrafficEndpoints(db: AppDatabase, hookRegistry?: Traffic
         : and(...conditions)
       : undefined;
 
+    // hostname (when not pushed down to SQL) and path are caller regexes: compile them on RE2
+    // (linear time) before any work, and refuse one RE2 cannot compile.
+    const compileFilter = (field: string, value: string | undefined): CallerRegex | null | false => {
+      if (!value) return null;
+      try {
+        return compileCallerRegex(String(value));
+      } catch (err) {
+        if (!(err instanceof CallerRegexError)) throw err;
+        res.status(400).json({ success: false, error: `Invalid ${field} filter: ${err.message}` });
+        return false;
+      }
+    };
+    const hostnameFilterRegex = compileFilter('hostname', hostnameInSql ? undefined : hostname);
+    if (hostnameFilterRegex === false) return;
+    const pathFilterRegex = compileFilter('path', pathFilter);
+    if (pathFilterRegex === false) return;
+
     // When no JS-only filters are needed, use SQL-level sorting & pagination
     const needsJsFilter = (!!hostname && !hostnameInSql) || !!pathFilter;
 
@@ -445,32 +461,24 @@ export function registerTrafficEndpoints(db: AppDatabase, hookRegistry?: Traffic
       : db.select().from(capturedTraffic).all();
 
     if (hostname && !hostnameInSql) {
-      try {
-        const hostnameRegex = new RegExp(hostname);
-        results = results.filter((r) => {
-          // Use the pre-extracted hostname column; fall back to URL parsing
-          const h = r.hostname ?? (() => { try { return new URL(r.requestUrl).hostname; } catch { return ''; } })();
-          return hostnameRegex.test(h);
-        });
-      } catch {
-        // Invalid regex, skip filter
-      }
+      const hostnameRegex = hostnameFilterRegex!;
+      results = results.filter((r) => {
+        // Use the pre-extracted hostname column; fall back to URL parsing
+        const h = r.hostname ?? (() => { try { return new URL(r.requestUrl).hostname; } catch { return ''; } })();
+        return hostnameRegex.test(h);
+      });
     }
 
     if (pathFilter) {
-      try {
-        const pathRegex = new RegExp(pathFilter);
-        results = results.filter((r) => {
-          try {
-            const urlObj = new URL(r.requestUrl);
-            return pathRegex.test(urlObj.pathname);
-          } catch {
-            return false;
-          }
-        });
-      } catch {
-        // Invalid regex, skip
-      }
+      const pathRegex = pathFilterRegex!;
+      results = results.filter((r) => {
+        try {
+          const urlObj = new URL(r.requestUrl);
+          return pathRegex.test(urlObj.pathname);
+        } catch {
+          return false;
+        }
+      });
     }
 
     // Sort
@@ -674,11 +682,13 @@ export function registerTrafficEndpoints(db: AppDatabase, hookRegistry?: Traffic
       return;
     }
 
-    let urlRegex: RegExp;
+    // RE2 (linear time): a pattern like (a+)+$ cannot stall the event loop.
+    let urlRegex: CallerRegex;
     try {
-      urlRegex = new RegExp(urlPattern);
-    } catch {
-      res.status(400).json({ success: false, error: 'Invalid URL pattern regex' });
+      urlRegex = compileCallerRegex(String(urlPattern));
+    } catch (err) {
+      if (!(err instanceof CallerRegexError)) throw err;
+      res.status(400).json({ success: false, error: `Invalid URL pattern regex: ${err.message}` });
       return;
     }
 
@@ -752,6 +762,21 @@ export function registerTrafficEndpoints(db: AppDatabase, hookRegistry?: Traffic
     if (!hostname && !path && maxContentSize === undefined && !contentType) {
       res.status(400).json({ success: false, error: 'At least one filter condition is required' });
       return;
+    }
+
+    // Hostname (unless a *.domain wildcard) and path are regexes run on every captured request: RE2 only.
+    for (const [field, value] of [['hostname', hostname], ['path', path]] as const) {
+      if (value === undefined || value === null || value === '') continue;
+      if (typeof value !== 'string') {
+        res.status(400).json({ success: false, error: `${field} must be a string` });
+        return;
+      }
+      if (field === 'hostname' && value.startsWith('*.')) continue;
+      const problem = callerRegexProblem(value);
+      if (problem) {
+        res.status(400).json({ success: false, error: `Invalid ${field} regex: ${problem}` });
+        return;
+      }
     }
 
     const rule = addFilterRule({ hostname, path, maxContentSize, contentType });

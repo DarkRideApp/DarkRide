@@ -13,6 +13,7 @@
  */
 
 import type { HeldFlow, InterceptArmedConfig, InterceptMatchRule } from '../../shared/types/websocket';
+import { compileGlob } from './caller-regex';
 
 export type Phase = 'request' | 'response';
 
@@ -176,10 +177,10 @@ function normalizeRules(rules: InterceptArmedConfig['rules']): InterceptMatchRul
 /** Does a single flow satisfy one rule (all set fields must match)? */
 function ruleMatches(rule: InterceptMatchRule, hostname: string, pathname: string, method: string): boolean {
   if (rule.hostname) {
-    if (!hostname || !globToRegExp(rule.hostname).test(hostname)) return false;
+    if (!hostname || !globMatches(rule.hostname, hostname)) return false;
   }
   if (rule.path) {
-    if (!pathname || !globToRegExp(rule.path).test(pathname)) return false;
+    if (!pathname || !globMatches(rule.path, pathname)) return false;
   }
   if (rule.method) {
     if ((method || '').toUpperCase() !== rule.method.toUpperCase()) return false;
@@ -187,10 +188,9 @@ function ruleMatches(rule: InterceptMatchRule, hostname: string, pathname: strin
   return true;
 }
 
-/** Convert a simple glob (`*` wildcard) to a full-match regex. */
-function globToRegExp(glob: string): RegExp {
-  const escaped = glob.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*');
-  return new RegExp(`^${escaped}$`);
+/** Does a simple glob (`*` wildcard) match the whole value? Runs on RE2, so matching is linear time. */
+function globMatches(glob: string, value: string): boolean {
+  return compileGlob(glob)?.test(value) ?? false;
 }
 
 /**
@@ -222,10 +222,10 @@ export function holdMatches(flow: HeldFlow, phase: Phase): boolean {
   }
 
   if (armed.matchHostname) {
-    if (!hostname || !globToRegExp(armed.matchHostname).test(hostname)) return false;
+    if (!hostname || !globMatches(armed.matchHostname, hostname)) return false;
   }
   if (armed.matchPath) {
-    if (!pathname || !globToRegExp(armed.matchPath).test(pathname)) return false;
+    if (!pathname || !globMatches(armed.matchPath, pathname)) return false;
   }
   if (armed.matchMethod) {
     if ((flow.method || '').toUpperCase() !== armed.matchMethod.toUpperCase()) return false;

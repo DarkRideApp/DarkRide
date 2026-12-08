@@ -1965,6 +1965,8 @@ describe('registerAllTools', () => {
       addFile('com/google/common/Utils.java', 'API_URL = "https://google.com/api"');
       addFile('androidx/core/Widget.java', 'API_URL = "https://android.com/sdk"');
       addFile('com/disney/network/Client.java', 'API_URL = "https://cdn.disney.com/img"');
+      // A line that sends a backtracking engine exponential on (a+)+$.
+      addFile('com/example/Long.java', 'a'.repeat(24) + 'b');
       sdb.close();
     });
 
@@ -2010,6 +2012,32 @@ describe('registerAllTools', () => {
         query: 'API_URL',
       });
       expect(result.results).toHaveLength(4);
+    });
+
+    // Regexes from the caller run on RE2 (linear time), never on V8's backtracking engine.
+    it('a catastrophic regex returns quickly', async () => {
+      const start = performance.now();
+      const result = await registry.executeTool('search_apk_code', { versionId: 1, query: '(a+)+$', useRegex: true });
+      expect(performance.now() - start).toBeLessThan(200);
+      expect(result.results).toEqual([]);
+    }, 60_000);
+
+    it('refuses lookahead and backreferences with an error naming the limit', async () => {
+      for (const query of ['API_URL(?= =)', '(API)_\\1']) {
+        const result = await registry.executeTool('search_apk_code', { versionId: 1, query, useRegex: true });
+        expect(result.error).toMatch(/Invalid regex pattern/);
+        expect(result.error).toMatch(/RE2/);
+      }
+    });
+
+    it('normal regexes still match, case-insensitively', async () => {
+      const result = await registry.executeTool('search_apk_code', { versionId: 1, query: 'api_url = "https://[a-z]+\\.disney', useRegex: true });
+      expect(result.results).toHaveLength(2);
+    });
+
+    it('plain text with regex characters is still a literal search', async () => {
+      const result = await registry.executeTool('search_apk_code', { versionId: 1, query: 'api.disney.com/v1"' });
+      expect(result.results).toHaveLength(1);
     });
   });
 

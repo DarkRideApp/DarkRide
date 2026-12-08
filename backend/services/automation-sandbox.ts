@@ -10,6 +10,7 @@ import ivm from 'isolated-vm';
 import crypto from 'crypto';
 import { createLoggers } from '../logs';
 import type { DeviceAPI, HttpAPI } from '../../shared/types/automation';
+import { compileCallerRegexWithFlags } from './caller-regex';
 
 const { log } = createLoggers('automation-sandbox');
 
@@ -276,7 +277,9 @@ export async function executeInSandbox(
       for (const key of ['hostname', 'path', 'method', 'url'] as const) {
         const val = filter[key];
         if (val && typeof val === 'object' && val.__isRegex) {
-          filter[key] = new RegExp(val.source, val.flags);
+          // Matched on the host for every captured request, so it runs on RE2 (linear time).
+          // A pattern RE2 cannot compile throws back into the script with the reason.
+          filter[key] = compileCallerRegexWithFlags(String(val.source), String(val.flags ?? ''));
         }
       }
 

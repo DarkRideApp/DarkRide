@@ -18,6 +18,7 @@ import type { FileStorageService } from '../services/file-storage';
 import { adbShell } from '../services/device-manager';
 import { safeJoinInside } from '../utils/safe-path';
 import { createLoggers } from '../logs';
+import { compileCallerRegex, CallerRegexError } from '../services/caller-regex';
 import { broadcastToAll } from '../websocket/index';
 import {
   lookupVersionMeta,
@@ -65,6 +66,30 @@ function openAnalysisDb(dbPath: string): Database.Database | null {
     error(`Failed to open analysis DB at ${dbPath}: ${err.message}`);
     return null;
   }
+}
+
+/**
+ * Line matcher for the code and assets searches. With `regex=true` the query runs on
+ * RE2 (linear time); a pattern RE2 cannot compile, or one over the length limit, gets
+ * a 400 and null. Plain text is escaped to a literal, which V8 matches in linear time.
+ */
+function queryMatcherOr400(
+  query: string,
+  useRegex: boolean,
+  caseSensitive: boolean,
+  res: { status(code: number): { json(body: unknown): unknown } },
+): { test(line: string): boolean } | null {
+  const text = String(query);
+  if (useRegex) {
+    try {
+      return compileCallerRegex(text, { ignoreCase: !caseSensitive });
+    } catch (err) {
+      if (!(err instanceof CallerRegexError)) throw err;
+      res.status(400).json({ success: false, error: err.message });
+      return null;
+    }
+  }
+  return new RegExp(text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), caseSensitive ? '' : 'i');
 }
 
 /** Text-viewable file extensions */
@@ -335,6 +360,8 @@ export function registerAnalysisEndpoints(
       res.status(400).json({ success: false, error: 'q query parameter is required' });
       return;
     }
+    const regex = queryMatcherOr400(query, useRegex, caseSensitive, res);
+    if (!regex) return;
 
     const dbPath = resolveDbPath(db, versionId);
     if (!dbPath) {
@@ -372,18 +399,6 @@ export function registerAnalysisEndpoints(
       }> = [];
       let total = 0;
 
-      const escapeRegex = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      const flags = (caseSensitive ? '' : 'i') + 'g';
-      let regex: RegExp;
-      if (useRegex) {
-        try {
-          regex = new RegExp(query, flags);
-        } catch {
-          regex = new RegExp(escapeRegex(query), flags);
-        }
-      } else {
-        regex = new RegExp(escapeRegex(query), flags);
-      }
 
       for (const file of files) {
         if (total >= MAX_RESULTS) break;
@@ -400,8 +415,6 @@ export function registerAnalysisEndpoints(
         for (let i = 0; i < lines.length; i++) {
           if (total >= MAX_RESULTS) break;
 
-          // Reset regex lastIndex for each line
-          regex.lastIndex = 0;
           if (regex.test(lines[i])) {
             const contextStart = Math.max(0, i - 1);
             const contextEnd = Math.min(lines.length - 1, i + 1);
@@ -1180,6 +1193,8 @@ export function registerAnalysisEndpoints(
 
     const caseSensitive = req.query.caseSensitive !== 'false';
     const useRegex = req.query.regex === 'true';
+    const regex = queryMatcherOr400(query, useRegex, caseSensitive, res);
+    if (!regex) return;
 
     const apkInfo = resolveApkPath(versionId);
     if (!apkInfo) {
@@ -1207,19 +1222,6 @@ export function registerAnalysisEndpoints(
         }
       }
 
-      // Build regex
-      const escapeRegex = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      const flags = caseSensitive ? '' : 'i';
-      let regex: RegExp;
-      if (useRegex) {
-        try {
-          regex = new RegExp(query, flags);
-        } catch {
-          regex = new RegExp(escapeRegex(query), flags);
-        }
-      } else {
-        regex = new RegExp(escapeRegex(query), flags);
-      }
 
       const MAX_RESULTS = 200;
       const results: Array<{
@@ -1277,7 +1279,6 @@ export function registerAnalysisEndpoints(
             limited = true;
             break;
           }
-          regex.lastIndex = 0;
           if (regex.test(entry.path)) {
             filenameMatchedPaths.add(`${row.apkName}::${entry.path}`);
             results.push({
@@ -1339,8 +1340,7 @@ export function registerAnalysisEndpoints(
 
             const lines = text.split('\n');
             for (let i = 0; i < lines.length; i++) {
-              regex.lastIndex = 0;
-              if (regex.test(lines[i])) {
+                  if (regex.test(lines[i])) {
                 const contextStart = Math.max(0, i - 1);
                 const contextEnd = Math.min(lines.length - 1, i + 1);
                 const context: string[] = [];

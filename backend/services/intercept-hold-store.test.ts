@@ -156,6 +156,27 @@ describe('intercept-hold-store', () => {
       expect(holdMatches(makeFlow({ url: 'https://a.com/v2/thing' }), 'request')).toBe(false);
     });
 
+    // A glob like *a*a*a*a*b is polynomial on a backtracking engine (seconds on this path);
+    // matching runs on RE2, so it stays linear.
+    it('a pathological path glob matches quickly', () => {
+      const url = `https://a.com/${'a'.repeat(120)}c`;
+      setArmed({ enabled: true, matchPath: '/*a*a*a*a*b' });
+      let start = performance.now();
+      expect(holdMatches(makeFlow({ url }), 'request')).toBe(false);
+      expect(performance.now() - start).toBeLessThan(200);
+
+      setArmed({ enabled: true, rules: [{ path: '/*a*a*a*a*b' }] });
+      start = performance.now();
+      expect(holdMatches(makeFlow({ url }), 'request')).toBe(false);
+      expect(performance.now() - start).toBeLessThan(200);
+    }, 60_000);
+
+    it('glob characters other than * stay literal', () => {
+      setArmed({ enabled: true, matchPath: '/v1/(x)[y].json' });
+      expect(holdMatches(makeFlow({ url: 'https://a.com/v1/(x)[y].json' }), 'request')).toBe(true);
+      expect(holdMatches(makeFlow({ url: 'https://a.com/v1/x.json' }), 'request')).toBe(false);
+    });
+
     it('matches method case-insensitively', () => {
       setArmed({ enabled: true, matchMethod: 'post' });
       expect(holdMatches(makeFlow({ method: 'POST' }), 'request')).toBe(true);

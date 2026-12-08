@@ -45,7 +45,7 @@ export interface InterceptResult {
   responseBody?: string | null;
 }
 
-function matchesField(filter: string | RegExp, value: string): boolean {
+function matchesField(filter: string | { test(value: string): boolean }, value: string): boolean {
   if (typeof filter === 'string') return value.includes(filter);
   return filter.test(value);
 }

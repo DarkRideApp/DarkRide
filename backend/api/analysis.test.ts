@@ -466,10 +466,10 @@ describe('Analysis API Endpoints', () => {
       expect(data.results.length).toBeGreaterThan(0);
     });
 
-    it('falls back to literal on invalid regex with regex=true', async () => {
+    it('refuses an invalid regex with regex=true with a 400 naming the problem', async () => {
       const res = await request(app).get('/v1/apps/analysis/1/search?q=[invalid&regex=true');
-      expect(res.status).toBe(200);
-      // Should not crash
+      expect(res.status).toBe(400);
+      expect(res.body.error).toMatch(/Invalid regex pattern/);
     });
 
     it('combines caseSensitive=false and regex=true', async () => {
@@ -480,6 +480,74 @@ describe('Analysis API Endpoints', () => {
       const data = res.body.data;
       expect(data.results.length).toBeGreaterThan(0);
       expect(data.results[0].content).toContain('MainActivity');
+    });
+  });
+
+  // Caller regexes run on RE2 (linear time). `(a+)+$` against `aaaa…b` takes
+  // seconds on a backtracking engine; the timeout keeps a regression bounded.
+  describe('caller regexes on the code and assets searches', () => {
+    const EVIL = encodeURIComponent('(a+)+$');
+    const EVIL_RUN = 'a'.repeat(24) + 'b';
+
+    it('code search: a catastrophic regex returns quickly', async () => {
+      const dbPath = path.join(tmpDir, 'data', 'apks', 'com.example.app', 'analysis', '100', 'source.db');
+      const sqlite = new Database(dbPath);
+      sqlite.prepare('INSERT INTO files (id, path, source, size, content, language) VALUES (?, ?, ?, ?, ?, ?)')
+        .run(50, 'com/example/app/Long.java', 'jadx', EVIL_RUN.length, zlib.zstdCompressSync(Buffer.from(EVIL_RUN)), 'java');
+      sqlite.close();
+
+      const start = performance.now();
+      const res = await request(app).get(`/v1/apps/analysis/1/search?q=${EVIL}&regex=true`);
+      expect(performance.now() - start).toBeLessThan(200);
+      expect(res.status).toBe(200);
+      expect(res.body.data.total).toBe(0);
+    }, 60_000);
+
+    it('code search: lookahead and backreferences get a 400 naming the limit', async () => {
+      for (const q of ['API_KEY(?= =)', '(API)_\\1']) {
+        const res = await request(app).get(`/v1/apps/analysis/1/search?q=${encodeURIComponent(q)}&regex=true`);
+        expect(res.status).toBe(400);
+        expect(res.body.error).toMatch(/RE2/);
+      }
+    });
+
+    it('code search: an over-long regex gets a 400 naming the cap', async () => {
+      const res = await request(app).get(`/v1/apps/analysis/1/search?q=${'a'.repeat(5000)}&regex=true`);
+      expect(res.status).toBe(400);
+      expect(res.body.error).toMatch(/too long.*limit is \d+/);
+    });
+
+    describe('assets search', () => {
+      beforeEach(() => {
+        const apkDir = path.join(tmpDir, 'data', 'apks', 'com.example.app');
+        fs.mkdirSync(apkDir, { recursive: true });
+        const zip = new AdmZip();
+        zip.addFile('assets/config.json', Buffer.from('{"endpoint":"https://api.example.com/v3"}'));
+        zip.addFile(`assets/${EVIL_RUN}`, Buffer.from(EVIL_RUN));
+        zip.writeZip(path.join(apkDir, '100_1.0.0.apk'));
+      });
+
+      it('a catastrophic regex returns quickly', async () => {
+        const start = performance.now();
+        const res = await request(app).get(`/v1/apps/analysis/1/assets/search?q=${EVIL}&regex=true`);
+        expect(performance.now() - start).toBeLessThan(200);
+        expect(res.status).toBe(200);
+        expect(res.body.data.results).toEqual([]);
+      }, 60_000);
+
+      it('lookbehind gets a 400', async () => {
+        const res = await request(app).get(`/v1/apps/analysis/1/assets/search?q=${encodeURIComponent('(?<=api)\\.example')}&regex=true`);
+        expect(res.status).toBe(400);
+        expect(res.body.error).toMatch(/RE2/);
+      });
+
+      it('normal regexes still match file names and content', async () => {
+        const byName = await request(app).get(`/v1/apps/analysis/1/assets/search?q=${encodeURIComponent('config\\.json$')}&regex=true`);
+        expect(byName.status).toBe(200);
+        expect(byName.body.data.results.map((r: any) => r.path)).toEqual(['assets/config.json']);
+        const byContent = await request(app).get(`/v1/apps/analysis/1/assets/search?q=${encodeURIComponent('/v\\d"')}&regex=true`);
+        expect(byContent.body.data.results).toEqual([expect.objectContaining({ path: 'assets/config.json', matchType: 'content' })]);
+      });
     });
   });
 

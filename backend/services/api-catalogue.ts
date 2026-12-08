@@ -3,6 +3,10 @@ import { apiEndpoints, apiEndpointGroups, apiEndpointSessions, apiEndpointGroupP
 import type { AppDatabase } from '../db/index';
 import { detectGraphQL } from '../../shared/lib/graphql-detect';
 import { broadcastToAll } from '../websocket/index';
+import { compileCallerRegex, type CallerRegex } from './caller-regex';
+import { createLoggers } from '../logs';
+
+const { log } = createLoggers('api-catalogue');
 
 const MAX_SAMPLE_BODY = 2048;
 
@@ -11,23 +15,28 @@ const MAX_SAMPLE_BODY = 2048;
 interface CompiledPattern {
   groupId: number;
   patternId: number;
-  regex: RegExp;
+  regex: CallerRegex;
 }
 
 let patternCache: CompiledPattern[] = [];
 
-export function compilePattern(pattern: string, patternType: string): RegExp {
+/**
+ * Compile a group pattern. Every type runs on RE2 (linear time), so a stored
+ * pattern cannot stall traffic ingest however it is written.
+ * @throws CallerRegexError when the pattern is too long or RE2 cannot compile it.
+ */
+export function compilePattern(pattern: string, patternType: string): CallerRegex {
   if (patternType === 'regex') {
-    return new RegExp(pattern);
+    return compileCallerRegex(pattern);
   }
   if (patternType === 'wildcard') {
     // *.example.com → ^.*\.example\.com$
     const escaped = pattern.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*');
-    return new RegExp(`^${escaped}$`);
+    return compileCallerRegex(`^${escaped}$`);
   }
   // exact
   const escaped = pattern.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  return new RegExp(`^${escaped}$`);
+  return compileCallerRegex(`^${escaped}$`);
 }
 
 export function refreshPatternCache(db: AppDatabase): void {
@@ -48,8 +57,10 @@ export function refreshPatternCache(db: AppDatabase): void {
         patternId: row.id,
         regex: compilePattern(row.pattern, row.patternType),
       });
-    } catch {
-      // skip invalid patterns
+    } catch (err) {
+      // A stored pattern that no longer compiles (for example one saved before patterns ran on RE2)
+      // is skipped; the rest still apply.
+      log(`Skipping API group pattern ${row.id} (group ${row.groupId}): ${err instanceof Error ? err.message : String(err)}`);
     }
   }
 }
@@ -602,7 +613,7 @@ export function applyGroupPatterns(db: AppDatabase, groupId: number): number {
   const compiled = patterns.map(p => {
     try { return compilePattern(p.pattern, p.patternType); }
     catch { return null; }
-  }).filter((r): r is RegExp => r !== null);
+  }).filter((r): r is CallerRegex => r !== null);
 
   let count = 0;
   for (const ep of ungrouped) {

@@ -26,6 +26,7 @@ import { BridgeErrorCode } from '../../shared/types/automation';
 import { DeviceHTTPImpl, NoopDeviceHTTP } from './device-http';
 import { DeviceFridaImpl, NoopDeviceFrida } from './device-frida';
 import type { TrafficHookRegistry } from './traffic-hook-registry';
+import { cachedCallerRegex } from './caller-regex';
 
 const { log, error } = createLoggers('device-api');
 
@@ -1307,14 +1308,14 @@ export class DeviceAPIImpl implements DeviceAPI {
     if (selector.text !== undefined && node.text !== selector.text) return false;
     if (selector.textContains !== undefined && !node.text.includes(selector.textContains)) return false;
     if (selector.textStartsWith !== undefined && !node.text.startsWith(selector.textStartsWith)) return false;
-    if (selector.textMatches !== undefined && !new RegExp(selector.textMatches).test(node.text)) return false;
+    if (selector.textMatches !== undefined && !cachedCallerRegex(selector.textMatches).test(node.text)) return false;
     if (selector.resourceId !== undefined && node.resourceId !== selector.resourceId) return false;
-    if (selector.resourceIdMatches !== undefined && !new RegExp(selector.resourceIdMatches).test(node.resourceId)) return false;
+    if (selector.resourceIdMatches !== undefined && !cachedCallerRegex(selector.resourceIdMatches).test(node.resourceId)) return false;
     if (selector.className !== undefined && node.className !== selector.className) return false;
-    if (selector.classNameMatches !== undefined && !new RegExp(selector.classNameMatches).test(node.className)) return false;
+    if (selector.classNameMatches !== undefined && !cachedCallerRegex(selector.classNameMatches).test(node.className)) return false;
     if (selector.description !== undefined && node.description !== selector.description) return false;
     if (selector.descriptionContains !== undefined && !node.description.includes(selector.descriptionContains)) return false;
-    if (selector.descriptionMatches !== undefined && !new RegExp(selector.descriptionMatches).test(node.description)) return false;
+    if (selector.descriptionMatches !== undefined && !cachedCallerRegex(selector.descriptionMatches).test(node.description)) return false;
     if (selector.clickable !== undefined && node.clickable !== selector.clickable) return false;
     if (selector.enabled !== undefined && node.enabled !== selector.enabled) return false;
     return true;

@@ -56,7 +56,7 @@ Every proxy route needs `core.proxies:manage`. Each route that returns a proxy (
 | `deviceId`, `sessionId` | Scope to one device or capture session |
 | `sortBy`, `sortDir` | `capturedAt` (default), `requestMethod`, `requestUrl`, `responseStatus`, `durationMs`, `bodySize`; `asc` / `desc` |
 | `search` | Substring over URL, bodies and headers |
-| `hostname`, `path` | Host substring or regex; path regex (tree navigator) |
+| `hostname`, `path` | Host substring or RE2 regex; path RE2 regex (tree navigator). A regex RE2 cannot compile gets a 400 |
 | `methodInclude`, `methodExclude` | Comma list of `GET POST PUT DELETE GQL PROTO CONNECT OPTIONS WS DNS TLS_FAIL`. GET/POST exclude GraphQL and protobuf; `TLS_FAIL` is a CONNECT with status 0 |
 | `statusCodes` | Comma list of exact codes. Takes priority over `statusGroups` |
 | `statusGroups` | Comma list of `1xx`..`5xx` |
@@ -66,6 +66,18 @@ Every proxy route needs `core.proxies:manage`. Each route that returns a proxy (
 | `method`, `status`, `type` | Legacy single-value filters (one method, one status century, `http`/`websocket`) |
 
 Classification comes from `shared/lib/traffic-classify.ts`, the same code the Traffic table uses, and is stored per row at capture time. Unknown values in the comma lists are ignored.
+
+### Regex patterns you supply
+
+Every regex you pass to DarkRide runs on [RE2](https://github.com/google/re2/wiki/Syntax), which matches in time linear in the input, so no pattern can stall the server. RE2 has no lookahead (`(?=`, `(?!`), lookbehind (`(?<=`, `(?<!`) or backreferences (`\1`), and a pattern is at most 1000 characters. These apply to:
+
+- `GET /v1/traffic/list` `hostname` and `path`, `GET /v1/traffic/search` `url`, and the `hostname` and `path` of `POST /v1/traffic/rules`;
+- `regex` patterns of `POST /v1/api-catalogue/groups/:id/patterns` (MCP `add_api_group_pattern`); `exact` and `wildcard` patterns run on RE2 too;
+- `GET /v1/apps/analysis/:versionId/search` and `.../assets/search` with `regex=true`, and the `search_apk_code` tool with `useRegex`;
+- in automations, the `*Matches` fields of a UI selector and a RegExp passed as a traffic hook filter (`i`, `m` and `s` flags are kept);
+- the hostname and path globs of intercept hold rules.
+
+A pattern that is too long or that RE2 cannot compile is refused with a 400 (or a tool or script error) whose message names the problem; it is not run on another engine. The `urlFilter` deep filter and the saved-traffic URL filter keep their substring fallback. A catalogue pattern already stored that no longer compiles is skipped at startup with a log line, and the other patterns still apply; delete and re-add it in a form RE2 accepts.
 
 ### Saved Traffic
 
