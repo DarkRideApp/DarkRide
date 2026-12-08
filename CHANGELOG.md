@@ -28,6 +28,7 @@ All notable user-facing changes to DarkRide are recorded here. The format follow
 
 ### Changed
 
+- **The automation passcode is shown only to callers with `core.automations:execute`.** `GET /v1/automation/list` and `/view/:id` leave it out for read-only callers, because the passcode lets anyone run the automation.
 - **`rewrite_url` intercept rules need a signed-in UI user.** API keys, OAuth tokens and MCP clients get a 403 when they create, change, toggle or import one; the agent tools and `device.http.intercept()` in automation scripts never write one. When any rule, hook or held-flow verdict moves a request to another scheme, host or port, or sets the Host header to another host, the capture addon now drops the app's own credential headers, as browsers do on a cross-origin redirect; values the rule sets itself are kept. Restart the capture proxy for the addon change.
 - **Automations written over MCP keep an author.** `create_automation`, `update_automation_code` and `patch_automation_code` used to leave the script without an author, so it could not use gated calls until someone saved it in the editor. Over MCP the caller now becomes the author, as when saving in the editor, and the script's tool access is capped by the token's own scopes (never the owner's full set). From the in-app agent, which has no caller identity, the author is still cleared as before.
 - **`darkride_api_get` is no longer offered to the in-app agent**, which could never run it.
@@ -72,6 +73,8 @@ All notable user-facing changes to DarkRide are recorded here. The format follow
 
 ### Fixed
 
+- **`POST /v1/automation/run/:id` needs a sign-in again.** The sign-in allow-list matched every path under `/v1/automation/run`, and a route's scope was only checked when a caller was present, so anyone who could reach DarkRide, including any web page open in a browser on the same machine, could run any automation by id. Only the passcode routes are public now, and a route that names a scope answers 401 to an anonymous caller wherever it sits.
+- **Passcode triggers no longer run disabled automations**, and the passcode is compared in constant time.
 - **Put-back capture values can no longer leave for another server through a proxy.** An `https` request sent through an `http://` proxy (stored or inline) was sent to the proxy in clear, Authorization, cookies and body included; it now always goes through a CONNECT tunnel. A request that puts back captured values to a plain `http` URL is no longer sent through an inline proxy at all.
 - **A proxied request no longer re-sends its body to another origin on a 307 or 308.** The redirect is returned instead of followed, and an explicit `Host` header is no longer carried to the new origin on any redirect.
 - **A `Host` header can no longer send a replay to another site.** TLS now always names the URL's host, and a replay that puts back captured values under a `Host` header for another host is refused. Before, Node took the TLS name from the `Host` header, so a shared server or CDN could deliver the request, and the host's client certificate, to another site.
