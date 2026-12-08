@@ -158,7 +158,7 @@ Key details:
 
 ### mitmproxy Bridge
 
-`python/mitmproxy_bridge.py` hooks into mitmproxy to forward traffic to the Node.js backend via webhook. Features:
+`python/mitmproxy_bridge.py` hooks into mitmproxy to forward traffic to the Node.js backend via webhook. Each callback carries the backend's per-process bridge secret in `X-DarkRide-Bridge-Token`; the backend passes it to the mitmdump it starts in the `DARKRIDE_BRIDGE_TOKEN` environment variable (see `backend/auth/bridge-token.ts` and "Capture addon callbacks" in `docs/api.md`). Features:
 
 - Request/response capture with headers and bodies
 - WebSocket traffic capture (registered from 101 responses, not `websocket_start` which doesn't exist in mitmproxy 12.x)

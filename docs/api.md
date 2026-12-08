@@ -48,6 +48,8 @@ Every proxy route needs `core.proxies:manage`. Each route that returns a proxy (
 | POST | /v1/traffic/ws-end | Close WebSocket connection |
 | GET | /v1/traffic/ws-messages/:trafficId | List WebSocket frames for a connection, oldest first (`limit` 1-1000, default 50; `offset`; `direction`) |
 
+**Capture addon callbacks.** `POST /v1/traffic/ingest`, `/v1/traffic/intercept`, `/v1/traffic/request-started`, `/v1/traffic/ws-start`, `/v1/traffic/ws-message`, `/v1/traffic/ws-end` and `/v1/intercept/hold` are called by the capture addon that DarkRide runs inside mitmdump. They accept a call without a signed-in user only when it arrives on a loopback socket **and** carries the `X-DarkRide-Bridge-Token` header with the backend's bridge secret. The backend makes a new random secret each time it starts, keeps it in memory only, and passes it to each capture mitmdump it starts through the `DARKRIDE_BRIDGE_TOKEN` environment variable, never on the command line. The source address is the socket's, not one taken from `X-Forwarded-For`. A call that fails either check is treated as an ordinary API call and needs a session or token with `core.traffic:manage`; with neither it gets a 401. A mitmdump that DarkRide did not start, or one left running from before a backend restart, holds no valid secret, so its callbacks are refused: captured traffic from it is not recorded, held flows are forwarded unchanged, and automation hooks see no traffic.
+
 `GET /v1/traffic/list` query parameters. Filters combine with AND. All run in SQL, and `total` counts every matching row, except the regex filters `hostname` (when it is a regex), `path` and `urlFilter`: those are matched in JavaScript under a time budget (see **Regex patterns you supply**).
 
 | Param | Meaning |

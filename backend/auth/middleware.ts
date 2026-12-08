@@ -4,6 +4,7 @@ import { sessions, users } from '../db/schema';
 import { scopeMatches } from './scope-matcher';
 import { authenticateBearer, type AuthUser } from './bearer';
 import { runWithCaller } from './request-caller';
+import { BRIDGE_TOKEN_HEADER, bridgeTokenMatches } from './bridge-token';
 import type { BetterSQLite3Database } from 'drizzle-orm/better-sqlite3';
 
 export type { AuthUser };
@@ -37,12 +38,17 @@ export function createAuthMiddleware(
   db: BetterSQLite3Database<any>,
   allowlist: Array<string | RegExp>,
   /**
-   * Paths that bypass auth only when the request originates from the loopback
-   * interface. Used for internal service-to-service callbacks (e.g. mitmproxy
-   * bridge posting traffic to /v1/traffic/*). Safe even when HOST=0.0.0.0
-   * because loopback source IPs can't be spoofed across the network.
+   * Internal callback paths of the mitmproxy capture addon. A request to one
+   * of these skips user auth only when BOTH hold: it arrived on a loopback
+   * socket, and it carries the per-process bridge secret in the
+   * X-DarkRide-Bridge-Token header (see bridge-token.ts). Loopback alone is
+   * not enough: X-Forwarded-For under `trust proxy`, a reverse proxy on the
+   * same host, or a forward proxy on the same host all make a remote client
+   * look local. Anything else falls through to normal bearer/session auth.
    */
   loopbackOnlyPaths: string[] = [],
+  /** The bridge secret to accept. Empty or missing: the bypass never opens. */
+  bridgeToken?: string,
 ) {
   const isLoopback = (ip: string | undefined): boolean =>
     ip === '127.0.0.1' || ip === '::1' || ip === '::ffff:127.0.0.1';
@@ -53,11 +59,15 @@ export function createAuthMiddleware(
     const next = (): void => runWithCaller(req.authUser, () => nextHandler());
     const path = req.path;
 
-    // Loopback-only bypass — trust internal callbacks from the same host.
-    // Lets the mitmproxy bridge post traffic without plumbing a token.
+    // Capture-addon callbacks: loopback socket AND the bridge secret. The
+    // socket address is used, not req.ip, which `trust proxy` takes from
+    // X-Forwarded-For.
     for (const p of loopbackOnlyPaths) {
       if (path === p || path.startsWith(p + '/')) {
-        if (isLoopback(req.ip)) { next(); return; }
+        if (
+          isLoopback(req.socket?.remoteAddress) &&
+          bridgeTokenMatches(req.headers[BRIDGE_TOKEN_HEADER], bridgeToken)
+        ) { next(); return; }
         break;
       }
     }

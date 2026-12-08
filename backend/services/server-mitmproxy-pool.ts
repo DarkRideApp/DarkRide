@@ -96,6 +96,8 @@ export class ServerMitmproxyPool {
     const confdir = getMitmproxyConfdir();
 
     // Server-side instance: no WireGuard, no webhook, no intercept config.
+    // It makes no callbacks, so it is deliberately not given the bridge
+    // secret (bridge-token.ts) that capture instances get.
     // Just a forward proxy whose `tls_start_server` hook applies the
     // selected fingerprint to outbound TLS.
     const args = [
