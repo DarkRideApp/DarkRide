@@ -60,17 +60,40 @@ class ScriptedResolver:
         return [(family, socket.SOCK_STREAM, 6, "", (addr, port))]
 
 
-def _connect(guard, server, resolver):
+class FakeProbe:
+    """Stands in for the guard's TCP probe: records each address tried; the ones in `down` refuse."""
+
+    def __init__(self, down=()):
+        self.down = set(down)
+        self.tried = []
+
+    async def __call__(self, host, port, **_kw):
+        self.tried.append(host)
+        if host in self.down:
+            raise ConnectionRefusedError(f"refused {host}")
+
+        class Writer:
+            def close(self):
+                pass
+
+            async def wait_closed(self):
+                pass
+
+        return None, Writer()
+
+
+def _connect(guard, server, resolver, probe=None):
     data = ServerConnectionHookData(client=None, server=server)
+    probe = probe or FakeProbe()
 
     async def go():
         loop = asyncio.get_running_loop()
-        with patch.object(loop, "getaddrinfo", resolver):
+        with patch.object(loop, "getaddrinfo", resolver), patch.object(mitm_private_guard.asyncio, "open_connection", probe):
             await guard.server_connect(data)
 
     with patch.object(mitm_private_guard.ctx, "log", create=True):
         asyncio.run(go())
-    return data
+    return probe
 
 
 def test_rebinding_name_is_pinned_to_the_address_that_was_checked():
@@ -96,13 +119,55 @@ def test_name_that_resolves_privately_is_refused():
         assert server.error == PRIVATE_ADDRESS_ERROR, answer
 
 
-def test_any_private_answer_among_several_is_refused():
-    async def two(host, port, **_kw):
-        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("198.51.100.7", port)),
-                (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("::1", port, 0, 0))]
+def _answers(*addresses):
+    async def resolve(host, port, **_kw):
+        return [(socket.AF_INET6 if ":" in a else socket.AF_INET, socket.SOCK_STREAM, 6, "", (a, port)) for a in addresses]
+    return resolve
+
+
+def test_any_private_answer_among_several_is_refused_before_anything_connects():
     server = Server(address=("mixed.example", 80))
-    _connect(PrivateAddressGuard(), server, two)
+    probe = _connect(PrivateAddressGuard(), server, _answers("198.51.100.7", "::1"))
     assert server.error == PRIVATE_ADDRESS_ERROR
+    assert probe.tried == []
+
+
+def test_tries_each_checked_address_in_order_and_pins_the_first_that_answers():
+    server = Server(address=("multi.example", 443))
+    probe = _connect(PrivateAddressGuard(), server, _answers("198.51.100.7", "2001:4860::1", "203.0.113.9"),
+                     FakeProbe(down={"198.51.100.7"}))
+    assert probe.tried == ["198.51.100.7", "2001:4860::1"]
+    assert server.error is None and server.address == ("2001:4860::1", 443)
+
+
+def test_refuses_with_a_connect_error_when_no_checked_address_answers():
+    server = Server(address=("dark.example", 443))
+    probe = _connect(PrivateAddressGuard(), server, _answers("198.51.100.7", "203.0.113.9"),
+                     FakeProbe(down={"198.51.100.7", "203.0.113.9"}))
+    assert probe.tried == ["198.51.100.7", "203.0.113.9"]
+    assert server.error == "cannot connect to dark.example:443: no address answered"
+    assert server.address == ("dark.example", 443)
+
+
+def test_name_entry_is_dropped_on_disconnect_and_keyed_by_connection_id():
+    guard = PrivateAddressGuard()
+    server = Server(address=("public.example", 80))
+    _connect(guard, server, ScriptedResolver({"public.example": ["198.51.100.7"]}))
+    assert guard._names == {server.id: "public.example"}
+    guard.server_disconnected(ServerConnectionHookData(client=None, server=server))
+    assert guard._names == {}
+    assert server.address == ("public.example", 80)
+
+
+def test_upstream_proxy_connection_is_skipped_and_logged():
+    guard = PrivateAddressGuard()
+    server = Server(address=("127.0.0.1", 80))
+    server.via = ("http", ("198.51.100.7", 8080))
+    data = ServerConnectionHookData(client=None, server=server)
+    with patch.object(mitm_private_guard.ctx, "log", create=True) as log:
+        asyncio.run(guard.server_connect(data))
+    assert server.error is None
+    assert "upstream proxy" in log.warn.call_args.args[0]
 
 
 def test_private_ip_literal_is_refused_and_public_one_left_alone():
@@ -188,12 +253,14 @@ def mitmdump_with(tmp_path):
     stub.write_text(DNS_STUB)
     procs = []
 
-    def start(*scripts):
+    def start(*scripts, options=()):
         port = _free_port()
         args = [str(mitmdump), "--set", f"confdir={tmp_path}", "--listen-host", "127.0.0.1",
                 "--listen-port", str(port), "-s", str(stub)]
         for script in scripts:
             args += ["-s", str(script)]
+        for option in options:
+            args += ["--set", option]
         proc = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         procs.append(proc)
         deadline = time.time() + 20
@@ -233,3 +300,104 @@ def test_real_mitmdump_without_the_guard_reaches_loopback(mitmdump_with, loopbac
     proxy = mitmdump_with()
     assert " 200 " in _through_proxy(proxy, f"rebind.example:{loopback_server}")
     assert _Recorder.hits == ["/secret"]
+
+
+# Test-only addon: lets the loopback test server through the guard (it is private, and the guard is right
+# to refuse it in production). It reaches the guard through the addon chain of this mitmdump process only.
+LOOPBACK_ALLOWED = '''
+from mitmproxy import ctx
+class LetTheLoopbackTestServerThrough:
+    def running(self):
+        guard = ctx.master.addons.get("privateaddressguard")
+        strict = guard.is_private
+        guard.is_private = lambda ip: ip != "127.0.0.1" and strict(ip)
+addons = [LetTheLoopbackTestServerThrough()]
+'''
+
+
+def _self_signed(tmp_path, name):
+    import datetime
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.x509.oid import NameOID
+
+    key = ec.generate_private_key(ec.SECP256R1())
+    subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, name)])
+    now = datetime.datetime.now(datetime.timezone.utc)
+    cert = (x509.CertificateBuilder().subject_name(subject).issuer_name(subject).public_key(key.public_key())
+            .serial_number(x509.random_serial_number()).not_valid_before(now - datetime.timedelta(days=1))
+            .not_valid_after(now + datetime.timedelta(days=1))
+            .add_extension(x509.SubjectAlternativeName([x509.DNSName(name)]), critical=False)
+            .sign(key, hashes.SHA256()))
+    cert_path, key_path = tmp_path / "server.crt", tmp_path / "server.key"
+    cert_path.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+    key_path.write_bytes(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                                           serialization.NoEncryption()))
+    return cert_path, key_path
+
+
+@pytest.fixture
+def tls_server(tmp_path):
+    """A TLS server on 127.0.0.1 that records the SNI of each handshake and the request lines it gets."""
+    import ssl
+
+    cert, key = _self_signed(tmp_path, "public.example")
+    seen = {"sni": [], "requests": []}
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(cert, key)
+    context.set_alpn_protocols(["http/1.1"])
+    context.sni_callback = lambda _sock, name, _ctx: seen["sni"].append(name)
+    listener = socket.create_server(("127.0.0.1", 0))
+    stop = threading.Event()
+
+    def serve():
+        listener.settimeout(0.2)
+        while not stop.is_set():
+            try:
+                conn, _ = listener.accept()
+            except OSError:
+                continue
+            try:
+                with context.wrap_socket(conn, server_side=True) as tls:
+                    tls.settimeout(5)
+                    request = tls.recv(4096).decode(errors="replace")
+                    seen["requests"].append(request.split("\r\n", 1)[0])
+                    tls.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\nConnection: close\r\n\r\npublic ok")
+            except (OSError, ssl.SSLError):
+                pass  # the guard's reachability probe connects and closes without a handshake
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    yield listener.getsockname()[1], seen
+    stop.set()
+    thread.join(timeout=5)
+    listener.close()
+
+
+def test_real_mitmdump_with_the_bridge_pins_tls_and_keeps_the_name_as_sni(mitmdump_with, tls_server, tmp_path):
+    import ssl
+
+    port, seen = tls_server
+    hook = tmp_path / "loopback_allowed.py"
+    hook.write_text(LOOPBACK_ALLOWED)
+    # The same scripts, in the same order and with the same options, as ServerMitmproxyPool.spawnArgs()
+    # (backend/services/server-mitmproxy-pool.ts; its test pins that order), after the two test-only addons.
+    proxy = mitmdump_with(hook, HERE / "mitm_private_guard.py", HERE / "mitmproxy_bridge.py",
+                          options=["node_webhook=", "tls_profile=chrome"])
+
+    with socket.create_connection(("127.0.0.1", proxy), timeout=15) as raw:
+        raw.sendall(f"CONNECT public.example:{port} HTTP/1.1\r\nHost: public.example:{port}\r\n\r\n".encode())
+        assert " 200 " in raw.recv(4096).decode(errors="replace").split("\r\n", 1)[0]
+        client = ssl.create_default_context()
+        client.check_hostname = False
+        client.verify_mode = ssl.CERT_NONE
+        with client.wrap_socket(raw, server_hostname="public.example") as tls:
+            tls.sendall(b"GET /hello HTTP/1.1\r\nHost: public.example\r\nConnection: close\r\n\r\n")
+            body = b""
+            while chunk := tls.recv(4096):
+                body += chunk
+
+    assert body.startswith(b"HTTP/1.1 200") and body.endswith(b"public ok")
+    assert seen["requests"] == ["GET /hello HTTP/1.1"]
+    assert seen["sni"] == ["public.example"]  # the name, not 127.0.0.1

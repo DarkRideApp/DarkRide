@@ -63,13 +63,39 @@ def is_private_ip(address: str) -> bool:
 
 
 class PrivateAddressGuard:
+    # Seconds to wait for each checked address to accept a TCP connection.
+    PROBE_TIMEOUT_S = 5.0
+
     def __init__(self):
-        # Upstream connection -> the name it was opened for, while it points at the checked address.
+        # Upstream connection id -> the name it was opened for, while it points at the checked address.
         self._names = {}
+        # The private-address check. An instance attribute so a test addon loaded into the same
+        # mitmdump can let a loopback test server through; nothing outside the process can change it.
+        self.is_private = is_private_ip
+
+    async def _first_reachable(self, addresses, port):
+        """The first address (in resolver order) that accepts a TCP connection, or None. Each probe is closed at once."""
+        for address in addresses:
+            try:
+                _reader, writer = await asyncio.wait_for(asyncio.open_connection(address, port), self.PROBE_TIMEOUT_S)
+            except (OSError, asyncio.TimeoutError):
+                continue
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except OSError:
+                pass
+            return address
+        return None
 
     async def server_connect(self, data):
         server = data.server
-        if not server.address or server.via:
+        if not server.address:
+            return
+        if server.via:
+            # An upstream proxy resolves the target itself, so there is nothing to pin here. These
+            # instances never run in upstream mode; if one ever does, this guard does not cover it.
+            ctx.log.warn(f"[DarkRide] private-address guard skipped {server.address[0]}: connection goes via an upstream proxy")
             return
         host, port = server.address[0], server.address[1]
         try:
@@ -78,7 +104,7 @@ class PrivateAddressGuard:
         except ValueError:
             literal = False
         if literal:
-            if is_private_ip(host):
+            if self.is_private(host):
                 server.error = PRIVATE_ADDRESS_ERROR
             return
         try:
@@ -87,13 +113,19 @@ class PrivateAddressGuard:
             # Do not let mitmproxy try the name again on its own: a second lookup is what rebinding needs.
             server.error = f"cannot resolve {host}: {e}"
             return
-        addresses = [info[4][0] for info in infos]
-        if not addresses or any(is_private_ip(a) for a in addresses):
+        addresses = list(dict.fromkeys(info[4][0] for info in infos))
+        # Every answer is checked before anything connects to any of them.
+        if not addresses or any(self.is_private(a) for a in addresses):
             ctx.log.info(f"[DarkRide] refused upstream {host}:{port}: private or internal address")
             server.error = PRIVATE_ADDRESS_ERROR
             return
-        self._names[id(server)] = host
-        server.address = (addresses[0], port)
+        # mitmproxy would try each address in turn; do the same, then pin the one that answered.
+        address = await self._first_reachable(addresses, port)
+        if address is None:
+            server.error = f"cannot connect to {host}:{port}: no address answered"
+            return
+        self._names[server.id] = host
+        server.address = (address, port)
 
     def server_connected(self, data):
         self._restore(data.server)
@@ -101,8 +133,12 @@ class PrivateAddressGuard:
     def server_connect_error(self, data):
         self._restore(data.server)
 
+    def server_disconnected(self, data):
+        # Normally already restored; this drops the entry of a connection that never got that far.
+        self._restore(data.server)
+
     def _restore(self, server):
-        host = self._names.pop(id(server), None)
+        host = self._names.pop(server.id, None)
         if host is not None and server.address:
             # Server refuses an address change once the connection is open, to stop an addon from
             # believing it can move a live connection. This one does not move: the socket stays on the
