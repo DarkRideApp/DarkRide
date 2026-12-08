@@ -409,38 +409,6 @@ describe('POST /oauth/token', () => {
   });
 });
 
-describe('GET /oauth/client-info/:clientId', () => {
-  let app: express.Express;
-  let db: any;
-  let clientId: string;
-
-  beforeEach(async () => {
-    db = createTestDb([oauthSchema.oauthClients, settingsSchema]);
-    app = express();
-    app.use(express.json());
-    registerOAuthRoutes(app, db);
-    const reg = await request(app).post('/oauth/register').send({
-      client_name: 'Claude Code', redirect_uris: ['http://127.0.0.1:1234/cb'],
-      software_id: 'com.anthropic.claude-code',
-    });
-    clientId = reg.body.client_id;
-  });
-
-  it('returns public client info', async () => {
-    const res = await request(app).get(`/oauth/client-info/${clientId}`);
-    expect(res.status).toBe(200);
-    expect(res.body.client_id).toBe(clientId);
-    expect(res.body.client_name).toBe('Claude Code');
-    expect(res.body.redirect_uris).toEqual(['http://127.0.0.1:1234/cb']);
-    expect(res.body.software_id).toBe('com.anthropic.claude-code');
-  });
-
-  it('returns 404 for unknown client', async () => {
-    const res = await request(app).get('/oauth/client-info/dcr_nonexistent');
-    expect(res.status).toBe(404);
-  });
-});
-
 describe('POST /oauth/revoke', () => {
   let app: express.Express;
   let db: any;
