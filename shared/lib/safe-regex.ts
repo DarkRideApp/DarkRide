@@ -249,9 +249,13 @@ export function escapeRegexLiteral(text: string): string {
 }
 
 /**
- * Full-match matcher for a simple `*` glob (hold rules' hostname and path), on RE2.
- * `*` is "anything"; every other character is literal (`?` included).
- * @throws CallerRegexError when the glob is too long or too complex.
+ * Full-match matcher for a glob (hold rules' hostname and path, catalogue
+ * wildcards), on RE2, with the same meaning as Python's fnmatch, which the
+ * capture addon uses for the same hold rules: `*` is any run of characters, `?`
+ * is exactly one character, and every other character is literal (a backslash
+ * included). fnmatch's character sets (`[seq]`, `[!seq]`) are refused rather
+ * than reimplemented, so the two can never disagree about a glob.
+ * @throws CallerRegexError when the glob is too long, too complex or uses `[` or `]`.
  */
 export function compileGlob(glob: string): CallerRegex {
   if (typeof glob !== 'string') throw new CallerRegexError('Glob must be a string');
@@ -260,8 +264,15 @@ export function compileGlob(glob: string): CallerRegex {
       `Glob is too long (${glob.length} characters; the limit is ${MAX_CALLER_REGEX_LENGTH})`,
     );
   }
-  const body = glob.split('*').map(escapeRegexLiteral).join('.*');
-  const compiled = compileCallerRegex(`^${body}$`, { maxLength: Infinity });
+  if (/[[\]]/.test(glob)) {
+    throw new CallerRegexError('Glob character sets ([...]) are not supported; use * for any run of characters or ? for one.');
+  }
+  let body = '';
+  for (const ch of glob) {
+    body += ch === '*' ? '.*' : ch === '?' ? '.' : escapeRegexLiteral(ch);
+  }
+  // dotAll: fnmatch's * and ? match a newline too.
+  const compiled = compileCallerRegex(`^${body}$`, { dotAll: true, maxLength: Infinity });
   return { source: glob, test: compiled.test };
 }
 

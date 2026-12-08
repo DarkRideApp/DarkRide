@@ -77,14 +77,16 @@ Every regex you pass to DarkRide runs on [RE2](https://github.com/google/re2/wik
 These apply to:
 
 - `GET /v1/traffic/list` `hostname` and `path`, `GET /v1/traffic/search` `url`, and the `hostname` and `path` of `POST /v1/traffic/rules`;
-- `regex` patterns of `POST /v1/api-catalogue/groups/:id/patterns` (MCP `add_api_group_pattern`). `exact` and `wildcard` patterns run on RE2 too; the length limit counts the pattern as written, and in a `wildcard` only `*` is special (`?` and every other character are literal);
+- `regex` patterns of `POST /v1/api-catalogue/groups/:id/patterns` (MCP `add_api_group_pattern`). `exact` and `wildcard` patterns run on RE2 too; the length limit counts the pattern as written, and a `wildcard` is a glob (see below);
 - `GET /v1/apps/analysis/:versionId/search` and `.../assets/search` with `regex=true`, and the `search_apk_code` tool with `useRegex`;
 - in automations, the `*Matches` fields of a UI selector and a RegExp passed as a traffic hook filter (the `i`, `m` and `s` flags are kept; `y` is refused);
-- the hostname and path globs of intercept hold rules (`POST /v1/intercept/armed`, MCP `set_intercept_armed`): `*` is the only wildcard, a glob is checked when the config is set, and a config holds at most 50 rules.
+- the hostname and path globs of intercept hold rules (`POST /v1/intercept/armed`, MCP `set_intercept_armed`), checked when the config is set; a config holds at most 50 rules.
+
+Globs (hold rules and catalogue wildcards) mean what Python's `fnmatch` means, which the capture addon uses for the same rules: `*` is any run of characters, `?` is exactly one character, and everything else is literal. Character sets (`[abc]`, `[!a]`) are refused with a 400.
 
 A pattern that is too long, too complex or that RE2 cannot compile is refused with a 400 (or a tool or script error) whose message names the problem; it is not run on another engine. The `urlFilter` deep filter and the saved-traffic URL filter apply the same limits but keep their substring fallback: a pattern they cannot use matches as plain text. A catalogue pattern already stored that no longer compiles is skipped at startup and in apply-patterns with a log line, and the other patterns still apply; delete and re-add it in a form RE2 accepts.
 
-The APK code and assets searches and `search_apk_code` stop after 2 seconds and return what they found with `truncated: true` and a `truncatedReason`; narrow the search with a source or path filter. In regex mode they skip lines longer than 4000 characters (minified code, embedded data) and report how many in `skippedLongLines`; a plain-text search still reads those lines.
+When `GET /v1/traffic/list` has to match `hostname` or `path` as a regex and runs out of its 2-second budget, it returns the newest matches found so far with `truncated: true`, a `truncatedReason` and `totalIsLowerBound: true` (more rows may match than `total` says); the Traffic page shows a "partial results" note. The APK code and assets searches and `search_apk_code` stop after 2 seconds and return what they found with `truncated: true` and a `truncatedReason`; narrow the search with a source or path filter. In regex mode they skip lines longer than 4000 characters (minified code, embedded data) and report how many in `skippedLongLines`; a plain-text search still reads those lines.
 
 ### Saved Traffic
 

@@ -10,6 +10,7 @@ import type { TrafficEntryMessage, TrafficRequestStartedMessage, WebSocketFrameM
 import type { TrafficHookRegistry } from '../services/traffic-hook-registry';
 import { deriveTrafficColumns } from '../../shared/lib/traffic-classify';
 import { deepFilterConditions, parseDeepFilters } from './traffic-filters';
+import { SearchBudget, searchLimits } from '../services/search-budget';
 import { cachedCallerRegex, callerRegexProblem, compileCallerRegex, CallerRegexError, type CallerRegex } from '../services/caller-regex';
 
 const { log, error: logError } = createLoggers('traffic-api');
@@ -341,7 +342,7 @@ export function registerTrafficEndpoints(db: AppDatabase, hookRegistry?: Traffic
   }, { requires: ['core.traffic:manage'] });
 
   // GET /v1/traffic/list — list traffic with filtering & pagination
-  registerEndpoint('GET', '/v1/traffic/list', (req, res) => {
+  registerEndpoint('GET', '/v1/traffic/list', async (req, res) => {
     const limit = parseInt(req.query.limit as string, 10) || 50;
     const offset = parseInt(req.query.offset as string, 10) || 0;
     const deviceId = req.query.deviceId as string | undefined;
@@ -455,31 +456,33 @@ export function registerTrafficEndpoints(db: AppDatabase, hookRegistry?: Traffic
       return;
     }
 
-    // Fallback: JS filtering for hostname/path regex
-    let results = whereClause
-      ? db.select().from(capturedTraffic).where(whereClause).all()
-      : db.select().from(capturedTraffic).all();
+    // Fallback: JS filtering for hostname/path regex. Rows are read newest first and
+    // matched under a time budget, so a costly pattern on a large capture cannot hold
+    // the event loop; when the budget runs out the newest matches found so far are returned.
+    const fallbackQuery = db.select().from(capturedTraffic);
+    const rows = (whereClause ? fallbackQuery.where(whereClause) : fallbackQuery)
+      .orderBy(desc(capturedTraffic.capturedAt))
+      .all();
 
-    if (hostname && !hostnameInSql) {
-      const hostnameRegex = hostnameFilterRegex!;
-      results = results.filter((r) => {
-        // Use the pre-extracted hostname column; fall back to URL parsing
-        const h = r.hostname ?? (() => { try { return new URL(r.requestUrl).hostname; } catch { return ''; } })();
-        return hostnameRegex.test(h);
-      });
+    const budget = new SearchBudget();
+    const hostOf = (r: typeof rows[number]) =>
+      // Use the pre-extracted hostname column; fall back to URL parsing
+      r.hostname ?? (() => { try { return new URL(r.requestUrl).hostname; } catch { return ''; } })();
+    const pathOf = (r: typeof rows[number]) => { try { return new URL(r.requestUrl).pathname; } catch { return null; } };
+    const results: typeof rows = [];
+    for (const r of rows) {
+      if (budget.expired()) break;
+      await budget.maybeYield();
+      if (hostnameFilterRegex && !hostnameFilterRegex.test(hostOf(r))) continue;
+      if (pathFilterRegex) {
+        const p = pathOf(r);
+        if (p === null || !pathFilterRegex.test(p)) continue;
+      }
+      results.push(r);
     }
-
-    if (pathFilter) {
-      const pathRegex = pathFilterRegex!;
-      results = results.filter((r) => {
-        try {
-          const urlObj = new URL(r.requestUrl);
-          return pathRegex.test(urlObj.pathname);
-        } catch {
-          return false;
-        }
-      });
-    }
+    const truncatedReason = budget.truncatedReason
+      ? `Filtering stopped after ${searchLimits.timeBudgetMs} ms; these are the newest matches found so far. Narrow the hostname or path filter.`
+      : null;
 
     // Sort
     const dirMul = sortDir === 'asc' ? 1 : -1;
@@ -501,7 +504,8 @@ export function registerTrafficEndpoints(db: AppDatabase, hookRegistry?: Traffic
       results.sort((a, b) => {
         const timeA = a.capturedAt ? new Date(a.capturedAt).getTime() : 0;
         const timeB = b.capturedAt ? new Date(b.capturedAt).getTime() : 0;
-        return dirMul * (timeB - timeA);
+        // Same direction as the SQL path: desc (the default) is newest first.
+        return dirMul * (timeA - timeB);
       });
     }
 
@@ -514,6 +518,8 @@ export function registerTrafficEndpoints(db: AppDatabase, hookRegistry?: Traffic
         total,
         limit,
         offset,
+        // Out of time: total counts the matches found, and more rows may match.
+        ...(truncatedReason ? { truncated: true, truncatedReason, totalIsLowerBound: true } : {}),
       },
     });
   }, { requires: ['core.traffic:read'] });

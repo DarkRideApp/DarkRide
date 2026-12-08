@@ -1,4 +1,7 @@
 import { describe, it, expect } from 'vitest';
+import { spawnSync } from 'child_process';
+import fs from 'fs';
+import path from 'path';
 import {
   MAX_CALLER_REGEX_LENGTH,
   MAX_CALLER_REGEX_PROGRAM_SIZE,
@@ -125,12 +128,19 @@ describe('compileGlob', () => {
     expect(g.test('api.example.com.evil')).toBe(false);
   });
 
-  it('keeps every character other than * literal, ? included', () => {
-    expect(compileGlob('/a(b)[c].d')!.test('/a(b)[c].d')).toBe(true);
-    expect(compileGlob('/a(b)[c].d')!.test('/abcXd')).toBe(false);
-    expect(compileGlob('/x?y')!.test('/x?y')).toBe(true);
-    expect(compileGlob('?x')!.test('?x')).toBe(true);
-    expect(compileGlob('/x?y')!.test('/y')).toBe(false);
+  it('treats ? as exactly one character and every other character as literal', () => {
+    expect(compileGlob('/a(b){c}.d+')!.test('/a(b){c}.d+')).toBe(true);
+    expect(compileGlob('/a(b){c}.d+')!.test('/abcXd')).toBe(false);
+    expect(compileGlob('/x?y')!.test('/xQy')).toBe(true);
+    expect(compileGlob('/x?y')!.test('/xy')).toBe(false);
+    expect(compileGlob('?x')!.test('ax')).toBe(true);
+    expect(compileGlob('?x')!.test('x')).toBe(false);
+  });
+
+  it('refuses character sets, which fnmatch would read differently', () => {
+    for (const g of ['/v1/[abc]', '/v1/[!a]/*', 'a]b']) {
+      expect(() => compileGlob(g)).toThrow(/character sets/);
+    }
   });
 
   it('applies the length cap', () => {
@@ -176,5 +186,77 @@ describe('translateUnicodeEscapes', () => {
 
   it('lets a \\u pattern compile and match', () => {
     expect(compileCallerRegex('caf\\u00e9').test('café')).toBe(true);
+  });
+});
+
+// The capture addon matches the same hold globs with Python's fnmatch. Both
+// engines must agree on every glob Node accepts, or a flow could be held by one
+// and released by the other.
+// fnmatch is in the standard library, so any Python 3 will do: DARKRIDE_TEST_PYTHON,
+// else the repo's .venv, else python3 on PATH. The table is skipped without one.
+function findPython(): string | null {
+  const candidates = [process.env.DARKRIDE_TEST_PYTHON, path.resolve('.venv/bin/python'), 'python3'];
+  for (const c of candidates) {
+    if (!c) continue;
+    if (c.includes('/') && !fs.existsSync(c)) continue;
+    const r = spawnSync(c, ['-I', '-c', 'import fnmatch'], { encoding: 'utf8' });
+    if (r.status === 0) return c;
+  }
+  return null;
+}
+const python = findPython();
+
+const GLOB_CASES: Array<[string, string]> = [
+  ['*.example.com', 'api.example.com'],
+  ['*.example.com', 'example.com'],
+  ['*.example.com', 'api.example.com.evil'],
+  ['api.example.com', 'apiXexample.com'],
+  ['/v1/*', '/v1/users/9'],
+  ['/v1/*', '/v2/users'],
+  ['/v1/?', '/v1/a'],
+  ['/v1/?', '/v1/ab'],
+  ['/v1/?', '/v1/'],
+  ['?x', 'ax'],
+  ['?x', 'x'],
+  ['/x?y', '/x?y'],
+  ['/a(b){c}.d+', '/a(b){c}.d+'],
+  ['/a(b){c}.d+', '/abcXd'],
+  ['/a|b', '/a|b'],
+  ['/a|b', '/a'],
+  ['/^$', '/^$'],
+  ['/back\\slash', '/back\\slash'],
+  ['/back\\slash', '/backslash'],
+  ['*a*a*a*b', 'aaaab'],
+  ['*a*a*a*b', 'aaaac'],
+  ['/a*', '/a\nb'],
+  ['/a?b', '/a\nb'],
+  ['', ''],
+  ['', 'x'],
+  ['/v1/(x)?/*', '/v1/(x)y/z'],
+  ['*', ''],
+  ['caf\u00e9/*', 'caf\u00e9/menu'],
+  ['/\u00e9?', '/\u00e9x'],
+];
+
+describe.skipIf(!python)('compileGlob agrees with Python fnmatch', () => {
+  it('gives the same answer for every glob in the table', () => {
+    const script = 'import sys, json, fnmatch; print(json.dumps([fnmatch.fnmatch(v, g) for g, v in json.loads(sys.stdin.read())]))';
+    const r = spawnSync(python!, ['-I', '-c', script], { input: JSON.stringify(GLOB_CASES), encoding: 'utf8' });
+    expect(r.status, r.stderr).toBe(0);
+    const expected: boolean[] = JSON.parse(r.stdout);
+    const actual = GLOB_CASES.map(([g, v]) => compileGlob(g).test(v));
+    const disagreements = GLOB_CASES
+      .map(([g, v], i) => ({ g, v, node: actual[i], python: expected[i] }))
+      .filter((c) => c.node !== c.python);
+    expect(disagreements).toEqual([]);
+  });
+
+  it('refuses every glob that fnmatch reads as a character set', () => {
+    const script = 'import sys, json, fnmatch; print(json.dumps([fnmatch.translate(g) for g in json.loads(sys.stdin.read())]))';
+    const globs = ['/v1/[abc]', '/v1/[!a]/*', '[a-z]*'];
+    const r = spawnSync(python!, ['-I', '-c', script], { input: JSON.stringify(globs), encoding: 'utf8' });
+    // fnmatch turns each into a regex class, which Node would not mirror, so Node refuses them.
+    for (const t of JSON.parse(r.stdout) as string[]) expect(t).toMatch(/\[/);
+    for (const g of globs) expect(() => compileGlob(g)).toThrow(/character sets/);
   });
 });

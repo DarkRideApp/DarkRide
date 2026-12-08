@@ -171,10 +171,13 @@ describe('intercept-hold-store', () => {
       expect(performance.now() - start).toBeLessThan(200);
     }, 60_000);
 
-    it('glob characters other than * stay literal', () => {
-      setArmed({ enabled: true, matchPath: '/v1/(x)[y].json' });
-      expect(holdMatches(makeFlow({ url: 'https://a.com/v1/(x)[y].json' }), 'request')).toBe(true);
-      expect(holdMatches(makeFlow({ url: 'https://a.com/v1/x.json' }), 'request')).toBe(false);
+    it('glob characters other than * and ? stay literal; ? is one character', () => {
+      setArmed({ enabled: true, matchPath: '/v1/(x)+.json' });
+      expect(holdMatches(makeFlow({ url: 'https://a.com/v1/(x)+.json' }), 'request')).toBe(true);
+      expect(holdMatches(makeFlow({ url: 'https://a.com/v1/xx.json' }), 'request')).toBe(false);
+      setArmed({ enabled: true, matchPath: '/v?/thing' });
+      expect(holdMatches(makeFlow({ url: 'https://a.com/v1/thing' }), 'request')).toBe(true);
+      expect(holdMatches(makeFlow({ url: 'https://a.com/v12/thing' }), 'request')).toBe(false);
     });
 
     it('matches method case-insensitively', () => {

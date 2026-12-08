@@ -7,7 +7,7 @@
  * The inputs are sized so a backtracking engine takes seconds on each one,
  * which the per-test timeout keeps bounded.
  */
-import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import request from 'supertest';
 import express from 'express';
 import { BetterSQLite3Database } from 'drizzle-orm/better-sqlite3';
@@ -17,6 +17,7 @@ import { registerTrafficEndpoints, resetFilterRules } from './traffic';
 import { registerApiCatalogueEndpoints } from './api-catalogue';
 import { refreshPatternCache } from '../services/api-catalogue';
 import { createTestDb } from '../test-utils/create-test-db';
+import { searchLimits } from '../services/search-budget';
 
 vi.mock('../websocket/index', () => ({ broadcastToAll: vi.fn() }));
 
@@ -123,12 +124,19 @@ describe('caller regexes on traffic and catalogue routes run on RE2', () => {
       expect(res.status).toBe(201);
     });
 
-    it('treats ? in a wildcard as a literal character', async () => {
+    it('treats ? in a wildcard as exactly one character, and refuses [sets]', async () => {
       const id = await addGroup();
       await request(app).post(`/v1/api-catalogue/groups/${id}/patterns`).send({ pattern: '?x.example.com', patternType: 'wildcard' }).expect(201);
-      await request(app).post('/v1/traffic/ingest').send({ request: { method: 'GET', url: 'https://x.example.com/a', headers: {} }, response: { status: 200, body: '' } }).expect(200);
-      const row = db.select().from(schema.apiEndpoints).all().find(r => r.hostname === 'x.example.com');
-      expect(row?.groupId ?? null).toBeNull();
+      for (const url of ['https://ax.example.com/a', 'https://x.example.com/a']) {
+        await request(app).post('/v1/traffic/ingest').send({ request: { method: 'GET', url, headers: {} }, response: { status: 200, body: '' } }).expect(200);
+      }
+      const rows = db.select().from(schema.apiEndpoints).all();
+      expect(rows.find(r => r.hostname === 'ax.example.com')?.groupId).toBe(id);
+      expect(rows.find(r => r.hostname === 'x.example.com')?.groupId ?? null).toBeNull();
+
+      const bad = await request(app).post(`/v1/api-catalogue/groups/${id}/patterns`).send({ pattern: 'api[0-9].example.com', patternType: 'wildcard' });
+      expect(bad.status).toBe(400);
+      expect(bad.body.error).toMatch(/character sets/);
     });
 
     it('normal patterns still group hostnames on ingest', async () => {
@@ -201,6 +209,43 @@ describe('caller regexes on traffic and catalogue routes run on RE2', () => {
       expect(result.body.data.total).toBe(0);
       expect(ms).toBeLessThan(FAST_MS);
     }, TIMEOUT);
+
+    describe('time budget', () => {
+      const saved = { ...searchLimits };
+      afterEach(() => Object.assign(searchLimits, saved));
+
+      it('stops a costly regex filter at the budget and returns the newest matches, flagged partial', async () => {
+        searchLimits.timeBudgetMs = 100;
+        const base = Date.now() - 1_000_000;
+        const rows = Array.from({ length: 2000 }, (_, i) => ({
+          requestMethod: 'GET',
+          requestUrl: `https://api.example.com/${'x'.repeat(1100)}?n=${i}`,
+          hostname: 'api.example.com',
+          responseStatus: 200,
+          capturedAt: new Date(base + i * 1000),
+        }));
+        for (let i = 0; i < rows.length; i += 200) db.insert(capturedTraffic).values(rows.slice(i, i + 200)).run();
+
+        const { result, ms } = await timed(() => request(app).get('/v1/traffic/list').query({ path: 'x.{999}', limit: 5 }));
+        expect(ms).toBeLessThan(1000);
+        expect(result.status).toBe(200);
+        const data = result.body.data;
+        expect(data.truncated).toBe(true);
+        expect(data.totalIsLowerBound).toBe(true);
+        expect(data.truncatedReason).toMatch(/Narrow the hostname or path filter/);
+        expect(data.total).toBeGreaterThan(0);
+        expect(data.total).toBeLessThan(2000);
+        // Newest first: the scan starts from the most recent capture, and the default sort shows it first.
+        expect(data.items[0].requestUrl).toMatch(/n=1999$/);
+      }, TIMEOUT);
+
+      it('a filter that finishes in time is not flagged', async () => {
+        seedTraffic(db, 'https://api.example.com/v1/users/9');
+        const res = await request(app).get('/v1/traffic/list').query({ path: '^/v1/' });
+        expect(res.body.data.truncated).toBeUndefined();
+        expect(res.body.data.total).toBe(1);
+      });
+    });
 
     it('refuses a backreference with a 400', async () => {
       const res = await request(app).get('/v1/traffic/list').query({ path: '/(v\\d)/\\1' });

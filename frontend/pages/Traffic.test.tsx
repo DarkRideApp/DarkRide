@@ -269,6 +269,23 @@ describe('Traffic page — scope props', () => {
   });
 });
 
+describe('Traffic page — partial results', () => {
+  it('says the results are partial when the server stopped a regex filter early', async () => {
+    const ws = createMockWs();
+    ws.sendRestApi.mockImplementation((_m: string, path: string) => Promise.resolve(path.startsWith('/v1/traffic/list')
+      ? { status: 200, body: { data: { items: mockEntries, total: mockEntries.length, truncated: true, truncatedReason: 'x', totalIsLowerBound: true } } }
+      : { status: 200, body: {} }));
+    renderPage(ws);
+    expect(await screen.findByTestId('traffic-partial-notice')).toHaveTextContent(/Partial results.*Narrow the filter/);
+  });
+
+  it('shows no notice for a complete result', async () => {
+    renderPage();
+    await waitFor(() => screen.getByTestId('traffic-table'));
+    expect(screen.queryByTestId('traffic-partial-notice')).not.toBeInTheDocument();
+  });
+});
+
 describe('Traffic page — host/path tree', () => {
   beforeEach(() => localStorage.clear());
 

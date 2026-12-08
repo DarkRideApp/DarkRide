@@ -90,6 +90,12 @@ describe('Interactive Intercept API', () => {
       expect(res.status).toBe(400);
     });
 
+    it('refuses a glob with a character set, which the addon would read differently', async () => {
+      const res = await request(app).post('/v1/intercept/armed').send({ enabled: true, rules: [{ hostname: 'api[12].example.com' }] });
+      expect(res.status).toBe(400);
+      expect(res.body.error).toMatch(/rules\[0\]\.hostname glob: .*character sets/);
+    });
+
     it('accepts globs with regex characters, which match literally', async () => {
       const res = await request(app).post('/v1/intercept/armed').send({ enabled: true, rules: [{ path: '/v1/(x)?/*' }] });
       expect(res.status).toBe(200);

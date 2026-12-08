@@ -205,6 +205,7 @@ export function Traffic({ scopeDeviceId = null, scopeSessionId = null }: Traffic
   const [entries, setEntries] = useState<CapturedTrafficEntry[]>([]);
   const [loading, setLoading] = useState(true);
   const [total, setTotal] = useState(0);
+  const [partialResults, setPartialResults] = useState(false);
   const [page, setPage] = useState(0);
   const [selectedId, setSelectedId] = useState<number | null>(null);
   const [wsFrames, setWsFrames] = useState<Map<number, WebSocketMessageEntry[]>>(new Map());
@@ -260,9 +261,12 @@ export function Traffic({ scopeDeviceId = null, scopeSessionId = null }: Traffic
       if (data?.items) {
         setEntries(data.items as CapturedTrafficEntry[]);
         setTotal(data.total || data.items.length);
+        // The server stops a costly hostname/path regex filter early and says so.
+        setPartialResults(data.truncated === true);
       } else {
         setEntries(data || []);
         setTotal(Array.isArray(data) ? data.length : 0);
+        setPartialResults(false);
       }
       // A fresh page-0 load already includes anything the banner was buffering.
       if (page === 0) setPendingLiveCount(0);
@@ -441,6 +445,12 @@ export function Traffic({ scopeDeviceId = null, scopeSessionId = null }: Traffic
 
   const selectedEntry = selectedId != null ? entries.find(e => e.id === selectedId) : null;
 
+  const partialNotice = !loading && partialResults ? (
+    <div className="traffic-partial-notice" role="status" data-testid="traffic-partial-notice" style={{ padding: '6px 24px' }}>
+      Partial results: filtering stopped early, so this shows the newest matches found. Narrow the filter to see them all.
+    </div>
+  ) : null;
+
   const pagination = !loading && entries.length > 0 ? (
     <div className="pagination" style={{ padding: '8px 24px' }}>
       <button className="btn btn-sm" disabled={page === 0} onClick={() => setPage(p => p - 1)}>
@@ -611,7 +621,7 @@ export function Traffic({ scopeDeviceId = null, scopeSessionId = null }: Traffic
           // updates), which the same predicate keeps consistent.
           clientSideFilter={true}
           initialFilters={initialFilters ?? undefined}
-          footer={pagination}
+          footer={partialNotice || pagination ? <>{partialNotice}{pagination}</> : null}
           onSortChange={handleSortChange}
           sortBy={sortBy}
           sortDir={sortDir}
