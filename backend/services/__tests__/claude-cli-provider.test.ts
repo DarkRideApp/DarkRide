@@ -1,45 +1,41 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { existsSync, mkdtempSync, rmSync, readFileSync } from 'fs';
-import { join } from 'path';
+import { existsSync, mkdtempSync, rmSync, readFileSync, statSync } from 'fs';
+import { join, dirname } from 'path';
 import { tmpdir } from 'os';
 import { spawn } from 'child_process';
-import { writeMcpConfigForSpawn, ClaudeCliProvider } from '../claude-cli-provider';
+import { writeTurnMcpConfig, removeTurnMcpConfig, ClaudeCliProvider } from '../claude-cli-provider';
 import { createTestDb } from '../../test-utils/create-test-db';
 import { users, apiKeys } from '../../db/schema';
 import { ApiKeyManager } from '../../auth/api-key-manager';
 import { eq, isNull, and } from 'drizzle-orm';
 
-describe('writeMcpConfigForSpawn', () => {
-  let dir: string;
-
-  afterEach(() => {
-    if (dir && existsSync(dir)) rmSync(dir, { recursive: true, force: true });
+describe('writeTurnMcpConfig', () => {
+  it('writes a config with the Bearer header into its own private temp directory', () => {
+    const path = writeTurnMcpConfig(3199, 'darkride_pat_fake');
+    try {
+      expect(path.startsWith(tmpdir())).toBe(true);
+      expect(statSync(path).mode & 0o777).toBe(0o600);
+      expect(statSync(dirname(path)).mode & 0o777).toBe(0o700);
+      const config = JSON.parse(readFileSync(path, 'utf8'));
+      expect(config.mcpServers.darkride.url).toBe('http://127.0.0.1:3199/mcp');
+      expect(config.mcpServers.darkride.headers.Authorization).toBe('Bearer darkride_pat_fake');
+    } finally {
+      removeTurnMcpConfig(path);
+    }
+    expect(existsSync(dirname(path))).toBe(false);
   });
 
-  it('writes a per-spawn config with Bearer header', () => {
-    dir = mkdtempSync(join(tmpdir(), 'claude-mcp-'));
-    const path = writeMcpConfigForSpawn({
-      baseDir: dir,
-      sessionId: 's1',
-      port: 3199,
-      bearerToken: 'darkride_pat_abc123',
-    });
-
-    expect(path).toMatch(/s1\.json$/);
-    expect(existsSync(path)).toBe(true);
-
-    const config = JSON.parse(readFileSync(path, 'utf8'));
-    expect(config.mcpServers.darkride.url).toBe('http://127.0.0.1:3199/mcp');
-    expect(config.mcpServers.darkride.headers.Authorization).toBe('Bearer darkride_pat_abc123');
-  });
-
-  it('writes to per-session paths so concurrent sessions do not clobber', () => {
-    dir = mkdtempSync(join(tmpdir(), 'claude-mcp-'));
-    const p1 = writeMcpConfigForSpawn({ baseDir: dir, sessionId: 's1', port: 3199, bearerToken: 'a' });
-    const p2 = writeMcpConfigForSpawn({ baseDir: dir, sessionId: 's2', port: 3199, bearerToken: 'b' });
-    expect(p1).not.toBe(p2);
-    expect(JSON.parse(readFileSync(p1, 'utf8')).mcpServers.darkride.headers.Authorization).toBe('Bearer a');
-    expect(JSON.parse(readFileSync(p2, 'utf8')).mcpServers.darkride.headers.Authorization).toBe('Bearer b');
+  it('gives concurrent turns separate paths', () => {
+    const p1 = writeTurnMcpConfig(3199, 'a');
+    const p2 = writeTurnMcpConfig(3199, 'b');
+    try {
+      expect(p1).not.toBe(p2);
+      expect(JSON.parse(readFileSync(p1, 'utf8')).mcpServers.darkride.headers.Authorization).toBe('Bearer a');
+      expect(JSON.parse(readFileSync(p2, 'utf8')).mcpServers.darkride.headers.Authorization).toBe('Bearer b');
+    } finally {
+      removeTurnMcpConfig(p1);
+      removeTurnMcpConfig(p2);
+    }
   });
 });
 
@@ -60,9 +56,11 @@ describe('ClaudeCliProvider — ephemeral PAT lifecycle', () => {
     }).run();
     apiKeyMgr = new ApiKeyManager(db as any);
     baseDir = mkdtempSync(join(tmpdir(), 'claude-test-'));
+    vi.stubEnv('TMPDIR', baseDir);
   });
 
   afterEach(() => {
+    vi.unstubAllEnvs();
     if (existsSync(baseDir)) rmSync(baseDir, { recursive: true, force: true });
   });
 

@@ -31,6 +31,41 @@ to the plan. They do not cover Claude Code, so they do not pay for `claude-cli`.
 credits run out, Anthropic answers "Your credit balance is too low", which the router treats
 as exhausted credits and moves on to the next model.
 
+### What the `claude-cli` agent can reach
+
+The CLI runs with `--permission-mode bypassPermissions`, so DarkRide limits what it can do
+instead of asking:
+
+- **DarkRide's MCP tools only.** `ToolSearch` is the only built-in Claude Code tool it gets
+  (`--tools`). Every built-in that reads, lists, searches or writes files, runs commands, starts
+  sub-agents, workflows or skills, or fetches from the web is also denied (`--disallowedTools`;
+  the list is `AGENT_DISALLOWED_TOOLS` in `backend/services/claude-cli-provider.ts`). A file
+  mention such as `@path/to/file` in a chat message is not read, and slash commands and skills
+  are off, so a message starting `/name` is sent to the model as plain text. The agent cannot
+  read local files, the server's database or configuration, or other users' chats.
+- **An empty working directory.** The CLI runs in a private, empty directory under the system
+  temp directory (`darkride-claude-agent-<uid>`), not in DarkRide's working directory. The same
+  directory is used for every turn, because the CLI files saved sessions by directory and
+  `--resume` needs to find them. DarkRide refuses to start a turn if that path is a symlink or
+  belongs to another user.
+- **A trimmed environment.** The CLI inherits only what it needs to run and log in: `PATH`,
+  `HOME`, `USER`, `LOGNAME`, `SHELL`, `TERM`, `TZ`, `TMPDIR`, `LANG`, `LANGUAGE`, `LC_*`, the
+  `XDG_*` base directories, CA and proxy variables, and anything starting `CLAUDE_` or
+  `ANTHROPIC_` (its own login and settings). DarkRide's own variables, such as secrets loaded
+  from `.env`, are not passed.
+- **A per-turn MCP config.** Each turn mints a short-lived key with the user's scopes and writes
+  the MCP config that carries it to a new private temp directory (`darkride-mcp-*`, mode 0700,
+  file 0600). The key is revoked and the directory deleted when the turn ends, whether it
+  succeeds, fails or is stopped. Earlier versions kept these files in `data/claude-mcp-configs/`;
+  DarkRide deletes that directory at start-up.
+
+The provider's tool self-test runs with the same tool flags, directory and environment, and asks
+the model to call `ToolSearch`.
+
+After upgrading to this version, the first message in each existing `claude-cli` chat starts a
+new CLI session: the CLI files sessions by working directory, so it cannot find the ones saved
+under DarkRide's directory. The model does not remember that chat's earlier turns.
+
 ### Request details by dialect
 
 - **Anthropic Messages**: sends `anthropic-version: 2023-06-01`. Omits `x-api-key` when no key

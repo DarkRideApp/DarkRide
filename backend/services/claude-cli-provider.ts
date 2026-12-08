@@ -1,6 +1,9 @@
 import { spawn, type ChildProcess } from 'child_process';
-import { writeFileSync, existsSync, mkdirSync, chmodSync, unlinkSync } from 'fs';
-import { join } from 'path';
+import {
+  writeFileSync, existsSync, mkdirSync, chmodSync, unlinkSync, mkdtempSync, rmSync, lstatSync,
+} from 'fs';
+import { join, dirname, basename } from 'path';
+import { tmpdir } from 'os';
 import { eq, isNotNull } from 'drizzle-orm';
 import { createLoggers } from '../logs';
 import type { ApiKeyManager } from '../auth/api-key-manager';
@@ -125,38 +128,188 @@ export function writeMcpConfig(port: number): string {
   return configPath;
 }
 
-export interface WriteMcpConfigArgs {
-  baseDir: string;
-  sessionId: string;
-  port: number;
-  bearerToken: string;
+/**
+ * Remove the directory where earlier versions kept per-turn MCP configs,
+ * inside the server's working directory. Any token in those files was
+ * revoked by the orphan sweep at boot; this deletes the files themselves.
+ */
+export function removeLegacyMcpConfigDir(dataDir: string = DATA_DIR): void {
+  try {
+    rmSync(join(dataDir, 'claude-mcp-configs'), { recursive: true, force: true });
+  } catch (err: any) {
+    logError(`Failed to remove legacy MCP config directory: ${err?.message ?? err}`);
+  }
+}
+
+// ── Agent sandbox ───────────────────────────────────────────────────
+//
+// The in-app agent runs the Claude CLI with `bypassPermissions`, so the
+// CLI's own built-in tools would act with the server's file access. The
+// agent must only reach DarkRide through its MCP tools, so:
+//   - ToolSearch is the only built-in tool, every built-in that reads,
+//     writes, lists or searches files, runs code, or reaches the network is
+//     also denied, `@path` mentions in the prompt cannot read files, and
+//     slash commands and skills are off (agentToolArgs);
+//   - the CLI runs in an empty directory of its own, not the server's
+//     working directory (which holds data/ and .env);
+//   - the CLI gets only the environment variables it needs to run and log in,
+//     not the server's secrets;
+//   - the per-turn MCP config (which carries a short-lived bearer token) is
+//     written to a fresh private temp directory outside the server's working
+//     directory and removed when the turn ends.
+
+/**
+ * The only built-in CLI tool the in-app agent gets (`--tools`). The model
+ * needs one built-in to call while the MCP handshake is still settling (see
+ * the note in `_attemptSend`), and ToolSearch touches no files, code or
+ * network. DarkRide's MCP tools are not built-ins and are unaffected.
+ */
+export const AGENT_BUILTIN_TOOLS: readonly string[] = Object.freeze(['ToolSearch']);
+
+/**
+ * Deny rules passed with `--disallowedTools`, as a second layer under the
+ * `--tools` allow-list in case a CLI version adds a tool to it.
+ *
+ * `Read(//**)` matters on its own: the CLI expands `@path` mentions in the
+ * prompt by reading the file, whatever `--tools` says, and that read obeys
+ * Read deny rules. `//**` covers every absolute path, which is what relative
+ * and `~` mentions resolve to.
+ */
+export const AGENT_DISALLOWED_TOOLS: readonly string[] = Object.freeze([
+  // `@path` mentions in the prompt
+  'Read(//**)',
+  // run code
+  'Bash', 'BashOutput', 'KillShell', 'PowerShell', 'Monitor', 'TaskStop',
+  // write files
+  'Edit', 'MultiEdit', 'Write', 'NotebookEdit',
+  // read, list or search files
+  'Read', 'Glob', 'Grep', 'LS', 'NotebookRead', 'LSP',
+  // sub-agents, workflows and skills (they carry their own tool sets)
+  'Task', 'Agent', 'Skill', 'Workflow', 'SendMessage', 'ListAgents', 'ReportFindings',
+  // network
+  'WebFetch', 'WebSearch',
+  // scheduling and worktrees
+  'CronCreate', 'CronDelete', 'CronList', 'ScheduleWakeup', 'EnterWorktree', 'ExitWorktree',
+]);
+
+/**
+ * The tool and command flags every agent CLI process gets: only ToolSearch
+ * among the built-ins, the deny rules above, and no slash commands or skills
+ * (a prompt starting `/name` would otherwise run that command or load that
+ * skill).
+ */
+export function agentToolArgs(): string[] {
+  return [
+    '--tools', ...AGENT_BUILTIN_TOOLS,
+    '--disallowedTools', ...AGENT_DISALLOWED_TOOLS,
+    '--disable-slash-commands',
+  ];
+}
+
+/** Exact environment variable names the CLI may inherit from the server. */
+const AGENT_ENV_NAMES = new Set([
+  'PATH', 'HOME', 'USER', 'LOGNAME', 'SHELL', 'TERM', 'TZ', 'TMPDIR',
+  'LANG', 'LANGUAGE',
+  'XDG_CONFIG_HOME', 'XDG_CACHE_HOME', 'XDG_DATA_HOME', 'XDG_STATE_HOME', 'XDG_RUNTIME_DIR',
+  'NODE_EXTRA_CA_CERTS', 'SSL_CERT_FILE', 'SSL_CERT_DIR',
+  'HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY', 'http_proxy', 'https_proxy', 'no_proxy',
+]);
+
+/**
+ * Prefixes the CLI may inherit: locale settings, and the CLI's own
+ * configuration and login (`CLAUDE_CONFIG_DIR`, `CLAUDE_CODE_*`,
+ * `ANTHROPIC_*`).
+ */
+const AGENT_ENV_PREFIXES = ['LC_', 'CLAUDE_', 'ANTHROPIC_'];
+
+/**
+ * Build the environment for an agent CLI process: only what the CLI needs to
+ * run and authenticate, never the server's own configuration or secrets.
+ */
+export function buildAgentEnv(
+  source: NodeJS.ProcessEnv,
+  oauthToken?: string,
+): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {};
+  for (const [name, value] of Object.entries(source)) {
+    if (value === undefined) continue;
+    if (AGENT_ENV_NAMES.has(name) || AGENT_ENV_PREFIXES.some((p) => name.startsWith(p))) {
+      env[name] = value;
+    }
+  }
+  if (oauthToken) env.CLAUDE_CODE_OAUTH_TOKEN = oauthToken;
+  return env;
 }
 
 /**
- * Write a per-spawn MCP config file for the subprocess. Path is unique per
- * sessionId so concurrent AI Assistant sessions don't clobber each other.
- * File is 0600, directory is 0700.
+ * Directory the agent CLI runs in. It is empty and private to this OS user,
+ * and it sits outside the server's working directory.
+ *
+ * It is stable rather than per turn on purpose: the CLI files its saved
+ * sessions by working directory, so `--resume` only finds a conversation's
+ * earlier turns when every turn runs in the same directory.
  */
-export function writeMcpConfigForSpawn(args: WriteMcpConfigArgs): string {
-  if (!existsSync(args.baseDir)) {
-    mkdirSync(args.baseDir, { recursive: true, mode: 0o700 });
-    try { chmodSync(args.baseDir, 0o700); } catch { /* best-effort on non-posix */ }
+export function agentWorkDir(): string {
+  const uid = typeof process.getuid === 'function' ? process.getuid() : undefined;
+  const dir = join(tmpdir(), `darkride-claude-agent${uid !== undefined ? `-${uid}` : ''}`);
+  if (!existsSync(dir)) {
+    mkdirSync(dir, { mode: 0o700 });
   }
-  const path = join(args.baseDir, `${args.sessionId}.json`);
+  // Refuse a directory someone else planted (shared /tmp): it must be a real
+  // directory, not a symlink, owned by us.
+  const st = lstatSync(dir);
+  if (!st.isDirectory() || st.isSymbolicLink()) {
+    throw new Error(`Claude agent work directory ${dir} is not a plain directory`);
+  }
+  if (uid !== undefined && st.uid !== uid) {
+    throw new Error(`Claude agent work directory ${dir} is owned by another user`);
+  }
+  try { chmodSync(dir, 0o700); } catch { /* best-effort on non-posix */ }
+  return dir;
+}
+
+/** Prefix of the per-turn temp directory that holds one MCP config file. */
+const TURN_CONFIG_DIR_PREFIX = 'darkride-mcp-';
+const TURN_CONFIG_FILE = 'mcp-config.json';
+
+/**
+ * Write a turn's MCP config, with its bearer token, into a fresh private temp
+ * directory (0700, file 0600) outside the server's working directory. Each
+ * turn gets its own directory, so concurrent turns never share a path.
+ */
+export function writeTurnMcpConfig(port: number, bearerToken: string): string {
+  const dir = mkdtempSync(join(tmpdir(), TURN_CONFIG_DIR_PREFIX));
+  try { chmodSync(dir, 0o700); } catch { /* best-effort on non-posix */ }
+  const path = join(dir, TURN_CONFIG_FILE);
   const config = {
     mcpServers: {
       darkride: {
         type: 'http',
-        url: `http://127.0.0.1:${args.port}/mcp`,
-        headers: {
-          Authorization: `Bearer ${args.bearerToken}`,
-        },
+        url: `http://127.0.0.1:${port}/mcp`,
+        headers: { Authorization: `Bearer ${bearerToken}` },
       },
     },
   };
-  writeFileSync(path, JSON.stringify(config, null, 2), { mode: 0o600 });
+  writeFileSync(path, JSON.stringify(config, null, 2), { mode: 0o600, flag: 'wx' });
   try { chmodSync(path, 0o600); } catch { /* best-effort on non-posix */ }
   return path;
+}
+
+/**
+ * Delete a turn's MCP config. When the file is one `writeTurnMcpConfig` made,
+ * its temp directory goes too; any other path only has the file unlinked.
+ */
+export function removeTurnMcpConfig(configPath: string): void {
+  const dir = dirname(configPath);
+  const ours = basename(configPath) === TURN_CONFIG_FILE
+    && dirname(dir) === tmpdir()
+    && basename(dir).startsWith(TURN_CONFIG_DIR_PREFIX);
+  try {
+    if (ours) rmSync(dir, { recursive: true, force: true });
+    else unlinkSync(configPath);
+  } catch {
+    // Already gone — no-op
+  }
 }
 
 // ── Claude CLI Process Manager ──────────────────────────────────────
@@ -239,13 +392,7 @@ export class ClaudeCliProvider {
       true, // internal
     );
 
-    const baseDir = join(DATA_DIR, 'claude-mcp-configs');
-    const configPath = writeMcpConfigForSpawn({
-      baseDir,
-      sessionId,
-      port: this.port,
-      bearerToken: key,
-    });
+    const configPath = writeTurnMcpConfig(this.port, key);
 
     log(`Minted ephemeral PAT keyId=${keyId} for userId=${userId} session=${sessionId}`);
     return { keyId, configPath };
@@ -274,12 +421,7 @@ export class ClaudeCliProvider {
       true, // internal — bypasses wildcard validation
     );
 
-    const configPath = writeMcpConfigForSpawn({
-      baseDir: join(DATA_DIR, 'claude-mcp-configs'),
-      sessionId,
-      port: this.port,
-      bearerToken: key,
-    });
+    const configPath = writeTurnMcpConfig(this.port, key);
 
     log(`Minted ephemeral PAT keyId=${keyId} for identity=${identity.identityType} actorUserId=${identity.actorUserId} session=${sessionId}`);
     return { keyId, configPath };
@@ -309,11 +451,7 @@ export class ClaudeCliProvider {
         // Already revoked or not found — no-op
       }
     }
-    try {
-      unlinkSync(configPath);
-    } catch {
-      // Already gone — no-op
-    }
+    removeTurnMcpConfig(configPath);
   }
 
   /**
@@ -353,7 +491,9 @@ export class ClaudeCliProvider {
       triedResume
       && first.numTurns === 0
       && typeof first.error === 'string'
-      && /exited with code/i.test(first.error);
+      // Either a silent non-zero exit, or the CLI saying it has no such
+      // session (it prints that on stderr, which becomes the error text).
+      && /exited with code|no conversation found/i.test(first.error);
 
     if (looksLikeStaleResume) {
       log(`Stale --resume session ${options!.sessionId} — retrying without --resume`);
@@ -386,6 +526,16 @@ export class ClaudeCliProvider {
     let ephemeralConfigPath: string | null = null;
     // Who to attribute revocation to — actorUserId from the identity.
     let ephemeralOwnerUserId: number | null = null;
+
+    // Prepare the sandbox before minting anything, so a failure here leaves
+    // no token or config file behind.
+    let cwd: string;
+    try {
+      cwd = agentWorkDir();
+    } catch (err) {
+      return Promise.reject(err);
+    }
+    const env = buildAgentEnv(process.env, this.oauthToken);
 
     if (options?.identity != null) {
       // Identity path — scopes come from the identity object.
@@ -430,21 +580,18 @@ export class ClaudeCliProvider {
     // event still showed mcp_servers status=pending and tools=[]. Hooks
     // delaying init didn't help (even 5s).
     //
-    // Leaving built-in tools enabled gives the model something to call
+    // Leaving a built-in tool enabled gives the model something to call
     // immediately, breaking the race. But because we run with
-    // `--permission-mode bypassPermissions`, leaving every built-in enabled
-    // would expose a prompt-injection escalation: a chat message could drive
-    // Bash/Write/Edit/WebFetch to exfiltrate or mutate state outside the
-    // DarkRide MCP tool boundary. So we hard-block the destructive built-ins
-    // at the CLI layer. Read/Glob/Grep/ToolSearch stay available so the
-    // model has something to do during the MCP handshake window.
-    args.push(
-      '--disallowedTools',
-      'Bash', 'Edit', 'Write', 'NotebookEdit',
-      'Task',
-      'WebFetch', 'WebSearch',
-      'CronCreate', 'CronDelete',
-    );
+    // `--permission-mode bypassPermissions`, every built-in left enabled acts
+    // with the server's own access. A chat message, or text the agent reads
+    // back from captured traffic, could otherwise drive Bash/Write/WebFetch to
+    // mutate or exfiltrate state, or Read to read the server's files (its
+    // database, other turns' MCP configs, the CLI's saved sessions and
+    // login). So ToolSearch, which touches none of them, is the only built-in
+    // (`--tools`), the rest are denied as well, `@path` mentions are denied,
+    // and slash commands are off. The empty working directory and the trimmed
+    // environment are a further layer.
+    args.push(...agentToolArgs());
 
     if (options?.maxBudgetUsd) {
       args.push('--max-budget-usd', String(options.maxBudgetUsd));
@@ -456,15 +603,19 @@ export class ClaudeCliProvider {
 
     log(`Spawning claude CLI: claude ${args.join(' ')}${this.oauthToken ? ' (with oauth token)' : ''}${ephemeralKeyId != null ? ` (ephemeral PAT keyId=${ephemeralKeyId})` : ''}`);
 
-    const env = { ...process.env };
-    if (this.oauthToken) {
-      env.CLAUDE_CODE_OAUTH_TOKEN = this.oauthToken;
+    let child: ChildProcess;
+    try {
+      child = spawn('claude', args, {
+        stdio: ['pipe', 'pipe', 'pipe'],
+        cwd,
+        env,
+      });
+    } catch (err) {
+      if (ephemeralKeyId !== null && ephemeralOwnerUserId !== null && ephemeralConfigPath !== null) {
+        this.revokeEphemeralToken(ephemeralKeyId, ephemeralOwnerUserId, ephemeralConfigPath);
+      }
+      return Promise.reject(err);
     }
-
-    const child = spawn('claude', args, {
-      stdio: ['pipe', 'pipe', 'pipe'],
-      env,
-    });
 
     let sessionId = '';
     let totalUsage = { inputTokens: 0, outputTokens: 0 };
@@ -476,9 +627,8 @@ export class ClaudeCliProvider {
     const processKey = spawnSessionId;
     this.activeProcesses.set(processKey, child);
 
-    // Single-path revocation: 'close' always fires last for any exit path, so we
-    // revoke only there. 'error' simply rejects the promise without revoking.
-    // revokeOnce guards against double-calls (e.g. aborted signal path).
+    // Revocation runs on 'close', on 'error' and on the already-aborted path;
+    // revokeOnce makes every call after the first a no-op.
     let tokenRevoked = false;
     const revokeOnce = () => {
       if (tokenRevoked) return;
@@ -585,7 +735,6 @@ export class ClaudeCliProvider {
 
         this.activeProcesses.delete(processKey);
 
-        // Single revocation point — 'error' handler does NOT revoke, only rejects.
         revokeOnce();
 
         if (code !== 0 && code !== null) {
@@ -610,8 +759,12 @@ export class ClaudeCliProvider {
       });
 
       child.on('error', (err) => {
-        // Don't revoke here — 'close' fires immediately after 'error' and handles it.
+        // 'close' normally follows 'error', but Node does not promise it for
+        // every failure (e.g. a spawn that never started), so revoke here too.
+        // revokeOnce makes the second call a no-op.
         this.activeProcesses.delete(processKey);
+        abortCleanup?.();
+        revokeOnce();
         logError(`claude CLI spawn error: ${err.message}`);
         if (!settled) {
           settled = true;
@@ -727,8 +880,8 @@ export class ClaudeCliProvider {
 
   /**
    * Self-test that the CLI can actually DRIVE a tool with the given auth, not
-   * just authenticate. We ask the model to call a read-only built-in tool
-   * (Glob); a working Claude Code session will make a real `tool_use` block,
+   * just authenticate. We ask the model to call a built-in tool
+   * (ToolSearch); a working Claude Code session will make a real `tool_use` block,
    * a broken one will text-leak `<invoke>` markup as content.
    *
    * Previously this spun up a throwaway stdio MCP server and asked the model
@@ -739,32 +892,29 @@ export class ClaudeCliProvider {
    * are registered synchronously at init, so they sidestep that race
    * entirely and still reveal a text-leaking token.
    *
-   * Glob is chosen (over Bash) because it's read-only — keeps the security
-   * stance uniform with sendMessage's disallow list, which blocks the
-   * destructive built-ins.
+   * ToolSearch is used because it is the one built-in the agent itself gets:
+   * the test runs with exactly the agent's tool flags, working directory and
+   * environment, so it is never more permissive than a chat turn.
    */
   static async testToolUse(
     oauthToken: string | undefined,
     model: string,
   ): Promise<{ ok: boolean; reason?: string }> {
-    const env = oauthToken
-      ? { ...process.env, CLAUDE_CODE_OAUTH_TOKEN: oauthToken }
-      : { ...process.env };
+    const env = buildAgentEnv(process.env, oauthToken);
+    let cwd: string;
+    try {
+      cwd = agentWorkDir();
+    } catch (err: any) {
+      return { ok: false, reason: `Claude agent work directory unavailable: ${err?.message ?? err}` };
+    }
     const args = [
       '--print', '--output-format', 'stream-json', '--verbose',
       '--permission-mode', 'bypassPermissions',
       '--model', model || 'sonnet',
-      // Match sendMessage's blocklist so the test isn't accidentally more
-      // permissive than production. Glob (the tool the test prompt asks for)
-      // is not blocked.
-      '--disallowedTools',
-      'Bash', 'Edit', 'Write', 'NotebookEdit',
-      'Task',
-      'WebFetch', 'WebSearch',
-      'CronCreate', 'CronDelete',
+      ...agentToolArgs(),
     ];
     return await new Promise((resolve) => {
-      const child = spawn('claude', args, { stdio: ['pipe', 'pipe', 'pipe'], env });
+      const child = spawn('claude', args, { stdio: ['pipe', 'pipe', 'pipe'], cwd, env });
       let out = '';
       let stderr = '';
       const timer = setTimeout(() => {
@@ -782,7 +932,7 @@ export class ClaudeCliProvider {
         resolve(evaluateToolSelfTest(out, code, stderr));
       });
       child.stdin?.write(
-        'Use your Glob tool to look for files matching `*.json` in the current directory, then reply "done".',
+        'Use your ToolSearch tool to search for "devices", then reply "done".',
       );
       child.stdin?.end();
     });
