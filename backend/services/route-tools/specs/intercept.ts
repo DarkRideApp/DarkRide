@@ -4,11 +4,13 @@ import { clampInt, maskHeaders } from './replay';
 import { MASKED_VALUE } from '../../secret-masking';
 import { maskCapturedUrl, maskSampleBody } from '../../captured-sample-masking';
 import { isSecretHeader, maskHeaderValue } from './header-masking';
+import { agentPathGlobRefusal } from '../../intercept-rule-policy';
 import {
   assertNoNewPlaceholder,
   countPlaceholders,
   headerPairs,
   originOf,
+  sameOrigin,
   originalHeaderValues,
   restoreBody,
   restoreHeaderValue,
@@ -127,7 +129,7 @@ export function hostHeaderRetargets(
   const sent = headerValue(setHeaders, 'host') ?? headerValue(modifiedHeaders, 'host');
   if (sent === undefined) return false;
   const heldHost = headerPairs(heldHeaders).filter(([k]) => k.toLowerCase() === 'host').map(([, v]) => v);
-  if (heldHost.includes(sent) && originOf(url) === originOf(heldUrl)) return false;
+  if (heldHost.includes(sent) && sameOrigin(url, heldUrl)) return false;
   try {
     const target = new URL(url);
     return new URL(`${target.protocol}//${sent.trim()}`).host !== target.host;
@@ -173,7 +175,7 @@ export function buildResolveBody(args: Record<string, unknown>): Record<string, 
   // from its headers or body) to the new server.
   const targetUrl = typeof raw.url === 'string' ? raw.url : held.url;
   const originChanged =
-    (typeof raw.url === 'string' && originOf(raw.url) !== originOf(held.url)) ||
+    (typeof raw.url === 'string' && !sameOrigin(raw.url, held.url)) ||
     hostHeaderRetargets(targetUrl, held.url, held.headers, raw.headers, args.setHeaders);
   const refuseCrossOrigin = (what: string): never => {
     throw new Error(
@@ -183,9 +185,12 @@ export function buildResolveBody(args: Record<string, unknown>): Record<string, 
     );
   };
 
+  // Path, query and fragment values (in the URL and in URL headers such as Location) go back only for the
+  // flow's own method and path.
+  const sameMethod = typeof raw.method !== 'string' || raw.method.trim().toUpperCase() === (held.method ?? '').toUpperCase();
   if (typeof raw.url === 'string') {
     if (originChanged && countPlaceholders(raw.url) > 0) refuseCrossOrigin('modified.url');
-    raw.url = restoreUrl(raw.url, held.url);
+    raw.url = restoreUrl(raw.url, held.url, { sameMethod });
     assertNoNewPlaceholder('modified.url', raw.url, held.url, KEEP_HINT);
   }
 
@@ -208,7 +213,7 @@ export function buildResolveBody(args: Record<string, unknown>): Record<string, 
     if (raw.headers !== undefined) {
       headers = {};
       for (const [k, v] of Object.entries(asStringRecord(raw.headers, 'modified.headers'))) {
-        headers[k] = restoreHeaderValue(k, v, originalHeaderValues(original, k));
+        headers[k] = restoreHeaderValue(k, v, originalHeaderValues(original, k), { sameMethod });
         if (headers[k] !== v) fromOriginal.add(k);
       }
     } else {
@@ -273,7 +278,7 @@ const RULE_SCHEMA = {
   description: `One match rule; every field set must match (AND). Globs use * as the wildcard; every other character is literal. At most ${MAX_HOLD_RULES} rules.`,
   properties: {
     hostname: { type: 'string', description: 'Host glob, e.g. "api.example.com" or "*.example.com".' },
-    path: { type: 'string', description: 'Path glob, e.g. "/v1/orders/*".' },
+    path: { type: 'string', description: 'Path glob, e.g. "/v1/orders/*". * may stand only for a whole segment; ? and [ are refused.' },
     method: { type: 'string', description: 'HTTP method, e.g. "POST".' },
   },
 };
@@ -416,7 +421,21 @@ export const INTERCEPT_TOOLS: readonly RouteToolSpec[] = [
       },
       required: ['enabled'],
     },
-    body: ['enabled', 'rules', 'phases'],
+    // Agents may only use whole-segment wildcards in a path: a held flow shows the glob matched.
+    bodyFrom: (args) => {
+      const rules = Array.isArray(args.rules) ? args.rules : [];
+      rules.forEach((rule, i) => {
+        const r = rule && typeof rule === 'object' ? (rule as Record<string, unknown>) : {};
+        const refusal = agentPathGlobRefusal(r.path, `rules[${i}].path`);
+        if (refusal) throw new Error(refusal);
+        if (r.hostname !== undefined && r.hostname !== null && typeof r.hostname !== 'string') {
+          throw new Error(`rules[${i}].hostname must be a string`);
+        }
+      });
+      const body: Record<string, unknown> = {};
+      for (const k of ['enabled', 'rules', 'phases']) if (args[k] !== undefined) body[k] = args[k];
+      return body;
+    },
     mutates: true,
   },
 ];

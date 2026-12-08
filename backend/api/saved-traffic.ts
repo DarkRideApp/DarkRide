@@ -11,7 +11,12 @@ function stringParam(value: unknown): string | undefined {
 
 function pageQuery(query: Record<string, unknown>): SavedTrafficQuery {
   const num = (v: unknown) => (typeof v === 'string' && /^-?\d+$/.test(v) ? Number(v) : undefined);
-  return { limit: num(query.limit), offset: num(query.offset), deviceId: stringParam(query.deviceId) };
+  return {
+    limit: num(query.limit),
+    offset: num(query.offset),
+    deviceId: stringParam(query.deviceId),
+    matchMasked: query.match === 'masked',
+  };
 }
 
 export function registerSavedTrafficEndpoints(store: SavedTrafficStore, db: AppDatabase): void {
@@ -45,13 +50,14 @@ export function registerSavedTrafficEndpoints(store: SavedTrafficStore, db: AppD
   // ?url=<pattern> — filter by URL (RE2 regex, or substring when not a regex)
   // ?deviceId=<id> — only entries saved from that device
   // ?limit=<n>&offset=<n> — page (limit default 200, max 1000); the answer carries total
+  // ?match=masked — match url against the URL with secrets masked (what the agent tools show)
   registerEndpoint('GET', '/v1/traffic/saved', async (req, res) => {
     const urlPattern = stringParam(req.query.url);
     const q = pageQuery(req.query);
     const page = urlPattern ? await store.searchPage(urlPattern, q) : store.listPage(q);
     const { items, ...meta } = page;
-    // A search that ran out of time found nothing yet, which is not "no match": 200, flagged.
-    if (urlPattern && page.total === 0 && !page.truncated) {
+    // A search that stopped early found nothing yet, which is not "no match": 200, flagged.
+    if (urlPattern && page.total === 0 && !page.totalIsLowerBound) {
       res.status(404).json({ success: false, error: 'No matching saved traffic', ...meta });
       return;
     }
@@ -61,6 +67,7 @@ export function registerSavedTrafficEndpoints(store: SavedTrafficStore, db: AppD
   // GET /v1/traffic/saved/latest — get the single most recent match
   // ?url=<pattern> — required URL pattern (regex or substring)
   // ?deviceId=<id> — only entries saved from that device
+  // ?match=masked — match url against the URL with secrets masked (what the agent tools show)
   registerEndpoint('GET', '/v1/traffic/saved/latest', async (req, res) => {
     const urlPattern = stringParam(req.query.url);
     if (!urlPattern) {
@@ -71,15 +78,18 @@ export function registerSavedTrafficEndpoints(store: SavedTrafficStore, db: AppD
     const page = await store.searchPage(urlPattern, {
       limit: 1,
       deviceId: stringParam(req.query.deviceId),
+      matchMasked: req.query.match === 'masked',
       stopWhenPageFull: true,
     });
     const flags = {
       ...(page.truncated ? { truncated: true, truncatedReason: page.truncatedReason } : {}),
+      ...(page.scanTruncated ? { scanTruncated: true } : {}),
+      ...(page.totalIsLowerBound ? { totalIsLowerBound: true } : {}),
       ...(page.clippedInputs ? { clippedInputs: page.clippedInputs } : {}),
     };
     if (page.items.length === 0) {
-      if (page.truncated) {
-        // Out of time before any match: one may still exist, so not a 404.
+      if (page.totalIsLowerBound) {
+        // Stopped (time or masked row cap) before any match: one may still exist, so not a 404.
         res.json({ success: true, data: null, ...flags });
         return;
       }

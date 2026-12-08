@@ -928,6 +928,36 @@ describe('AutomationRunner', () => {
         expect(credentialLastUsed()).not.toBeNull();
       });
 
+      it('keeps the real secrets out of the stored execution log, while the script still gets them', async () => {
+        const TOKEN = 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJsb2cifQ.c2lnbmF0dXJlLXZhbHVl';
+        const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (url: any) =>
+          new URL(String(url)).hostname === 'example.test'
+            ? new Response(JSON.stringify({ access_token: TOKEN }), { headers: { 'set-cookie': 'sid=s3cret-cookie' } })
+            : new Response('{}'));
+        const auto = createAutomation(`
+          declare const http: any; declare const console: any;
+          export default async function(device: any) {
+            const c = await device.getCredentials('com.example');
+            if (c.password !== 's3cret') throw new Error('wrong credential');
+            console.log('signed in with password=' + c.password + ' token=${TOKEN}');
+            await http.post('https://example.test/login', { password: c.password }, { headers: { Authorization: 'Bearer ${TOKEN}' } });
+          }
+        `);
+        author(auto.id, [CREDENTIALS], [CREDENTIALS]);
+        const result = await runner.runAutomation(auto.id, 'test-device', 'manual');
+        fetchSpy.mockRestore();
+
+        expect(result.error).toBeUndefined();
+        expect(result.success).toBe(true);
+        const logs = db.select().from(schema.automationSessions).all().at(-1)!.logs!;
+        expect(logs).not.toContain('s3cret');
+        expect(logs).not.toContain(TOKEN);
+        expect(logs).not.toContain('s3cret-cookie');
+        // The steps are still there to read.
+        const methods = (JSON.parse(logs) as any[]).map((e) => e.method);
+        expect(methods).toEqual(expect.arrayContaining(['getCredentials', 'console.log', 'http.post']));
+      });
+
       it('keeps working for a script saved by an administrator', async () => {
         const auto = createAutomation(credentialScript);
         author(auto.id, ['core.admin:*'], ['core.admin:*']);

@@ -3196,17 +3196,21 @@ class AuthManager {
     });
 
     it('update_setting inserts on first write', async () => {
-      const result = await registry.executeTool('update_setting', { key: 'new_key', value: 'hello' });
-      expect(result).toEqual({ key: 'new_key', updated: true });
-      const row = db.select().from(schema.settings).where(eq(schema.settings.key, 'new_key')).all()[0];
-      expect(row.value).toBe('hello');
+      const result = await registry.executeTool('update_setting', { key: 'notification_base_url', value: 'https://darkride.example.com' });
+      expect(result).toEqual({ key: 'notification_base_url', updated: true });
+      const row = db.select().from(schema.settings).where(eq(schema.settings.key, 'notification_base_url')).all()[0];
+      expect(row.value).toBe('https://darkride.example.com');
     });
 
     it('update_setting overwrites on second write', async () => {
-      await registry.executeTool('update_setting', { key: 'k', value: 'first' });
-      await registry.executeTool('update_setting', { key: 'k', value: 'second' });
-      const row = db.select().from(schema.settings).where(eq(schema.settings.key, 'k')).all()[0];
-      expect(row.value).toBe('second');
+      await registry.executeTool('update_setting', { key: 'mcp_enabled', value: 'true' });
+      await registry.executeTool('update_setting', { key: 'mcp_enabled', value: 'false' });
+      const row = db.select().from(schema.settings).where(eq(schema.settings.key, 'mcp_enabled')).all()[0];
+      expect(row.value).toBe('false');
+    });
+
+    it('update_setting refuses a key the Settings API does not accept', async () => {
+      await expect(registry.executeTool('update_setting', { key: 'new_key', value: 'hello' })).rejects.toThrow(/Unknown setting key/);
     });
   });
 

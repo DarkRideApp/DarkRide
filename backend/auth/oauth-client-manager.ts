@@ -1,7 +1,7 @@
 import type { BetterSQLite3Database } from 'drizzle-orm/better-sqlite3';
 import { eq } from 'drizzle-orm';
 import { oauthClients } from '../db/oauth-schema';
-import { generateToken } from './oauth-crypto';
+import { generateToken, isLoopbackHost } from './oauth-crypto';
 
 export interface RegisterClientInput {
   clientName: string;
@@ -13,13 +13,11 @@ export interface RegisterClientInput {
   softwareVersion?: string;
 }
 
-const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1']);
-
 function validateRedirectUri(uri: string): void {
   let url: URL;
   try { url = new URL(uri); } catch { throw new Error(`invalid redirect_uri: ${uri}`); }
   if (url.protocol === 'https:') return;
-  if (url.protocol === 'http:' && LOOPBACK_HOSTS.has(url.hostname)) return;
+  if (url.protocol === 'http:' && isLoopbackHost(url.hostname)) return;
   throw new Error(`invalid redirect_uri: http scheme is only allowed for loopback hosts; got ${uri}`);
 }
 

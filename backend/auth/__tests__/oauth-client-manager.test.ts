@@ -48,6 +48,16 @@ describe('OAuthClientManager', () => {
       .toThrow(/http.*loopback/i);
   });
 
+  it('accepts the IPv6 loopback over http', () => {
+    const c = mgr.register({ clientName: 'X', redirectUris: ['http://[::1]:33418/cb'] });
+    expect(JSON.parse(c.redirectUris)).toEqual(['http://[::1]:33418/cb']);
+  });
+
+  it('still rejects http to an IPv6 address that is not loopback', () => {
+    expect(() => mgr.register({ clientName: 'X', redirectUris: ['http://[2001:db8::1]/cb'] }))
+      .toThrow(/http.*loopback/i);
+  });
+
   it('accepts https URIs', () => {
     const c = mgr.register({ clientName: 'X', redirectUris: ['https://app.example.com/cb'] });
     expect(c.clientId).toBeTruthy();

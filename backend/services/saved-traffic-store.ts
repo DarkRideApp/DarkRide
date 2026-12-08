@@ -1,5 +1,6 @@
 import { compileCallerRegex } from './caller-regex';
 import { SearchBudget, searchLimits } from './search-budget';
+import { MASKED_SCAN_BUDGET, maskedUrlText } from './masked-url-filter';
 import { eq, and, desc, inArray, isNull, sql, type SQL } from 'drizzle-orm';
 import { savedTraffic } from '../db/schema';
 import type { AppDatabase } from '../db/index';
@@ -35,6 +36,13 @@ export interface SavedTrafficQuery {
    * (total is then a lower bound). For callers that need the newest match alone.
    */
   stopWhenPageFull?: boolean;
+  /**
+   * Match the URL pattern against the URL with secrets masked
+   * (`maskCapturedUrl`), as the agent tools show it, instead of the stored
+   * URL. Set for callers that only ever see masked URLs, so the pattern
+   * cannot be used to guess a masked value.
+   */
+  matchMasked?: boolean;
 }
 
 export interface SavedTrafficPage {
@@ -49,6 +57,11 @@ export interface SavedTrafficPage {
   totalIsLowerBound?: boolean;
   /** URLs longer than the regex input cap, matched on their start only. */
   clippedInputs?: number;
+  /**
+   * Set when a masked match (matchMasked) stopped on the scan budget before
+   * reading every saved entry: total and items cover the newest entries only.
+   */
+  scanTruncated?: true;
 }
 
 function pageBounds(q: SavedTrafficQuery): { limit: number; offset: number } {
@@ -130,14 +143,27 @@ export class SavedTrafficStore {
     } catch {
       matches = (url) => url.includes(urlPattern);
     }
-    // Under the search time budget, yielding to other requests, each URL on its first
-    // maxRegexLineLength characters. Out of time, the newest matches found so far are kept.
+    // One budgeted pass, newest first: under the search time budget, yielding to other
+    // requests, each URL (masked first in matchMasked mode) on its first maxRegexLineLength
+    // characters. Masking costs time per URL, so a masked match also stops at
+    // MASKED_SCAN_BUDGET.maxRows rows. Stopped early, the newest matches found so far are kept.
     const budget = new SearchBudget();
     const ids: number[] = [];
-    for (const r of candidates) {
-      if (budget.expired()) break;
+    let scanTruncated = false;
+    for (let i = 0; i < candidates.length; i++) {
+      // In masked mode, any early stop means not every row was read: scanTruncated.
+      if (budget.expired()) {
+        if (q.matchMasked) scanTruncated = true;
+        break;
+      }
+      if (q.matchMasked && i >= MASKED_SCAN_BUDGET.maxRows) {
+        scanTruncated = true;
+        break;
+      }
       await budget.maybeYield();
-      if (matches(budget.clip(r.url))) {
+      const r = candidates[i];
+      const text = q.matchMasked ? maskedUrlText(r.url) : r.url;
+      if (matches(budget.clip(text))) {
         ids.push(r.id);
         if (q.stopWhenPageFull && ids.length >= offset + limit) break;
       }
@@ -150,6 +176,11 @@ export class SavedTrafficStore {
     if (budget.truncatedReason) {
       page.truncated = true;
       page.truncatedReason = `Search stopped after ${searchLimits.timeBudgetMs} ms; these are the newest matches found so far. Use a simpler URL pattern.`;
+      page.totalIsLowerBound = true;
+    }
+    if (scanTruncated) {
+      // Not every row was read: the total covers the newest entries only.
+      page.scanTruncated = true;
       page.totalIsLowerBound = true;
     }
     if (budget.clippedInputs > 0) page.clippedInputs = budget.clippedInputs;

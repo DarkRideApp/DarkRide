@@ -21,9 +21,10 @@ function capValue(value: unknown, max: number): unknown {
   return typeof value === 'string' && value.length > max ? `${value.slice(0, max)}[+${value.length - max} chars]` : value;
 }
 
+/** One header value masked by the shared rules (secret names, URL headers, token-shaped values), then cut. */
 function maskValue(name: string, value: unknown, maxValueChars: number): unknown {
-  if (!isSecretHeader(name)) return capValue(value, maxValueChars);
-  return maskHeaderValue(name, value);
+  const masked = maskHeaderValue(name, value);
+  return isSecretHeader(name) ? masked : capValue(masked, maxValueChars);
 }
 
 /**
@@ -73,6 +74,33 @@ function maskCapturedText(value: unknown, max: number): unknown {
   return typeof value === 'string' ? maskSampleBody(value, max) : value;
 }
 
+/** Text that is valid UTF-8 and printable apart from tabs and line breaks. */
+function printableText(bytes: Buffer): string | null {
+  let text: string;
+  try {
+    text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+  } catch {
+    return null;
+  }
+  // eslint-disable-next-line no-control-regex
+  return /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(text) ? null : text;
+}
+
+/**
+ * A binary WebSocket frame as a caller sees it. The capture stores its bytes
+ * as base64, which no field-by-field masker can see into. When the bytes are
+ * plain text (JSON or STOMP sent in a binary frame) they are decoded and
+ * masked like a text payload (payloadEncoding 'text'); anything else
+ * (protobuf, MessagePack) is given only as its size, as binary bodies are.
+ */
+function maskBinaryFrame(frame: Record<string, unknown>, payloadChars: number): Record<string, unknown> {
+  const { payload, ...rest } = frame;
+  const bytes = typeof payload === 'string' ? Buffer.from(payload, 'base64') : null;
+  const text = bytes ? printableText(bytes) : null;
+  if (text !== null) return { ...rest, payload: maskCapturedText(text, payloadChars), payloadEncoding: 'text' };
+  return { ...rest, payload: null, payloadOmitted: `binary payload omitted: ${bytes?.length ?? 0} bytes` };
+}
+
 /** A saved traffic row as a caller sees it: URL, headers and bodies masked, bodies capped. */
 function formatSavedEntry(row: unknown, bodyChars: number, headerValueChars: number): unknown {
   if (!row || typeof row !== 'object') return row;
@@ -119,9 +147,18 @@ export const WS_MAX_LIMIT = 200;
 export const WS_DEFAULT_PAYLOAD_CHARS = 1000;
 export const WS_MAX_PAYLOAD_CHARS = 4000;
 
+/**
+ * Sent with every saved-traffic lookup: the url filter runs on the masked
+ * URL, the one these tools show, so a filter cannot test a guess at a masked
+ * value. Applied after the caller's inputs, so they cannot change it.
+ */
+const MATCH_MASKED = { match: 'masked' } as const;
+
 const SAVED_URL_CAVEAT =
   'The url filter is tried as a regular expression first and falls back to a plain substring only when it is not ' +
-  'a valid regex, so escape regex characters such as ? and . or pass a short distinctive fragment such as a path.';
+  'a valid regex, so escape regex characters such as ? and . or pass a short distinctive fragment such as a path. ' +
+  `It matches the URL as shown, with secret values already ${MASKED_VALUE}, so a masked value cannot be searched for. ` +
+  'On a very large saved-traffic list the match covers the newest entries only (list_saved_traffic then answers scanTruncated: true).';
 
 /** The budget flags of a saved-traffic URL search, passed through to the tool result when set. */
 function searchFlags(meta: Record<string, unknown>): Record<string, unknown> {
@@ -129,8 +166,10 @@ function searchFlags(meta: Record<string, unknown>): Record<string, unknown> {
   if (meta.truncated === true) {
     out.truncated = true;
     if (typeof meta.truncatedReason === 'string') out.truncatedReason = meta.truncatedReason;
-    if (meta.totalIsLowerBound === true) out.totalIsLowerBound = true;
   }
+  // The masked match read only the newest entries (its row or time cap).
+  if (meta.scanTruncated === true) out.scanTruncated = true;
+  if (meta.totalIsLowerBound === true) out.totalIsLowerBound = true;
   if (typeof meta.clippedInputs === 'number' && meta.clippedInputs > 0) out.clippedInputs = meta.clippedInputs;
   return out;
 }
@@ -204,6 +243,8 @@ export const TRAFFIC_TOOLS: readonly RouteToolSpec[] = [
     query: ['url', 'deviceId', 'offset'],
     // The route pages too; ask it for no more than the tool will show.
     queryFrom: (args) => ({ limit: String(clampInt(args.limit, SAVED_LIST_DEFAULT_LIMIT, 1, SAVED_LIST_MAX_LIMIT)) }),
+    // The tool shows masked URLs, so the url filter matches the masked URL too.
+    fixedQuery: MATCH_MASKED,
     mutates: false,
     shape: (data, args, body) => {
       const rows = Array.isArray(data) ? data : [];
@@ -234,9 +275,10 @@ export const TRAFFIC_TOOLS: readonly RouteToolSpec[] = [
       `masked, and so are secret query values in url and secret-named or token-shaped values in bodies (shown ` +
       `as ${MASKED_VALUE}); bodies are capped at ${SAVED_LATEST_BODY_CHARS} characters each with a note when cut. ` +
       'To send it again, use send_proxied_request with fromSavedTrafficId set to its id; masked values are put back. ' +
-      `${SAVED_URL_CAVEAT} No match fails with "404 No matching saved traffic". A search that runs out of its ` +
-      'time budget before matching anything returns { entry: null, truncated: true, truncatedReason } instead: a ' +
-      'match may exist, so use a simpler url pattern. Find candidate URLs with list_saved_traffic.',
+      `${SAVED_URL_CAVEAT} No match fails with "404 No matching saved traffic". A search that stops early before ` +
+      'matching anything (out of its time budget, or scanTruncated on a very large list) returns { entry: null, ' +
+      'totalIsLowerBound: true } with truncated/truncatedReason or scanTruncated instead: a match may exist, so use ' +
+      'a simpler or more specific url pattern. Find candidate URLs with list_saved_traffic.',
     method: 'GET',
     route: '/v1/traffic/saved/latest',
     requiredScope: 'core.traffic:read',
@@ -252,6 +294,7 @@ export const TRAFFIC_TOOLS: readonly RouteToolSpec[] = [
       required: ['url'],
     },
     query: ['url'],
+    fixedQuery: MATCH_MASKED,
     mutates: false,
     shape: (data, _args, body) => {
       const flags = searchFlags(body && typeof body === 'object' ? (body as Record<string, unknown>) : {});
@@ -332,7 +375,9 @@ export const TRAFFIC_TOOLS: readonly RouteToolSpec[] = [
       'of the connection from search_traffic (WebSocket connections show responseStatus 101 there). Each frame has ' +
       'id, direction (send = app to server, receive = server to app), opcode, payload, isBinary, payloadSize and ' +
       'timestamp. Page with limit and offset; filter with direction. Secret-named fields and token-shaped values in ' +
-      `payloads are shown as ${MASKED_VALUE}. Payloads are cut to payloadChars each, with ` +
+      `payloads are shown as ${MASKED_VALUE}. A binary frame whose bytes are text is decoded and masked the same way ` +
+      "(payloadEncoding 'text'); any other binary frame gives only its size (payloadOmitted). Payloads are cut to " +
+      'payloadChars each, with ' +
       'a note when cut. Returns { items, total, offset, returned, nextOffset }: nextOffset is null on the last page, ' +
       'and stoppedForSize: true means the page was cut short to stay readable (page on from nextOffset). ' +
       'An id that is not a WebSocket connection, or not found, returns total 0.',
@@ -377,6 +422,7 @@ export const TRAFFIC_TOOLS: readonly RouteToolSpec[] = [
       const wanted = frames.slice(0, limit).map((f) => {
         if (!f || typeof f !== 'object') return f;
         const frame = f as Record<string, unknown>;
+        if (frame.isBinary) return maskBinaryFrame(frame, payloadChars);
         return { ...frame, payload: maskCapturedText(frame.payload, payloadChars) };
       });
       const items = takeWithinBudget(wanted, PAGE_BUDGET_CHARS);

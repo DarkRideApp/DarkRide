@@ -103,8 +103,15 @@ test.describe('OAuth MCP flow', () => {
     const authzPath = `/oauth/authorize?response_type=code&client_id=${client_id}&redirect_uri=${encodeURIComponent('http://127.0.0.1:4000/cb')}&code_challenge=${challenge}&code_challenge_method=S256&scope=mcp&state=xyz`;
     await page.goto(authzPath); // relative to baseURL (Vite, port 5199)
 
-    // The consent page renders the client name as an <h1> heading
-    await expect(page.getByRole('heading', { name: uniqueName })).toBeVisible({ timeout: 10_000 });
+    // The consent page leads with a fixed heading, not the client's self-chosen
+    // name. It shows where the code goes (this computer, for a loopback
+    // redirect), the name as unverified, and a warning for a never-approved app.
+    await expect(page.getByRole('heading', { name: 'Allow an app to access DarkRide?' })).toBeVisible({ timeout: 10_000 });
+    await expect(page.getByTestId('consent-this-computer')).toBeVisible();
+    await expect(page.getByTestId('consent-destination')).toContainText('127.0.0.1:4000');
+    await expect(page.getByText('App name (chosen by the app, not verified):')).toBeVisible();
+    await expect(page.getByText(uniqueName, { exact: true })).toBeVisible();
+    await expect(page.getByTestId('consent-new-client')).toBeVisible();
 
     // 3. Submit the consent form. The ConsentPage POSTs to /oauth/authorize/consent
     //    and receives JSON { location }, then navigates via window.location.href.
