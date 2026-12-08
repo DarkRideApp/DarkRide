@@ -19,6 +19,7 @@ let echoPort: number;
 
 beforeAll(async () => {
   echoServer = http.createServer((req, res) => {
+    if (req.url === '/hang') return; // never answers; the request times out
     if (req.url === '/redirect') {
       res.writeHead(302, { Location: '/redirected' });
       res.end();
@@ -363,6 +364,139 @@ describe('Proxied Request API Endpoints', () => {
       expect(res.body.data.jobs[0].index).toBe(0);
       expect(res.body.data.jobs[0].jobId).toBeTruthy();
       expect(res.body.data.jobs[1].index).toBe(1);
+    });
+  });
+
+  describe('POST /v1/proxied-request/batch body budget', () => {
+    it('stops a sync batch once its bodies pass the budget, and does not send the rest', async () => {
+      const small = new ProxiedRequestService(db as any, {
+        maxConcurrency: 5,
+        connectLookup: null,
+        syncBatchBodyBudgetBytes: 100_000,
+      });
+      const smallApp = createApp(db, small);
+      const big = 'z'.repeat(20_000);
+      const res = await request(smallApp)
+        .post('/v1/proxied-request/batch')
+        .send({
+          concurrency: 1,
+          requests: Array.from({ length: 5 }, (_, i) => ({
+            url: `http://127.0.0.1:${echoPort}/echo?i=${i}`,
+            method: 'POST',
+            body: big,
+            proxy: { type: 'direct' },
+          })),
+        });
+      const sent = small.getHistory().length;
+      small.stop();
+
+      expect(res.status).toBe(200);
+      const results = res.body.data.results;
+      expect(results.map((r: any) => r.index)).toEqual([0, 1, 2, 3, 4]);
+      expect(res.body.data.concurrency).toBe(1);
+      // Each echo is a little over 20,000 characters, counted at 2 bytes each: two fit in 100,000.
+      expect(results[0].result.body).toContain(big);
+      expect(results[1].result.body).toContain(big);
+      expect(results[2].result).toBeUndefined();
+      expect(results[2].error).toMatch(/passed 100000 bytes, so the batch stopped/);
+      for (const r of results.slice(3)) {
+        expect(r.result).toBeUndefined();
+        expect(r.error).toMatch(/^Not sent: /);
+      }
+      // The two not-sent requests never went out.
+      expect(sent).toBe(3);
+    });
+
+    it('caps sync batch concurrency at the in-flight budget', async () => {
+      const seen: number[] = [];
+      const orig = service.submitRequest.bind(service);
+      let inFlight = 0;
+      vi.spyOn(service, 'submitRequest').mockImplementation(((r: any, a: any) => {
+        inFlight++;
+        seen.push(inFlight);
+        const p = orig(r, a) as Promise<any>;
+        return p.finally(() => { inFlight--; });
+      }) as any);
+      const res = await request(app)
+        .post('/v1/proxied-request/batch')
+        .send({
+          concurrency: 20,
+          requests: Array.from({ length: 12 }, (_, i) => ({
+            url: `http://127.0.0.1:${echoPort}/echo?i=${i}`,
+            proxy: { type: 'inline', url: `http://127.0.0.1:${echoPort}` },
+          })),
+        });
+      expect(res.status).toBe(200);
+      expect(res.body.data.results).toHaveLength(12);
+      expect(res.body.data.concurrency).toBe(5);
+      expect(Math.max(...seen)).toBeLessThanOrEqual(service.syncBatchMaxConcurrency);
+      expect(service.syncBatchMaxConcurrency).toBe(5);
+    });
+  });
+
+  describe('request body type', () => {
+    it.each([[{ a: 1 }], [5], [true], [['x']]])('refuses a body that is not a string (%o) with 400, and the queue count stays a number', async (bad) => {
+      const submit = vi.spyOn(service, 'submitRequest');
+      for (const path of ['/v1/proxied-request', '/v1/proxied-request?async=true']) {
+        const res = await request(app).post(path).send({ url: `http://127.0.0.1:${echoPort}/echo`, proxy: { type: 'direct' }, body: bad });
+        expect(res.status).toBe(400);
+        expect(res.body.error).toMatch(/body must be a string/);
+      }
+      const batch = await request(app).post('/v1/proxied-request/batch').send({
+        requests: [{ url: `http://127.0.0.1:${echoPort}/echo`, proxy: { type: 'direct' }, body: bad }],
+      });
+      expect(batch.status).toBe(400);
+      expect(batch.body.error).toMatch(/index 0: body must be a string/);
+      expect(submit).not.toHaveBeenCalled();
+      const status = await request(app).get('/v1/proxied-request/status');
+      expect(status.body.data.queuedBodyBytes).toBe(0);
+    });
+
+    it('accepts a string body and a null one', async () => {
+      const ok = new ProxiedRequestService(db as any, { connectLookup: null });
+      const a = createApp(db, ok);
+      for (const body of ['{"a":1}', null]) {
+        const res = await request(a).post('/v1/proxied-request').send({ url: `http://127.0.0.1:${echoPort}/echo`, method: 'POST', proxy: { type: 'direct' }, body });
+        expect(res.status).toBe(200);
+      }
+      ok.stop();
+    });
+  });
+
+  describe('queue limit', () => {
+    function tightApp() {
+      const tight = new ProxiedRequestService(db as any, { maxConcurrency: 1, connectLookup: null, maxQueuedRequests: 1 });
+      return { tight, app: createApp(db, tight) };
+    }
+    const hang = { proxy: { type: 'direct' }, timeout: 1000 };
+
+    it('answers 429 when the queue is full, through the real route', async () => {
+      const { tight, app: a } = tightApp();
+      const one = { ...hang, url: `http://127.0.0.1:${echoPort}/hang` };
+      try {
+        expect((await request(a).post('/v1/proxied-request?async=true').send(one)).status).toBe(202); // runs
+        expect((await request(a).post('/v1/proxied-request?async=true').send(one)).status).toBe(202); // waits
+        const res = await request(a).post('/v1/proxied-request?async=true').send(one);
+        expect(res.status).toBe(429);
+        expect(res.body.error).toMatch(/queue is full/i);
+        const sync = await request(a).post('/v1/proxied-request').send(one);
+        expect(sync.status).toBe(429);
+      } finally {
+        tight.stop();
+      }
+    });
+
+    it('refuses an async batch that does not fit, queueing none of it', async () => {
+      const { tight, app: a } = tightApp();
+      const one = { ...hang, url: `http://127.0.0.1:${echoPort}/hang` };
+      try {
+        expect((await request(a).post('/v1/proxied-request?async=true').send(one)).status).toBe(202); // runs
+        const res = await request(a).post('/v1/proxied-request/batch').send({ async: true, requests: [one, one] });
+        expect(res.status).toBe(429);
+        expect(tight.getStatus().queueLength).toBe(0);
+      } finally {
+        tight.stop();
+      }
     });
   });
 

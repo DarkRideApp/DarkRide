@@ -415,7 +415,8 @@ export interface ProxiedHttpResponse {
   proxyUsed: string;
 }
 
-export type ProxiedJobStatus = 'pending' | 'running' | 'completed' | 'failed';
+/** `expired`: the job finished but its result was dropped (age or memory budget); `error` says so. */
+export type ProxiedJobStatus = 'pending' | 'running' | 'completed' | 'failed' | 'expired';
 
 export interface ProxiedJob {
   id: string;

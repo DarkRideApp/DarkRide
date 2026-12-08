@@ -1,6 +1,6 @@
 import { registerEndpoint } from './api-service';
 import type { AppDatabase } from '../db/index';
-import type { ProxiedRequestService } from '../services/proxied-request-service';
+import { heapBytes, type ProxiedRequestService } from '../services/proxied-request-service';
 import type { ProxiedHttpRequest } from '../../shared/types/api';
 import { isValidCountryCode } from '../utils/validators';
 import { isPrivateHost, PRIVATE_ADDRESS_ERROR } from '../utils/private-host';
@@ -164,6 +164,10 @@ function validateProxiedRequest(body: any): { valid: true; request: ProxiedHttpR
   const limitError = proxiedRequestLimitError(body);
   if (limitError) return { valid: false, error: limitError };
 
+  if (body.body !== undefined && body.body !== null && typeof body.body !== 'string') {
+    return { valid: false, error: 'body must be a string (send JSON as text)' };
+  }
+
   if (!body.proxy || typeof body.proxy !== 'object') {
     return { valid: false, error: 'proxy is required' };
   }
@@ -221,6 +225,24 @@ function validateProxiedRequest(body: any): { valid: true; request: ProxiedHttpR
   };
 }
 
+/** Heap a response body takes, counted as the service counts it (2 bytes per text unit, 1 per base64 character). */
+function responseBodyBytes(r: { body?: string | null; bodyBase64?: string | null } | null | undefined): number {
+  if (!r) return 0;
+  return heapBytes(r.body) + (r.bodyBase64 ? r.bodyBase64.length : 0);
+}
+
+function budgetLabel(budget: number): string {
+  return budget >= 1024 * 1024 ? `${Math.round(budget / (1024 * 1024))} MB` : `${budget} bytes`;
+}
+
+function batchBodyBudgetError(budget: number): string {
+  return `Response not returned: this batch's response bodies passed ${budgetLabel(budget)}, so the batch stopped. It is in the history (body capped); send large requests in smaller batches.`;
+}
+
+function batchNotSentError(budget: number): string {
+  return `Not sent: this batch's response bodies passed ${budgetLabel(budget)} before this request started. Send it in a smaller batch.`;
+}
+
 export function registerProxiedRequestEndpoints(
   db: AppDatabase,
   service: ProxiedRequestService,
@@ -246,6 +268,12 @@ export function registerProxiedRequestEndpoints(
 
     const isAsync = req.query.async === 'true';
 
+    const full = service.queueRoomError([validation.request]);
+    if (full) {
+      res.status(429).json({ success: false, error: full });
+      return;
+    }
+
     if (isAsync) {
       const job = service.submitRequest(validation.request, true);
       res.status(202).json({ success: true, data: job });
@@ -256,7 +284,7 @@ export function registerProxiedRequestEndpoints(
       const result = await (service.submitRequest(validation.request, false) as Promise<any>);
       res.json({ success: true, data: result });
     } catch (err: any) {
-      res.status(502).json({ success: false, error: err.message });
+      res.status(err?.status === 429 ? 429 : 502).json({ success: false, error: err.message });
     }
   }, { requires: ['core.traffic:manage'] });
 
@@ -317,6 +345,12 @@ export function registerProxiedRequestEndpoints(
     }
 
     if (isAsync) {
+      // All or nothing: a batch that does not fit is refused before any of it is queued.
+      const full = service.queueRoomError(validated);
+      if (full) {
+        res.status(429).json({ success: false, error: full });
+        return;
+      }
       const jobs = validated.map((r, index) => {
         const job = service.submitRequest(r, true);
         return { index, jobId: (job as any).id };
@@ -325,28 +359,45 @@ export function registerProxiedRequestEndpoints(
       return;
     }
 
-    // Sync batch: run with concurrency limit
-    const batchConcurrency = Math.min(Math.max(concurrency ?? 5, 1), 20);
-    const results: Array<{ index: number; result?: any; error?: string }> = [];
+    // Sync batch. The whole answer is held in memory until it is sent, so:
+    // - concurrency is capped so the responses in flight fit SYNC_BATCH_INFLIGHT_BUDGET_BYTES;
+    // - each response is counted as it arrives, and once the bodies pass the
+    //   batch budget the batch stops: that response and any still in flight come
+    //   back as errors, and requests not yet started are not sent.
+    const asked = typeof concurrency === 'number' && Number.isFinite(concurrency) ? Math.floor(concurrency) : 5;
+    const batchConcurrency = Math.min(Math.max(asked, 1), service.syncBatchMaxConcurrency);
+    const bodyBudget = service.syncBatchBodyBudgetBytes;
+    const results: Array<{ index: number; result?: any; error?: string }> = new Array(validated.length);
+    let next = 0;
+    let bodyBytes = 0;
+    let spent = false;
 
-    // Process in chunks of batchConcurrency
-    for (let i = 0; i < validated.length; i += batchConcurrency) {
-      const chunk = validated.slice(i, i + batchConcurrency);
-      const chunkResults = await Promise.allSettled(
-        chunk.map((r) => service.submitRequest(r, false) as Promise<any>),
-      );
-
-      for (let j = 0; j < chunkResults.length; j++) {
-        const cr = chunkResults[j];
-        if (cr.status === 'fulfilled') {
-          results.push({ index: i + j, result: cr.value });
-        } else {
-          results.push({ index: i + j, error: cr.reason.message });
+    const worker = async (): Promise<void> => {
+      while (next < validated.length) {
+        const i = next++;
+        if (spent) {
+          results[i] = { index: i, error: batchNotSentError(bodyBudget) };
+          continue;
+        }
+        try {
+          const result = await (service.submitRequest(validated[i], false) as Promise<any>);
+          const size = responseBodyBytes(result);
+          if (spent || bodyBytes + size > bodyBudget) {
+            spent = true;
+            results[i] = { index: i, error: batchBodyBudgetError(bodyBudget) };
+            continue;
+          }
+          bodyBytes += size;
+          results[i] = { index: i, result };
+        } catch (err: any) {
+          results[i] = { index: i, error: String(err?.message ?? err) };
         }
       }
-    }
+    };
+    await Promise.all(Array.from({ length: Math.min(batchConcurrency, validated.length) }, worker));
 
-    res.json({ success: true, data: { results } });
+    // `concurrency` is what the batch actually ran with, after the in-flight cap.
+    res.json({ success: true, data: { results, concurrency: batchConcurrency } });
   }, { requires: ['core.traffic:manage'] });
 
   // GET /v1/proxied-request/status — service status
