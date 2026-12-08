@@ -1,6 +1,6 @@
 import { MASKED_VALUE } from './secret-masking';
 import { URL_HEADER_NAMES, maskHeaderValue } from './route-tools/specs/header-masking';
-import { looksLikeToken, replaceJwts, maskCapturedUrl, maskPathSegments, maskSampleBody, maskStringValue } from './captured-sample-masking';
+import { replaceJwts, maskCapturedUrl, maskPathSegments, maskSampleBody, maskStringValue } from './captured-sample-masking';
 
 /**
  * Putting real values back into a request an agent built from masked output.
@@ -101,14 +101,24 @@ function cookieValues(name: string, value: string): Map<string, string> {
  * One header value with its placeholders restored. A value sent back exactly
  * as displayed gets the original. For Cookie and Set-Cookie, each
  * `name=********` pair gets that cookie's original value, so editing one
- * cookie keeps the others.
+ * cookie keeps the others. A URL header is restored like a request URL
+ * (restoreUrl with `urlOptions`), and only for the original's origin.
  */
-export function restoreHeaderValue(name: string, sent: string, originals: readonly string[]): string {
+export function restoreHeaderValue(
+  name: string,
+  sent: string,
+  originals: readonly string[],
+  urlOptions: UrlRestoreOptions = {},
+): string {
   if (originals.length === 0 || !sent.includes(MASKED_VALUE)) return sent;
   const exact = originals.find((o) => sent === maskHeaderValue(name, o));
   if (exact !== undefined) return exact;
   const lower = name.toLowerCase();
-  if (URL_HEADER_NAMES.has(lower)) return restoreUrl(sent, originals[0]);
+  if (URL_HEADER_NAMES.has(lower)) {
+    // A URL header (Location, Referer, Content-Location) names where it points: values go back only
+    // when it still points at the original's scheme, host and port, with the same binding as a request URL.
+    return sameOrigin(sent, originals[0]) ? restoreUrl(sent, originals[0], urlOptions) : sent;
+  }
   if (lower !== 'cookie' && lower !== 'set-cookie') return sent;
   const real = cookieValues(name, originals[0]);
   // Split on the separators and read each `name=value` pair whole: only a value that is exactly the
@@ -148,12 +158,17 @@ export function originalHeaderValues(original: Array<[string, string]>, name: st
 }
 
 /** Restore every header in `sent` from `original`, then refuse any placeholder left over. */
-export function restoreHeaders(sent: Record<string, string>, original: unknown, hint: string): Record<string, string> {
+export function restoreHeaders(
+  sent: Record<string, string>,
+  original: unknown,
+  hint: string,
+  urlOptions: UrlRestoreOptions = {},
+): Record<string, string> {
   const orig = headerPairs(original);
   const out: Record<string, string> = {};
   for (const [k, v] of Object.entries(sent)) {
     const originals = originalHeaderValues(orig, k);
-    const restored = restoreHeaderValue(k, v, originals);
+    const restored = restoreHeaderValue(k, v, originals, urlOptions);
     if (restored.includes(MASKED_VALUE) && !originals.includes(restored)) {
       throw new Error(`header ${k} still contains the masked placeholder ${MASKED_VALUE}, which would be sent as is. ${hint}`);
     }
@@ -168,6 +183,11 @@ function decode(s: string): string {
   try { return decodeURIComponent(s.replace(/\+/g, ' ')); } catch { return s; }
 }
 
+/** A path segment percent-decoded. `+` stays `+`: in a path it is a plus sign, not a space. */
+function decodePath(s: string): string {
+  try { return decodeURIComponent(s); } catch { return s; }
+}
+
 function queryPairs(search: string): Array<{ raw: string; name: string; value: string | null }> {
   if (!search || search === '?') return [];
   return search.slice(1).split('&').map((raw) => {
@@ -178,9 +198,9 @@ function queryPairs(search: string): Array<{ raw: string; name: string; value: s
 
 export interface UrlRestoreOptions {
   /**
-   * False when the request being sent uses another method than the one it
-   * was copied from. Then only user info is put back: a GET's query secret
-   * is not carried into a POST to the same path.
+   * True only when the request being sent uses the method of the one it was
+   * copied from. Otherwise (the default) only user info is put back: a GET's
+   * query secret is not carried into a POST to the same path.
    */
   sameMethod?: boolean;
   /**
@@ -203,7 +223,7 @@ export interface UrlRestoreOptions {
  */
 export function restoreUrl(sent: string, original: string, options: UrlRestoreOptions = {}): string {
   if (countPlaceholders(sent) === 0) return sent;
-  const sameMethod = options.sameMethod ?? true;
+  const sameMethod = options.sameMethod === true;
   if (sameMethod && sent === maskCapturedUrl(original)) return original;
   let s: URL;
   let o: URL;
@@ -218,10 +238,14 @@ export function restoreUrl(sent: string, original: string, options: UrlRestoreOp
   if (!sameMethod) return s.toString();
 
   const path = restorePath(s.pathname, o.pathname);
-  if (path === null && (options.samePathOnly ?? true)) return s.toString();
+  if (path === null && options.samePathOnly !== false) return s.toString();
   if (path !== null && countPlaceholders(s.pathname) > 0) s.pathname = path;
-  if (countPlaceholders(s.search) > 0) s.search = restorePairs(s.search, o.search);
-  if (countPlaceholders(s.hash) > 0) s.hash = restorePairs(s.hash, o.hash);
+  let shown: URL | null = null;
+  try {
+    shown = new URL(maskCapturedUrl(original) as string);
+  } catch { /* nothing shown to compare against: nothing put back */ }
+  if (shown && countPlaceholders(s.search) > 0) s.search = restorePairs(s.search, o.search, shown.search);
+  if (shown && countPlaceholders(s.hash) > 0) s.hash = restorePairs(s.hash, o.hash, shown.hash);
   return s.toString();
 }
 
@@ -241,10 +265,11 @@ function restorePath(sentPath: string, originalPath: string): string | null {
   const out = [...s];
   for (let i = 0; i < s.length; i++) {
     if (countPlaceholders(s[i]) === 0) {
-      if (s[i] !== o[i] && decode(s[i]) !== decode(o[i])) return null;
+      if (s[i] !== o[i] && decodePath(s[i]) !== decodePath(o[i])) return null;
       continue;
     }
-    const asShown = s[i] === shown[i] || decode(s[i]) === decode(shown[i]) || replaceJwts(o[i], MASKED_VALUE) === decode(s[i]);
+    const asShown =
+      s[i] === shown[i] || decodePath(s[i]) === decodePath(shown[i]) || replaceJwts(o[i], MASKED_VALUE) === decodePath(s[i]);
     if (!asShown || countPlaceholders(shown[i]) === 0) return null;
     out[i] = o[i];
   }
@@ -252,28 +277,44 @@ function restorePath(sentPath: string, originalPath: string): string | null {
 }
 
 /**
- * A query string (`?a=1&b=2`) or fragment (`#a=1`) with each placeholder value
- * put back from the original's pair of the same name and occurrence. A bare
- * token (`?********&v=2`) is put back from the original's bare token at the
- * same index among bare tokens, when that one was shown masked.
+ * A query string (`?a=1&b=2`) or fragment (`#a=1`) with its placeholders put
+ * back from the original, or returned as sent. Values go back only when the
+ * sent string is the original's as shown, pair for pair: the same names in
+ * the same order, every readable value unchanged, and a placeholder only
+ * where the original showed one. A placeholder value then gets the
+ * original's value at that position, a bare placeholder token the original's
+ * bare token. Any added, removed, reordered or changed parameter means
+ * nothing is put back (so `op=view&token=...` cannot become `op=echo`).
  */
-function restorePairs(sent: string, original: string): string {
-  const origPairs = queryPairs(original);
-  const origBare = origPairs.filter((q) => q.value === null);
-  let bare = 0;
-  const seen = new Map<string, number>();
-  const pairs = queryPairs(sent).map((p) => {
+function restorePairs(sent: string, original: string, shown: string): string {
+  const sp = queryPairs(sent);
+  const op = queryPairs(original);
+  const sh = queryPairs(shown);
+  if (sp.length !== op.length || sh.length !== op.length) return sent;
+  const out: string[] = [];
+  for (let i = 0; i < sp.length; i++) {
+    const p = sp[i];
     if (p.value === null) {
-      const match = origBare[bare++];
-      return isPlaceholder(p.raw) && match && looksLikeToken(decode(match.raw)) ? match.raw : p.raw;
+      if (!isPlaceholder(p.raw)) {
+        if (decodePath(p.raw) !== decodePath(sh[i].raw)) return sent;
+        out.push(p.raw);
+        continue;
+      }
+      if (sh[i].value !== null || !isPlaceholder(sh[i].raw) || op[i].value !== null) return sent;
+      out.push(op[i].raw);
+      continue;
     }
-    const n = seen.get(p.name) ?? 0;
-    seen.set(p.name, n + 1);
-    if (!isPlaceholder(p.value) && decode(p.value) !== MASKED_VALUE) return p.raw;
-    const match = origPairs.filter((q) => q.name === p.name && q.value !== null)[n];
-    return match ? `${p.raw.slice(0, p.raw.indexOf('='))}=${match.value}` : p.raw;
-  });
-  return `${sent[0]}${pairs.join('&')}`;
+    if (p.name !== sh[i].name || p.name !== op[i].name || sh[i].value === null || op[i].value === null) return sent;
+    const placeholder = isPlaceholder(p.value) || decode(p.value) === MASKED_VALUE;
+    if (!placeholder) {
+      if (decodePath(p.value) !== decodePath(sh[i].value!)) return sent;
+      out.push(p.raw);
+      continue;
+    }
+    if (!isPlaceholder(sh[i].value!)) return sent;
+    out.push(`${p.raw.slice(0, p.raw.indexOf('='))}=${op[i].value}`);
+  }
+  return `${sent[0]}${out.join('&')}`;
 }
 
 // ── bodies ───────────────────────────────────────────────────────────────

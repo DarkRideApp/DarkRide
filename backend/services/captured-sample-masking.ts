@@ -143,8 +143,22 @@ function jwtRunEnd(text: string, i: number): number {
 }
 
 /**
+ * Shortest JWT header or payload part. Real ones are longer (`{"alg":"none"}`
+ * alone is 19 characters encoded); identifiers that happen to contain `eyJ`
+ * (`surveyJS.model`, `keyJar.get`, `com.monkeyJump.app`) are shorter.
+ */
+const JWT_MIN_PART = 10;
+
+/** A JWT header part: base64url that decodes to the start of a JSON object (`{"`). */
+function isJsonHeader(part: string): boolean {
+  return Buffer.from(part.slice(0, 16), 'base64url').toString('latin1').startsWith('{"');
+}
+
+/**
  * Every JWT inside `text` (`eyJ` + segment + `.` + segment + `.` + optional
- * segment, wherever it starts, after a newline, `%3D`, `_` or a letter too)
+ * segment, wherever it starts, after a newline, `%3D`, `_` or a letter too;
+ * the header and payload are each at least JWT_MIN_PART characters and the
+ * header decodes to the start of a JSON object)
  * replaced with `replacement`. A hand scan rather than a pattern: when a
  * candidate fails, every later `eyJ` inside the same run would fail at the
  * same place, so scanning resumes past the run. Linear in the length of the
@@ -158,9 +172,9 @@ export function replaceJwts(text: string, replacement: string): string {
   while (i >= 0) {
     const first = jwtRunEnd(text, i + 3);
     let end = -1;
-    if (first > i + 3 && text.charCodeAt(first) === 46) {
+    if (first - i >= JWT_MIN_PART && text.charCodeAt(first) === 46 && isJsonHeader(text.slice(i, first))) {
       const second = jwtRunEnd(text, first + 1);
-      if (second > first + 1 && text.charCodeAt(second) === 46) end = jwtRunEnd(text, second + 1);
+      if (second - first - 1 >= JWT_MIN_PART && text.charCodeAt(second) === 46) end = jwtRunEnd(text, second + 1);
     }
     if (end < 0) {
       i = text.indexOf('eyJ', Math.max(first, i + 1));
@@ -420,6 +434,9 @@ export function maskSampleBody(body: unknown, max = SAMPLE_BODY_MAX_CHARS): stri
   return total > max ? `${masked.slice(0, max)}\n[truncated: showing ${max} of ${total} characters]` : masked;
 }
 
+/** Longest sample query value shown; far below FREE_TEXT_MAX_CHARS, so what is shown is fully masked. */
+export const QUERY_SAMPLE_MAX_CHARS = 4000;
+
 /** Sample query values for one parameter, masked when the name or the value looks secret, or with the secrets inside a value masked. */
 export function maskQuerySamples(paramName: string, samples: unknown): unknown[] {
   let list: unknown = samples;
@@ -428,8 +445,16 @@ export function maskQuerySamples(paramName: string, samples: unknown): unknown[]
   }
   if (!Array.isArray(list)) return [];
   const secretName = isSecretParamName(paramName);
-  // A value is masked inside too: a redirect URL under `next` can carry an OAuth code.
-  return list.map((v) => (secretName ? MASKED_VALUE : typeof v === 'string' ? maskStringValue(v) : v));
+  // A value is masked inside too (a redirect URL under `next` can carry an OAuth code), then cut, so
+  // every character shown has had every rule applied.
+  return list.map((v) => {
+    if (secretName) return MASKED_VALUE;
+    if (typeof v !== 'string') return v;
+    const masked = maskStringValue(v);
+    return masked.length > QUERY_SAMPLE_MAX_CHARS
+      ? `${masked.slice(0, QUERY_SAMPLE_MAX_CHARS)}\n[truncated: showing ${QUERY_SAMPLE_MAX_CHARS} of ${masked.length} characters]`
+      : masked;
+  });
 }
 
 /** Request/response headers as stored (JSON text) with secret values masked. */

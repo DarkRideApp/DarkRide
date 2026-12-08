@@ -61,6 +61,12 @@ const DOC_STORE_HEADERS = 'document_store_headers';
 const DOC_STORE_URL = 'document_store_url';
 
 /**
+ * The settings form edits the user's own stored URL: masked parts go back for
+ * any path on the same scheme, host, port and user (checked before restoring).
+ */
+const SETTINGS_URL_RESTORE = { sameMethod: true, samePathOnly: false } as const;
+
+/**
  * A URL masked as a captured URL is (password, secret or token-shaped query
  * and fragment values, token-shaped path segments, and the segment after a
  * secret-named one such as a topic after `/token/`), with the user name kept
@@ -134,7 +140,7 @@ export function prepareSettingWrite(key: string, rawValue: unknown, stored: stri
     const original = headerPairs(stored ?? '{}');
     const out: Record<string, string> = {};
     for (const [name, v] of Object.entries(sent as Record<string, unknown>)) {
-      const restored = restoreHeaderValue(name, String(v), originalHeaderValues(original, name));
+      const restored = restoreHeaderValue(name, String(v), originalHeaderValues(original, name), SETTINGS_URL_RESTORE);
       if (restored.includes(MASKED_VALUE)) {
         return { ok: false, status: 400, error: `header ${name} still contains ${MASKED_VALUE}; send its real value` };
       }
@@ -157,7 +163,7 @@ export function prepareSettingWrite(key: string, rawValue: unknown, stored: stri
       return refused;
     }
     if (!sameOrigin(value, stored) || sentUrl.username !== storedUrl.username) return refused;
-    const restored = restoreUrl(value, stored, { samePathOnly: false });
+    const restored = restoreUrl(value, stored, SETTINGS_URL_RESTORE);
     if (restored.includes(MASKED_VALUE) || restored.includes(encodeURIComponent(MASKED_VALUE))) return refused;
     value = restored;
   }

@@ -95,6 +95,24 @@ describe('masking stays linear on hostile input', () => {
     clear(maskSampleBody(`{"msg":"line1\\n${JWT} more`), JWT);
   });
 
+  it('identifiers that contain eyJ are not taken for JWTs', () => {
+    for (const text of ['surveyJS.model.v2', 'keyJar.get.set', 'com.monkeyJump.app.Main', 'journeyJson.data.items', 'monkeyJump-1.2.3']) {
+      expect(maskSampleBody(`see ${text} here`)).toBe(`see ${text} here`);
+      expect(maskHeaderObject({ 'X-Class': text })).toEqual({ 'X-Class': text });
+    }
+    expect(maskCapturedUrl('https://api.heyJude.example.com/v1/a')).toBe('https://api.heyjude.example.com/v1/a');
+  });
+
+  it('a query sample is cut to what can be shown fully masked', () => {
+    const pad = 'x '.repeat(32_760);
+    for (const off of [0, 5, 14, 40]) {
+      const [shown] = maskQuerySamples('q', [`${pad.slice(0, 65_536 - off)}password=hunter2SECRETVALUE end`]) as string[];
+      clear(shown, 'hunter2', 'SECRETVALUE');
+      expect(shown).toMatch(/\[truncated: showing 4000 of \d+ characters\]$/);
+    }
+    expect(maskQuerySamples('q', ['short'])).toEqual(['short']);
+  });
+
   it('the part of a long leaf that is shown gets every rule', () => {
     const filler = 'x '.repeat(40_000);
     for (const start of ['password=hunter2 ', 'note "password":"hunter2" ']) {
@@ -148,7 +166,7 @@ describe('secrets the maskers still missed', () => {
     const out = maskCapturedUrl(url) as string;
     clear(out, 'abc123');
     // A secret nested inside a value is put back only when the URL is sent back exactly as shown.
-    expect(restoreUrl(out, url)).toBe(url);
+    expect(restoreUrl(out, url, { sameMethod: true })).toBe(url);
   });
 
   it('the document store URL: fragments and token-shaped path segments', () => {
@@ -164,7 +182,7 @@ describe('secrets the maskers still missed', () => {
       const url = `https://app.example.com/${name}/${SHORT_TOKEN}`;
       const shown = maskCapturedUrl(url) as string;
       expect(shown).toBe(`https://app.example.com/${name}/${MASKED_VALUE}`);
-      expect(restoreUrl(shown, url)).toBe(url);
+      expect(restoreUrl(shown, url, { sameMethod: true })).toBe(url);
     }
     // Elsewhere the general rule (32 characters) still applies, so ids stay readable.
     expect(maskCapturedUrl(`https://app.example.com/users/${SHORT_TOKEN}`)).toBe(`https://app.example.com/users/${SHORT_TOKEN}`);
@@ -214,9 +232,11 @@ describe('values a replay needs stay readable', () => {
     const original = `https://api.example.com/feed?${TOKEN}&v=2`;
     const shown = maskCapturedUrl(original) as string;
     expect(shown).toBe(`https://api.example.com/feed?${MASKED_VALUE}&v=2`);
-    expect(restoreUrl(shown.replace('v=2', 'v=3'), original)).toBe(`https://api.example.com/feed?${TOKEN}&v=3`);
+    expect(restoreUrl(shown, original, { sameMethod: true })).toBe(original);
+    // Another query value changed: nothing in the query goes back.
+    expect(restoreUrl(shown.replace('v=2', 'v=3'), original, { sameMethod: true })).toContain(MASKED_VALUE);
     // Only a bare token that was shown masked is put back.
-    expect(restoreUrl(`https://api.example.com/feed?${MASKED_VALUE}&v=2`, 'https://api.example.com/feed?plain&v=2'))
+    expect(restoreUrl(`https://api.example.com/feed?${MASKED_VALUE}&v=2`, 'https://api.example.com/feed?plain&v=2', { sameMethod: true }))
       .toContain(MASKED_VALUE);
   });
 
@@ -241,16 +261,36 @@ describe('values a replay needs stay readable', () => {
     ];
     for (const [original, sent] of attempts) {
       expect(sameOrigin(sent, original)).toBe(true);
-      const out = restoreUrl(sent, original);
+      const out = restoreUrl(sent, original, { sameMethod: true });
       expect(out).toContain(MASKED_VALUE);
       clear(out, TOKEN, S20);
     }
     // A URL header is bound the same way.
-    clear(restoreHeaderValue('Referer', `https://api.example.com/echo/${MASKED_VALUE}/c`, [`https://api.example.com/a/b/${TOKEN}/c`]), TOKEN);
-    // The same path, edited elsewhere, still gets its values back.
-    const original = `https://api.example.com/v1/reset/${TOKEN}/confirm?token=${SECRET}&lang=en`;
+    clear(restoreHeaderValue('Referer', `https://api.example.com/echo/${MASKED_VALUE}/c`, [`https://api.example.com/a/b/${TOKEN}/c`], { sameMethod: true }), TOKEN);
+    // The same path and query as shown get their values back; a changed query parameter (op=view to op=echo) gets none.
+    const original = `https://api.example.com/v1/reset/${TOKEN}/confirm?op=view&token=${SECRET}`;
     const shown = maskCapturedUrl(original) as string;
-    expect(restoreUrl(shown.replace('lang=en', 'lang=fr'), original)).toBe(original.replace('lang=en', 'lang=fr'));
+    expect(restoreUrl(shown, original, { sameMethod: true })).toBe(original);
+    const echo = restoreUrl(shown.replace('op=view', 'op=echo'), original, { sameMethod: true });
+    expect(echo).toContain(`token=${MASKED_VALUE}`);
+    clear(echo, SECRET);
+    for (const sent of [
+      shown.replace('op=view&', ''), shown.replace('?op=view&', '?op=view&x=1&'), `${shown}&extra=1`,
+      shown.replace(`op=view&token=${MASKED_VALUE}`, `token=${MASKED_VALUE}&op=view`),
+    ]) clear(restoreUrl(sent, original, { sameMethod: true }), SECRET);
+  });
+
+  it('a path segment with + is not the same as one with a space', () => {
+    const original = `https://api.example.com/v1/a+b/${TOKEN}`;
+    expect(restoreUrl(`https://api.example.com/v1/a%20b/${MASKED_VALUE}`, original, { sameMethod: true })).toContain(MASKED_VALUE);
+    expect(restoreUrl(`https://api.example.com/v1/a+b/${MASKED_VALUE}`, original, { sameMethod: true })).toBe(original);
+  });
+
+  it('with no options, only user info is put back', () => {
+    const original = `https://u:${SECRET}@api.example.com/v1/reset/${TOKEN}?token=${SECRET}`;
+    const out = restoreUrl(maskCapturedUrl(original) as string, original);
+    expect(out).toContain(`u:${SECRET}@`);
+    expect(out).toContain(`reset/${MASKED_VALUE}?token=${MASKED_VALUE}`);
   });
 
   it('path, query and fragment values are not put back for another method', () => {
@@ -278,8 +318,11 @@ describe('values a replay needs stay readable', () => {
       `https://api.example.com/feed?${TOKEN}&lang=en#token=${SECRET}`,
     ]) {
       const shown = maskCapturedUrl(url) as string;
-      expect(restoreUrl(shown, url)).toBe(url);
-      expect(restoreUrl(shown.replace('lang=en', 'lang=fr'), url)).toBe(url.replace('lang=en', 'lang=fr'));
+      expect(restoreUrl(shown, url, { sameMethod: true })).toBe(url);
+      // Editing a readable query value keeps path and fragment restores, but nothing in the query goes back.
+      const edited = restoreUrl(shown.replace('lang=en', 'lang=fr'), url, { sameMethod: true });
+      if (new URL(shown).search.includes(MASKED_VALUE)) expect(edited).toContain(MASKED_VALUE);
+      else expect(edited).toBe(url.replace('lang=en', 'lang=fr'));
     }
   });
 });

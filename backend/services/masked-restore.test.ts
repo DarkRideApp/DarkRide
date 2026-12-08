@@ -98,14 +98,17 @@ describe('restoreUrl', () => {
   const orig = `https://ann:pw1@api.example.com/v1/${JWT}/items?access_token=tok1&q=shoes&sig=s1&sig=s2`;
 
   it('restores a URL sent back exactly as displayed', () => {
-    expect(restoreUrl(maskCapturedUrl(orig) as string, orig)).toBe(orig);
+    expect(restoreUrl(maskCapturedUrl(orig) as string, orig, { sameMethod: true })).toBe(orig);
   });
 
-  it('restores query values by name and occurrence when another value changed', () => {
-    const sent = (maskCapturedUrl(orig) as string).replace('q=shoes', 'q=hats');
-    const out = new URL(restoreUrl(sent, orig));
-    expect(out.searchParams.get('access_token')).toBe('tok1');
-    expect(out.searchParams.getAll('sig')).toEqual(['s1', 's2']);
+  it('puts query values back only when every readable query value is unchanged', () => {
+    const shown = maskCapturedUrl(orig) as string;
+    const kept = new URL(restoreUrl(shown, orig, { sameMethod: true }));
+    expect(kept.searchParams.get('access_token')).toBe('tok1');
+    expect(kept.searchParams.getAll('sig')).toEqual(['s1', 's2']);
+    // Another query value changed: the query is not the original's, so nothing in it goes back.
+    const out = new URL(restoreUrl(shown.replace('q=shoes', 'q=hats'), orig, { sameMethod: true }));
+    expect(out.searchParams.get('access_token')).toBe(MASKED_VALUE);
     expect(out.searchParams.get('q')).toBe('hats');
     expect(out.username).toBe('ann');
     expect(out.password).toBe('pw1');
@@ -114,7 +117,7 @@ describe('restoreUrl', () => {
 
   it('leaves a placeholder in a query name the original lacks', () => {
     const sent = `https://api.example.com/v1/x?other=${MASKED_VALUE}`;
-    const out = restoreUrl(sent, 'https://api.example.com/v1/x?a=1');
+    const out = restoreUrl(sent, 'https://api.example.com/v1/x?a=1', { sameMethod: true });
     expect(countPlaceholders(out)).toBe(1);
   });
 });
@@ -132,10 +135,10 @@ describe('headers', () => {
     expect(() => restoreHeaders({ 'X-Token': MASKED_VALUE }, '{}', 'hint')).toThrow(/header X-Token .*hint/);
   });
 
-  it('restores a code in an edited Referer by query position', () => {
+  it('restores a code in a Referer only when the rest of it is unchanged', () => {
     const original = 'https://app.example/cb?code=Sx9kQ2mPz7&state=xyz';
-    expect(restoreHeaderValue('Referer', `https://app.example/cb?code=${MASKED_VALUE}&state=other`, [original]))
-      .toBe('https://app.example/cb?code=Sx9kQ2mPz7&state=other');
+    expect(restoreHeaderValue('Referer', `https://app.example/cb?code=${MASKED_VALUE}&state=other`, [original], { sameMethod: true }))
+      .toBe(`https://app.example/cb?code=${MASKED_VALUE}&state=other`);
     expect(restoreHeaders({ referer: `https://app.example/cb?code=${MASKED_VALUE}&state=xyz` }, { Referer: original }, '')).toEqual({ referer: original });
   });
 });

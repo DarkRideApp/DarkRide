@@ -69,14 +69,15 @@ export function restoreFromCapture(
   const placeholders = [rest.url, rest.body, ...headerValues].reduce((n: number, v) => n + countPlaceholders(v), 0);
   try {
     if (placeholders > 0) assertSameOrigin(rest.url, row.url, `This request (from ${source})`);
+    const method = typeof rest.method === 'string' && rest.method.trim() ? rest.method.trim().toUpperCase() : 'GET';
+    const urlOptions = { sameMethod: method === row.method.toUpperCase() };
     if (typeof rest.url === 'string') {
       // Path, query and fragment values go back only for the source's own method and path.
-      const method = typeof rest.method === 'string' && rest.method.trim() ? rest.method.trim().toUpperCase() : 'GET';
-      rest.url = restoreUrl(rest.url, row.url, { sameMethod: method === row.method.toUpperCase() });
+      rest.url = restoreUrl(rest.url, row.url, urlOptions);
       assertNoNewPlaceholder('url', rest.url, row.url, hint);
     }
     if (rest.headers && typeof rest.headers === 'object' && !Array.isArray(rest.headers)) {
-      rest.headers = restoreHeaders(rest.headers, row.headers, hint);
+      rest.headers = restoreHeaders(rest.headers, row.headers, hint, urlOptions);
     }
     if (typeof rest.body === 'string') {
       rest.body = restoreBody(rest.body, row.body);

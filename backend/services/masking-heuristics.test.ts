@@ -93,9 +93,9 @@ describe('URLs: fragments, matrix parameters and path tokens', () => {
   it('restores a masked URL sent back as shown, and an edited one by position', () => {
     const original = `https://api.example.com/v1/reset/${TOKEN}/confirm;jsessionid=ABC123XYZ?lang=en#access_token=${SHORT}`;
     const shown = maskCapturedUrl(original) as string;
-    expect(restoreUrl(shown, original)).toBe(original);
+    expect(restoreUrl(shown, original, { sameMethod: true })).toBe(original);
     const edited = shown.replace('lang=en', 'lang=fr');
-    expect(restoreUrl(edited, original)).toBe(original.replace('lang=en', 'lang=fr'));
+    expect(restoreUrl(edited, original, { sameMethod: true })).toBe(original.replace('lang=en', 'lang=fr'));
   });
 });
 
