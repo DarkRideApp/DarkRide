@@ -2,10 +2,11 @@ import type { Express, Request, Response } from 'express';
 import type { BetterSQLite3Database } from 'drizzle-orm/better-sqlite3';
 import { eq } from 'drizzle-orm';
 import { settings } from '../db/schema';
+import { oauthAuthorizationCodes } from '../db/oauth-schema';
 import { OAuthClientManager } from '../auth/oauth-client-manager';
 import { OAuthCodeManager } from '../auth/oauth-code-manager';
 import { OAuthTokenManager } from '../auth/oauth-token-manager';
-import { matchesRedirectUri } from '../auth/oauth-crypto';
+import { isLoopbackRedirect, matchesRedirectUri } from '../auth/oauth-crypto';
 import { isSupportedScope } from '../auth/scopes-registry';
 
 function getPublicBaseUrl(req: Request, db: BetterSQLite3Database<any>): string {
@@ -14,6 +15,28 @@ function getPublicBaseUrl(req: Request, db: BetterSQLite3Database<any>): string 
   const proto = req.protocol;
   const host = req.get('host') ?? 'localhost';
   return `${proto}://${host}`;
+}
+
+/**
+ * Look up a client and check that `redirectUri` is one it registered. Shared by
+ * the consent details GET and the consent POST so that the host the user is
+ * shown is exactly the one the code is sent to.
+ */
+function resolveClientRedirect(db: BetterSQLite3Database<any>, clientId: unknown, redirectUri: unknown) {
+  const mgr = new OAuthClientManager(db);
+  const client = typeof clientId === 'string' && clientId ? mgr.getByClientId(clientId) : null;
+  if (!client) return { ok: false as const, error: 'invalid_client' };
+  const registered: string[] = JSON.parse(client.redirectUris);
+  if (typeof redirectUri !== 'string' || !matchesRedirectUri(registered, redirectUri)) {
+    return { ok: false as const, error: 'invalid_redirect_uri' };
+  }
+  return { ok: true as const, client, redirectUri };
+}
+
+/** True once any user has clicked Allow for this client (a code row is written only on Allow). */
+function hasEverBeenApproved(db: BetterSQLite3Database<any>, clientId: string): boolean {
+  return db.select({ id: oauthAuthorizationCodes.id }).from(oauthAuthorizationCodes)
+    .where(eq(oauthAuthorizationCodes.clientId, clientId)).limit(1).get() != null;
 }
 
 export function registerOAuthRoutes(app: Express, db: BetterSQLite3Database<any>): void {
@@ -128,6 +151,38 @@ export function registerOAuthRoutes(app: Express, db: BetterSQLite3Database<any>
     res.redirect(302, `/ui/oauth/consent?${consent.toString()}`);
   });
 
+  // What the consent page shows. Everything here comes from the server, never
+  // from text the client chose: the host the code will be sent to is parsed
+  // from the validated redirect_uri, and the client's name is flagged as
+  // unverified.
+  app.get('/oauth/authorize/details', (req: Request, res: Response) => {
+    const authUser = (req as any).authUser;
+    if (!authUser) { res.status(401).json({ error: 'unauthorized' }); return; }
+    // Authorization is granted by a person in a browser session, never by a token.
+    if (authUser.via !== 'session') { res.status(403).json({ error: 'Insufficient scope' }); return; }
+
+    const { client_id, redirect_uri } = req.query as Record<string, unknown>;
+    const resolved = resolveClientRedirect(db, client_id, redirect_uri);
+    if (!resolved.ok) { res.status(400).json({ error: resolved.error }); return; }
+    const { client } = resolved;
+    const url = new URL(resolved.redirectUri);
+    const approvedBefore = hasEverBeenApproved(db, client.clientId);
+
+    res.json({
+      client_id: client.clientId,
+      client_name: client.clientName,
+      client_name_verified: false,
+      ...(client.softwareId != null && { software_id: client.softwareId }),
+      ...(client.softwareVersion != null && { software_version: client.softwareVersion }),
+      redirect_host: url.host,
+      redirect_scheme: url.protocol.replace(/:$/, ''),
+      redirect_is_loopback: isLoopbackRedirect(resolved.redirectUri),
+      registered_at: client.createdAt.toISOString(),
+      approved_before: approvedBefore,
+      new_client: !approvedBefore,
+    });
+  });
+
   app.post('/oauth/authorize/consent', (req: Request, res: Response) => {
     const authUser = (req as any).authUser;
     if (!authUser) { res.status(401).json({ error: 'unauthorized' }); return; }
@@ -136,12 +191,9 @@ export function registerOAuthRoutes(app: Express, db: BetterSQLite3Database<any>
 
     const { client_id, redirect_uri, scope, state, code_challenge, code_challenge_method, allow } = req.body ?? {};
 
-    const mgr = new OAuthClientManager(db);
-    const client = client_id ? mgr.getByClientId(client_id) : null;
-    if (!client) { res.status(400).json({ error: 'invalid_client' }); return; }
-
-    const registered: string[] = JSON.parse(client.redirectUris);
-    if (!matchesRedirectUri(registered, redirect_uri)) { res.status(400).json({ error: 'invalid_redirect_uri' }); return; }
+    const resolved = resolveClientRedirect(db, client_id, redirect_uri);
+    if (!resolved.ok) { res.status(400).json({ error: resolved.error }); return; }
+    const { client } = resolved;
 
     const url = new URL(redirect_uri);
     // The frontend follows up with window.location.href = body.location so the
