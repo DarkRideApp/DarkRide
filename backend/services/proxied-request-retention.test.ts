@@ -26,13 +26,16 @@ function bodyFor(kind: string, n: number, tag: string): { type: string; data: Bu
   return { type: 'text/plain', data: Buffer.from((tag + ':').padEnd(n, 'x')) };
 }
 
+const BINTEXT_SIZES: Record<string, number> = { small: 400_000, justUnderCap: 50 * 1024 * 1024 - 1 };
+
 beforeAll(async () => {
   server = http.createServer((req, res) => {
     const u = new URL(req.url!, 'http://127.0.0.1');
     if (u.pathname === '/hang') return; // never answers; the request times out
     if (u.pathname === '/bintext') {
       // Binary bytes labelled as text: decoded as UTF-8 they become a two-byte string full of U+FFFD.
-      const n = Math.min(Math.max(0, Number(u.searchParams.get('n')) || 0), 64 * 1024 * 1024);
+      // Fixed sizes only: the fixture never sizes a buffer from the request.
+      const n = BINTEXT_SIZES[u.searchParams.get('size') ?? ''] ?? 0;
       const b = Buffer.alloc(n);
       for (let i = 0; i < n; i++) b[i] = 0x80 + (i % 0x40);
       res.writeHead(200, { 'Content-Type': 'text/plain' });
@@ -255,7 +258,7 @@ describe('ProxiedRequestService retained memory', () => {
   it('keeps an async result over half the budget as metadata only, without wiping history', async () => {
     for (let i = 0; i < 3; i++) await send(`/text?n=20000&tag=k${i}`);
     const before = service.getHistory().map((h) => h.id);
-    const job = sendAsync('/bintext?n=400000');
+    const job = sendAsync('/bintext?size=small');
     await waitForJobs(service, [job.id]);
 
     const history = service.getHistory();
@@ -424,7 +427,7 @@ describe('ProxiedRequestService retained memory with the default budget', () => 
       }
       for (const h of service.getHistory()) small.push(h.id);
 
-      const job = service.submitRequest({ url: `http://127.0.0.1:${port}/bintext?n=${50 * 1024 * 1024 - 1}`, proxy: { type: 'direct' } } as any, true) as ProxiedJob;
+      const job = service.submitRequest({ url: `http://127.0.0.1:${port}/bintext?size=justUnderCap`, proxy: { type: 'direct' } } as any, true) as ProxiedJob;
       await waitForJobs(service, [job.id]);
 
       const history = service.getHistory();
