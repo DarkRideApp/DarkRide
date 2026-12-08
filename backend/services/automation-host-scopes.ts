@@ -8,6 +8,7 @@ const FRIDA = 'core.frida:manage';
  * later would otherwise be reachable from a script the day it lands. The scopes match what the same operation needs over REST.
  *
  * Outbound HTTP (`httpGet`, `httpPost`, `http.get` and the rest) is deliberately open: it is what an automation is for.
+ * It reaches public addresses only: `guardedFetch` refuses private and internal ones, on every redirect hop.
  * Removing a script's own hooks (`unhook`, `unhookAll`) is open too, since it only undoes what the script registered.
  */
 export const HOST_CALLS: Readonly<Record<string, Readonly<Record<string, string | null>>>> = {
