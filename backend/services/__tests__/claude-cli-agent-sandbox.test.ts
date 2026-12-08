@@ -18,7 +18,11 @@ import { tmpdir } from 'os';
 import { createTestDb } from '../../test-utils/create-test-db';
 import { users, apiKeys } from '../../db/schema';
 import { ApiKeyManager } from '../../auth/api-key-manager';
-import { ClaudeCliProvider, buildAgentEnv, removeLegacyMcpConfigDir } from '../claude-cli-provider';
+import {
+  ClaudeCliProvider, buildAgentEnv, removeLegacyMcpConfigDir, agentWorkDir, sweepStaleTurnMcpConfigs,
+  writeTurnMcpConfig,
+} from '../claude-cli-provider';
+import { subscribe } from '../../logs';
 import type { AgentIdentity } from '../ai-agent';
 
 const { spawnMock } = vi.hoisted(() => ({ spawnMock: vi.fn() }));
@@ -41,6 +45,7 @@ const EXPECTED_TOOL_ARGS = [
   '--tools', 'ToolSearch',
   '--disallowedTools', ...EXPECTED_DISALLOWED,
   '--disable-slash-commands',
+  '--setting-sources', '',
 ];
 
 interface SpawnCall {
@@ -125,6 +130,7 @@ describe('Claude CLI agent sandbox', () => {
     // makes is observable and cleaned up.
     scratch = realpathSync(mkdtempSync(join(tmpdir(), 'agent-sandbox-test-')));
     vi.stubEnv('TMPDIR', scratch);
+    vi.stubEnv('XDG_STATE_HOME', join(scratch, 'state'));
     vi.stubEnv('DARKRIDE_FAKE_SECRET', 'not-a-real-secret');
     vi.stubEnv('SESSION_SECRET', 'also-not-real');
     vi.stubEnv('LANG', 'en_GB.UTF-8');
@@ -188,8 +194,9 @@ describe('Claude CLI agent sandbox', () => {
 
     const cwd = calls[0].opts.cwd!;
     expect(typeof cwd).toBe('string');
-    expect(cwd.startsWith(scratch + '/')).toBe(true);
+    expect(cwd).toBe(join(scratch, 'state', 'darkride', 'claude-agent'));
     expect(cwd.startsWith(serverCwd)).toBe(false);
+    expect(statSync(dirname(cwd)).mode & 0o777).toBe(0o700);
     expect(calls[0].cwdEntries).toEqual([]);
     expect(statSync(cwd).mode & 0o777).toBe(0o700);
     // Stable across turns, so the CLI finds a conversation's saved session on --resume.
@@ -315,10 +322,10 @@ describe('Claude CLI agent sandbox', () => {
 
   it('refuses a planted work directory (symlink) before minting a token', async () => {
     spawnMock.mockImplementation(recordSpawn(calls, 'exit-0'));
-    const uid = process.getuid!();
     const target = join(scratch, 'elsewhere');
     mkdirSync(target);
-    symlinkSync(target, join(scratch, `darkride-claude-agent-${uid}`));
+    mkdirSync(join(scratch, 'state', 'darkride'), { recursive: true, mode: 0o700 });
+    symlinkSync(target, join(scratch, 'state', 'darkride', 'claude-agent'));
     await expect(provider().sendMessage('hi', callbacks(), { identity })).rejects.toThrow(/not a plain directory/);
     expect(calls).toHaveLength(0);
     expect(db.select().from(apiKeys).all()).toHaveLength(0);
@@ -334,7 +341,7 @@ describe('Claude CLI agent sandbox', () => {
       '--model', 'sonnet',
       ...EXPECTED_TOOL_ARGS,
     ]);
-    expect(opts.cwd!.startsWith(scratch + '/')).toBe(true);
+    expect(opts.cwd).toBe(join(scratch, 'state', 'darkride', 'claude-agent'));
     expect(opts.env!.DARKRIDE_FAKE_SECRET).toBeUndefined();
     expect(opts.env!.CLAUDE_CODE_OAUTH_TOKEN).toBe('fake-oauth-token');
   });
@@ -386,5 +393,63 @@ describe('Claude CLI agent sandbox', () => {
     expect(existsSync(join(dataDir, 'keep.db'))).toBe(true);
     // idempotent
     expect(() => removeLegacyMcpConfigDir(dataDir)).not.toThrow();
+  });
+
+  it('refuses a planted parent directory (symlink) too', () => {
+    const target = join(scratch, 'elsewhere');
+    mkdirSync(target);
+    mkdirSync(join(scratch, 'state'));
+    symlinkSync(target, join(scratch, 'state', 'darkride'));
+    expect(() => agentWorkDir()).toThrow(/not a plain directory/);
+  });
+
+  it('tolerates the work directory already existing (two turns creating it at once)', () => {
+    const first = agentWorkDir();
+    // The second caller finds it made between its own check and create: EEXIST is fine.
+    expect(agentWorkDir()).toBe(first);
+    expect(statSync(first).mode & 0o777).toBe(0o700);
+  });
+
+  it('uses ~/.local/state when XDG_STATE_HOME is unset or relative', () => {
+    vi.stubEnv('XDG_STATE_HOME', 'relative/state');
+    vi.stubEnv('HOME', join(scratch, 'home'));
+    expect(agentWorkDir()).toBe(join(scratch, 'home', '.local', 'state', 'darkride', 'claude-agent'));
+  });
+
+  it('logs a failed or missed revoke instead of claiming it revoked', () => {
+    const lines: string[] = [];
+    const unsub = subscribe('claude-cli', (e) => lines.push(`${e.severity}: ${e.message}`));
+    try {
+      const p = provider();
+      const path1 = writeTurnMcpConfig(3199, 'fake');
+      vi.spyOn(apiKeyMgr, 'revoke').mockReturnValueOnce(false);
+      p.revokeEphemeralToken(41, identity.actorUserId, path1);
+      expect(existsSync(path1)).toBe(false);
+
+      const path2 = writeTurnMcpConfig(3199, 'fake');
+      vi.spyOn(apiKeyMgr, 'revoke').mockImplementationOnce(() => { throw new Error('db locked'); });
+      expect(() => p.revokeEphemeralToken(42, identity.actorUserId, path2)).not.toThrow();
+      expect(existsSync(path2)).toBe(false);
+    } finally {
+      unsub();
+    }
+    expect(lines.some((l) => /^error: .*keyId=41.*not found/.test(l))).toBe(true);
+    expect(lines.some((l) => /^error: Failed to revoke .*keyId=42.*db locked/.test(l))).toBe(true);
+    expect(lines.some((l) => /^log: Revoked .*keyId=4[12]/.test(l))).toBe(false);
+  });
+
+  it('sweeps stale per-turn MCP config directories at start-up, and nothing else', () => {
+    const stale1 = writeTurnMcpConfig(3199, 'fake');
+    const stale2 = writeTurnMcpConfig(3199, 'fake');
+    mkdirSync(join(scratch, 'darkride-plugin-keep'));
+    writeFileSync(join(scratch, 'darkride-mcp-not-a-dir'), '');
+    mkdirSync(join(scratch, 'elsewhere'));
+    symlinkSync(join(scratch, 'elsewhere'), join(scratch, 'darkride-mcp-link'));
+    expect(sweepStaleTurnMcpConfigs()).toBe(2);
+    expect(existsSync(dirname(stale1))).toBe(false);
+    expect(existsSync(dirname(stale2))).toBe(false);
+    expect(existsSync(join(scratch, 'darkride-plugin-keep'))).toBe(true);
+    expect(existsSync(join(scratch, 'darkride-mcp-not-a-dir'))).toBe(true);
+    expect(existsSync(join(scratch, 'elsewhere'))).toBe(true);
   });
 });

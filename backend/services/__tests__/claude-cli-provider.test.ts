@@ -57,6 +57,7 @@ describe('ClaudeCliProvider — ephemeral PAT lifecycle', () => {
     apiKeyMgr = new ApiKeyManager(db as any);
     baseDir = mkdtempSync(join(tmpdir(), 'claude-test-'));
     vi.stubEnv('TMPDIR', baseDir);
+    vi.stubEnv('XDG_STATE_HOME', join(baseDir, 'state'));
   });
 
   afterEach(() => {

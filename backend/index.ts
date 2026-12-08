@@ -64,7 +64,7 @@ import { FileStorageService } from './services/file-storage';
 import { registerCloudEndpoints } from './api/cloud';
 import { AiToolRegistry } from './services/ai-tools';
 import { mountMcpSseServer } from './services/mcp-server';
-import { ClaudeCliProvider, writeMcpConfig, removeLegacyMcpConfigDir } from './services/claude-cli-provider';
+import { ClaudeCliProvider, writeMcpConfig, removeLegacyMcpConfigDir, sweepStaleTurnMcpConfigs } from './services/claude-cli-provider';
 import { registerAllTools } from './services/ai-tool-definitions';
 import { AiAgent, type AiAgentInterface, type TierConfig } from './services/ai-agent';
 import { ClaudeCliAgent } from './services/claude-cli-agent';
@@ -526,6 +526,7 @@ ensureSystemUser(db);
 // Claude CLI Provider — spawns `claude` as a subprocess connected to MCP
 const mcpConfigPath = writeMcpConfig(PORT);
 removeLegacyMcpConfigDir();
+sweepStaleTurnMcpConfigs();
 let claudeCliProvider: ClaudeCliProvider | null = null;
 
 ClaudeCliProvider.isAvailable().then((available) => {

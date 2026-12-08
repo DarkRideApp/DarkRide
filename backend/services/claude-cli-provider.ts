@@ -1,9 +1,10 @@
 import { spawn, type ChildProcess } from 'child_process';
 import {
   writeFileSync, existsSync, mkdirSync, chmodSync, unlinkSync, mkdtempSync, rmSync, lstatSync,
+  readdirSync,
 } from 'fs';
-import { join, dirname, basename } from 'path';
-import { tmpdir } from 'os';
+import { join, dirname, basename, isAbsolute } from 'path';
+import { tmpdir, homedir } from 'os';
 import { eq, isNotNull } from 'drizzle-orm';
 import { createLoggers } from '../logs';
 import type { ApiKeyManager } from '../auth/api-key-manager';
@@ -194,15 +195,18 @@ export const AGENT_DISALLOWED_TOOLS: readonly string[] = Object.freeze([
 
 /**
  * The tool and command flags every agent CLI process gets: only ToolSearch
- * among the built-ins, the deny rules above, and no slash commands or skills
+ * among the built-ins, the deny rules above, no slash commands or skills
  * (a prompt starting `/name` would otherwise run that command or load that
- * skill).
+ * skill), and no user, project or local settings files (`--setting-sources`
+ * empty), so hooks and plugins in the server user's Claude settings do not
+ * run. `--mcp-config` and the login are not settings and still load.
  */
 export function agentToolArgs(): string[] {
   return [
     '--tools', ...AGENT_BUILTIN_TOOLS,
     '--disallowedTools', ...AGENT_DISALLOWED_TOOLS,
     '--disable-slash-commands',
+    '--setting-sources', '',
   ];
 }
 
@@ -242,21 +246,16 @@ export function buildAgentEnv(
 }
 
 /**
- * Directory the agent CLI runs in. It is empty and private to this OS user,
- * and it sits outside the server's working directory.
- *
- * It is stable rather than per turn on purpose: the CLI files its saved
- * sessions by working directory, so `--resume` only finds a conversation's
- * earlier turns when every turn runs in the same directory.
+ * Create `dir` if it is missing (tolerating a concurrent create), then check
+ * it is a real directory, not a symlink, owned by this OS user, and make it
+ * 0700.
  */
-export function agentWorkDir(): string {
-  const uid = typeof process.getuid === 'function' ? process.getuid() : undefined;
-  const dir = join(tmpdir(), `darkride-claude-agent${uid !== undefined ? `-${uid}` : ''}`);
-  if (!existsSync(dir)) {
+function ensurePrivateDir(dir: string, uid: number | undefined): void {
+  try {
     mkdirSync(dir, { mode: 0o700 });
+  } catch (err: any) {
+    if (err?.code !== 'EEXIST') throw err;
   }
-  // Refuse a directory someone else planted (shared /tmp): it must be a real
-  // directory, not a symlink, owned by us.
   const st = lstatSync(dir);
   if (!st.isDirectory() || st.isSymbolicLink()) {
     throw new Error(`Claude agent work directory ${dir} is not a plain directory`);
@@ -265,6 +264,29 @@ export function agentWorkDir(): string {
     throw new Error(`Claude agent work directory ${dir} is owned by another user`);
   }
   try { chmodSync(dir, 0o700); } catch { /* best-effort on non-posix */ }
+}
+
+/**
+ * Directory the agent CLI runs in: `$XDG_STATE_HOME/darkride/claude-agent`,
+ * or `~/.local/state/darkride/claude-agent`. It is empty, private to this OS
+ * user (both `darkride` and `claude-agent` are 0700 and must be ours), and
+ * outside the server's working directory. It is not in the shared temp
+ * directory, where another local user could claim the name first.
+ *
+ * It is stable rather than per turn on purpose: the CLI files its saved
+ * sessions by working directory, so `--resume` only finds a conversation's
+ * earlier turns when every turn runs in the same directory.
+ */
+export function agentWorkDir(): string {
+  const uid = typeof process.getuid === 'function' ? process.getuid() : undefined;
+  const stateHome = process.env.XDG_STATE_HOME && isAbsolute(process.env.XDG_STATE_HOME)
+    ? process.env.XDG_STATE_HOME
+    : join(homedir(), '.local', 'state');
+  mkdirSync(stateHome, { recursive: true, mode: 0o700 });
+  const parent = join(stateHome, 'darkride');
+  ensurePrivateDir(parent, uid);
+  const dir = join(parent, 'claude-agent');
+  ensurePrivateDir(dir, uid);
   return dir;
 }
 
@@ -310,6 +332,38 @@ export function removeTurnMcpConfig(configPath: string): void {
   } catch {
     // Already gone — no-op
   }
+}
+
+/**
+ * Delete per-turn MCP config directories left in the temp directory by a
+ * server that was killed mid-turn. Only `darkride-mcp-*` directories owned by
+ * this OS user are touched. Run at start-up, before any turn.
+ */
+export function sweepStaleTurnMcpConfigs(): number {
+  const uid = typeof process.getuid === 'function' ? process.getuid() : undefined;
+  const base = tmpdir();
+  let removed = 0;
+  let names: string[];
+  try {
+    names = readdirSync(base);
+  } catch {
+    return 0;
+  }
+  for (const name of names) {
+    if (!name.startsWith(TURN_CONFIG_DIR_PREFIX)) continue;
+    const dir = join(base, name);
+    try {
+      const st = lstatSync(dir);
+      if (!st.isDirectory() || st.isSymbolicLink()) continue;
+      if (uid !== undefined && st.uid !== uid) continue;
+      rmSync(dir, { recursive: true, force: true });
+      removed++;
+    } catch (err: any) {
+      logError(`Failed to remove stale MCP config directory ${dir}: ${err?.message ?? err}`);
+    }
+  }
+  if (removed > 0) log(`Removed ${removed} stale per-turn MCP config director${removed === 1 ? 'y' : 'ies'}`);
+  return removed;
 }
 
 // ── Claude CLI Process Manager ──────────────────────────────────────
@@ -445,10 +499,13 @@ export class ClaudeCliProvider {
   public revokeEphemeralToken(keyId: number, userId: number, configPath: string): void {
     if (this.apiKeyMgr) {
       try {
-        this.apiKeyMgr.revoke(keyId, userId);
-        log(`Revoked ephemeral PAT keyId=${keyId} for userId=${userId}`);
-      } catch {
-        // Already revoked or not found — no-op
+        if (this.apiKeyMgr.revoke(keyId, userId)) {
+          log(`Revoked ephemeral PAT keyId=${keyId} for userId=${userId}`);
+        } else {
+          logError(`Ephemeral PAT keyId=${keyId} for userId=${userId} was not found to revoke`);
+        }
+      } catch (err: any) {
+        logError(`Failed to revoke ephemeral PAT keyId=${keyId} for userId=${userId}: ${err?.message ?? err}`);
       }
     }
     removeTurnMcpConfig(configPath);

@@ -43,11 +43,15 @@ instead of asking:
   mention such as `@path/to/file` in a chat message is not read, and slash commands and skills
   are off, so a message starting `/name` is sent to the model as plain text. The agent cannot
   read local files, the server's database or configuration, or other users' chats.
-- **An empty working directory.** The CLI runs in a private, empty directory under the system
-  temp directory (`darkride-claude-agent-<uid>`), not in DarkRide's working directory. The same
-  directory is used for every turn, because the CLI files saved sessions by directory and
-  `--resume` needs to find them. DarkRide refuses to start a turn if that path is a symlink or
-  belongs to another user.
+- **No user settings.** `--setting-sources ''` stops the CLI loading the server user's
+  user, project and local settings files, so hooks and plugins configured there do not run.
+  The MCP config and the CLI login are not settings and still load.
+- **An empty working directory.** The CLI runs in a private, empty directory,
+  `$XDG_STATE_HOME/darkride/claude-agent` (or `~/.local/state/darkride/claude-agent`), not in
+  DarkRide's working directory. `darkride` and `claude-agent` are 0700, and DarkRide refuses
+  to start a turn if either is a symlink or belongs to another user. The same directory is used
+  for every turn, because the CLI files saved sessions by directory and `--resume` needs to find
+  them.
 - **A trimmed environment.** The CLI inherits only what it needs to run and log in: `PATH`,
   `HOME`, `USER`, `LOGNAME`, `SHELL`, `TERM`, `TZ`, `TMPDIR`, `LANG`, `LANGUAGE`, `LC_*`, the
   `XDG_*` base directories, CA and proxy variables, and anything starting `CLAUDE_` or
@@ -56,11 +60,19 @@ instead of asking:
 - **A per-turn MCP config.** Each turn mints a short-lived key with the user's scopes and writes
   the MCP config that carries it to a new private temp directory (`darkride-mcp-*`, mode 0700,
   file 0600). The key is revoked and the directory deleted when the turn ends, whether it
-  succeeds, fails or is stopped. Earlier versions kept these files in `data/claude-mcp-configs/`;
-  DarkRide deletes that directory at start-up.
+  succeeds, fails or is stopped. At start-up DarkRide deletes any `darkride-mcp-*` directory of
+  its own left in the temp directory by a server killed mid-turn, and the
+  `data/claude-mcp-configs/` directory earlier versions used.
 
 The provider's tool self-test runs with the same tool flags, directory and environment, and asks
 the model to call `ToolSearch`.
+
+After upgrading the CLI, run `npx tsx scripts/check-claude-agent-sandbox.ts`. It runs the
+installed CLI with these flags against a local listener in place of the model API, with a dummy
+key and a throwaway HOME, so nothing reaches Anthropic. It fails unless the built-in tools are
+exactly `ToolSearch` with the MCP tool still loaded, slash commands are empty, an `@/path`
+mention is not read, and a hook in the user settings file does not run. It is not part of the
+test suite.
 
 After upgrading to this version, the first message in each existing `claude-cli` chat starts a
 new CLI session: the CLI files sessions by working directory, so it cannot find the ones saved

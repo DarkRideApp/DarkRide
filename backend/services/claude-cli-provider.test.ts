@@ -92,6 +92,7 @@ describe('ClaudeCliProvider', () => {
     baseDir = mkdtempSync(join(tmpdir(), 'cli-provider-test-'));
     // Keep the provider's temp dirs (agent work dir, per-turn configs) in baseDir.
     vi.stubEnv('TMPDIR', baseDir);
+    vi.stubEnv('XDG_STATE_HOME', join(baseDir, 'state'));
     provider = makeProvider(db, apiKeyMgr, baseDir);
     spawnMock.mockReset();
     spawnMock.mockImplementation(() => makeDefaultChild());
