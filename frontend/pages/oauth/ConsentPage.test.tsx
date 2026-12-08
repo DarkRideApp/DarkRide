@@ -64,7 +64,8 @@ describe('ConsentPage', () => {
     expect(screen.getByText(/chosen by the app, not verified/i)).toBeInTheDocument();
     expect(screen.getByText('Claude Code')).toBeInTheDocument();
     const warning = screen.getByTestId('consent-new-client');
-    expect(warning).toHaveTextContent('This app registered itself 3 minutes ago and has never been approved here.');
+    expect(warning).toHaveTextContent('You have never approved this app sending access to attacker.example.');
+    expect(warning).toHaveTextContent('It registered itself 3 minutes ago.');
     expect(screen.getByRole('button', { name: 'Allow' })).toBeInTheDocument();
   });
 
@@ -77,6 +78,7 @@ describe('ConsentPage', () => {
     expect(screen.getByTestId('consent-this-computer')).toHaveTextContent('this computer');
     expect(dest).toHaveTextContent('127.0.0.1:55001');
     expect(dest).not.toHaveTextContent('A website');
+    expect(screen.getByTestId('consent-new-client')).toHaveTextContent('sending access to this computer.');
   });
 
   it('shows no new-client warning once the client has been approved before', async () => {

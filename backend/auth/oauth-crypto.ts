@@ -17,8 +17,9 @@ export function verifyPkceS256(codeVerifier: string, codeChallenge: string): boo
   return base64UrlEncode(hash) === codeChallenge;
 }
 
-function isLoopbackHost(host: string): boolean {
-  return host === '127.0.0.1' || host === 'localhost' || host === '::1';
+/** Takes a URL `hostname`, where IPv6 keeps its brackets (`[::1]`). */
+export function isLoopbackHost(host: string): boolean {
+  return host === '127.0.0.1' || host === 'localhost' || host === '::1' || host === '[::1]';
 }
 
 /**
@@ -30,8 +31,7 @@ export function isLoopbackRedirect(uri: string): boolean {
   let url: URL;
   try { url = new URL(uri); } catch { return false; }
   if (url.protocol !== 'http:' && url.protocol !== 'https:') return false;
-  const host = url.hostname === '[::1]' ? '::1' : url.hostname;
-  return isLoopbackHost(host);
+  return isLoopbackHost(url.hostname);
 }
 
 export function matchesRedirectUri(registered: string[], provided: string): boolean {

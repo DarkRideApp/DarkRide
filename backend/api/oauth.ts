@@ -1,6 +1,6 @@
 import type { Express, Request, Response } from 'express';
 import type { BetterSQLite3Database } from 'drizzle-orm/better-sqlite3';
-import { eq } from 'drizzle-orm';
+import { and, eq } from 'drizzle-orm';
 import { settings } from '../db/schema';
 import { oauthAuthorizationCodes } from '../db/oauth-schema';
 import { OAuthClientManager } from '../auth/oauth-client-manager';
@@ -33,10 +33,32 @@ function resolveClientRedirect(db: BetterSQLite3Database<any>, clientId: unknown
   return { ok: true as const, client, redirectUri };
 }
 
-/** True once any user has clicked Allow for this client (a code row is written only on Allow). */
-function hasEverBeenApproved(db: BetterSQLite3Database<any>, clientId: string): boolean {
-  return db.select({ id: oauthAuthorizationCodes.id }).from(oauthAuthorizationCodes)
-    .where(eq(oauthAuthorizationCodes.clientId, clientId)).limit(1).get() != null;
+/**
+ * Where a redirect URI sends the code, as shown on the consent page and as
+ * remembered for "approved before". Loopback clients pick a new port each run,
+ * so for them only the hostname counts.
+ */
+function redirectDestination(uri: string): string {
+  const url = new URL(uri);
+  return isLoopbackRedirect(uri) ? url.hostname : url.host;
+}
+
+/**
+ * True once this user has clicked Allow for this client sending the code to
+ * this destination. A code row is written only on Allow and keeps the exact
+ * redirect_uri. Someone else's approval, or an approval for another of the
+ * client's redirect URIs, does not count.
+ */
+function userApprovedDestination(
+  db: BetterSQLite3Database<any>, clientId: string, userId: number, redirectUri: string,
+): boolean {
+  const want = redirectDestination(redirectUri);
+  const rows = db.select({ redirectUri: oauthAuthorizationCodes.redirectUri }).from(oauthAuthorizationCodes)
+    .where(and(eq(oauthAuthorizationCodes.clientId, clientId), eq(oauthAuthorizationCodes.userId, userId)))
+    .all();
+  return rows.some((r: { redirectUri: string }) => {
+    try { return redirectDestination(r.redirectUri) === want; } catch { return false; }
+  });
 }
 
 export function registerOAuthRoutes(app: Express, db: BetterSQLite3Database<any>): void {
@@ -166,7 +188,7 @@ export function registerOAuthRoutes(app: Express, db: BetterSQLite3Database<any>
     if (!resolved.ok) { res.status(400).json({ error: resolved.error }); return; }
     const { client } = resolved;
     const url = new URL(resolved.redirectUri);
-    const approvedBefore = hasEverBeenApproved(db, client.clientId);
+    const approvedBefore = userApprovedDestination(db, client.clientId, authUser.userId, resolved.redirectUri);
 
     res.json({
       client_id: client.clientId,
@@ -232,19 +254,6 @@ export function registerOAuthRoutes(app: Express, db: BetterSQLite3Database<any>
     url.searchParams.set('code', code);
     if (state) url.searchParams.set('state', state);
     res.status(200).json({ location: url.toString() });
-  });
-
-  app.get('/oauth/client-info/:clientId', (req: Request, res: Response) => {
-    const mgr = new OAuthClientManager(db);
-    const client = mgr.getByClientId(req.params.clientId);
-    if (!client) { res.status(404).json({ error: 'not_found' }); return; }
-    res.json({
-      client_id: client.clientId,
-      client_name: client.clientName,
-      redirect_uris: JSON.parse(client.redirectUris),
-      ...(client.softwareId != null && { software_id: client.softwareId }),
-      ...(client.softwareVersion != null && { software_version: client.softwareVersion }),
-    });
   });
 
   app.post('/oauth/token', (req: Request, res: Response) => {

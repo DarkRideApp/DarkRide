@@ -150,7 +150,9 @@ export default function ConsentPage() {
             border: '1px solid var(--warning)',
           }}
         >
-          This app registered itself {formatAge(client.registered_at)} ago and has never been approved here.
+          You have never approved this app sending access to{' '}
+          {client.redirect_is_loopback ? 'this computer' : <code>{client.redirect_host}</code>}.
+          It registered itself {formatAge(client.registered_at)} ago.
           Allow it only if you started connecting it yourself just now.
         </div>
       )}
