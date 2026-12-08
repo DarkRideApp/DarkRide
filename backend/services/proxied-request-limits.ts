@@ -12,6 +12,13 @@ export const PROXIED_REQUEST_LIMITS = Object.freeze({
   defaultMaxRedirects: 5,
 });
 
+/**
+ * Most requests a synchronous batch runs at once. Five maximum-size responses
+ * (MAX_RESPONSE_HEAP_BYTES each, in proxied-request-service.ts) fill the
+ * 512 MB in-flight budget; a test there checks the two stay in step.
+ */
+export const SYNC_BATCH_MAX_CONCURRENCY = 5;
+
 /** Why `timeout` / `maxRedirects` are out of bounds, or null when they are fine (or absent). */
 export function proxiedRequestLimitError(req: { timeout?: unknown; maxRedirects?: unknown }): string | null {
   const L = PROXIED_REQUEST_LIMITS;

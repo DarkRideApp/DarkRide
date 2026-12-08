@@ -63,7 +63,7 @@ const mockHistory = [
   },
 ];
 
-const mockStatus = { queueLength: 0, activeCount: 0, maxConcurrency: 5 };
+const mockStatus = { queueLength: 0, activeCount: 0, maxConcurrency: 5, historyBodyMaxBytes: 1024 * 1024 };
 
 function createMockWs(historyData = mockHistory, statusData = mockStatus): WebSocketContextValue {
   return {
@@ -181,7 +181,64 @@ describe('ProxiedRequests', () => {
     await waitFor(() => {
       const detail = screen.getByTestId('detail-req_3');
       expect(detail.textContent).toContain('binary');
-      expect(detail.textContent).toContain('bytes base64');
+      expect(detail.textContent).toContain('(binary, 8 bytes)');
+    });
+  });
+
+  it('says when history kept only the first part of a body', async () => {
+    const big = {
+      ...mockHistory[0],
+      id: 'req_big',
+      body: 'q'.repeat(20),
+      bodyTruncated: true,
+      bodyBytes: 5_000_000,
+      responseBody: '{"partial',
+      responseBodyTruncated: true,
+      responseBodyBytes: 40_000_000,
+    };
+    renderPage(createMockWs([big] as any));
+    await waitFor(() => screen.getByTestId('row-req_big'));
+    fireEvent.click(screen.getByTestId('row-req_big'));
+    await waitFor(() => {
+      expect(screen.getByTestId('body-truncated-req_big').textContent).toBe('First 1.0 MB of 4.8 MB kept in history.');
+      expect(screen.getByTestId('response-truncated-req_big').textContent).toBe('First 1.0 MB of 38.1 MB kept in history.');
+      expect(screen.getByTestId('detail-req_big').textContent).toContain('{"partial');
+    });
+  });
+
+  it('shows the full size of a cut binary body', async () => {
+    const bin = { ...mockHistory[2], id: 'req_bin', responseBodyTruncated: true, responseBodyBytes: 3_000_000 };
+    renderPage(createMockWs([bin] as any));
+    await waitFor(() => screen.getByTestId('row-req_bin'));
+    fireEvent.click(screen.getByTestId('row-req_bin'));
+    await waitFor(() => {
+      const detail = screen.getByTestId('detail-req_bin');
+      expect(detail.textContent).toContain('3000000 bytes');
+      expect(detail.textContent).toContain('First 1.0 MB kept in history');
+    });
+  });
+
+  it('falls back to plain words when the server sends no history limit', async () => {
+    const big = { ...mockHistory[0], id: 'req_nolimit', responseBody: '{"p', responseBodyTruncated: true, responseBodyBytes: 2 * 1024 * 1024 };
+    renderPage(createMockWs([big] as any, { queueLength: 0, activeCount: 0, maxConcurrency: 5 } as any));
+    await waitFor(() => screen.getByTestId('row-req_nolimit'));
+    fireEvent.click(screen.getByTestId('row-req_nolimit'));
+    await waitFor(() => {
+      expect(screen.getByTestId('response-truncated-req_nolimit').textContent).toBe('Only the first part of 2.0 MB kept in history.');
+    });
+  });
+
+  it('says when a body was too large to keep at all', async () => {
+    const clipped = {
+      ...mockHistory[0], id: 'req_clip', headers: null, body: null, bodyTruncated: true, bodyBytes: 3 * 1024 * 1024,
+      responseHeaders: null, responseBody: null, responseBodyBase64: null, responseBodyTruncated: true, responseBodyBytes: 60 * 1024 * 1024,
+    };
+    renderPage(createMockWs([clipped] as any));
+    await waitFor(() => screen.getByTestId('row-req_clip'));
+    fireEvent.click(screen.getByTestId('row-req_clip'));
+    await waitFor(() => {
+      expect(screen.getByTestId('body-dropped-req_clip').textContent).toBe('Body not kept (too large for history: 3.0 MB).');
+      expect(screen.getByTestId('response-dropped-req_clip').textContent).toBe('Body not kept (too large for history: 60.0 MB).');
     });
   });
 

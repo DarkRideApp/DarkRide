@@ -51,6 +51,10 @@ class FakeService {
     }
     return Promise.resolve(this.response);
   }
+  // The route's memory limits, as the real service exposes them.
+  syncBatchBodyBudgetBytes = 128 * 1024 * 1024;
+  syncBatchMaxConcurrency = 5;
+  queueRoomError(_requests: unknown[]): string | null { return null; }
   getJob(id: string) { return this.jobs.get(id) ?? null; }
   getStatus() { return { queueLength: 2, activeCount: 1, maxConcurrency: 5 }; }
   getHistory(limit?: number) { return limit ? this.history.slice(0, limit) : this.history; }
@@ -226,6 +230,28 @@ describe('list_proxied_request_history', () => {
     const out = await runRouteTool(tool('list_proxied_request_history'), { limit: 3, maxBodyChars: 10 }, READ) as any[];
     expect(out).toHaveLength(3);
     expect(out[0].bodyTotalChars).toBe(3000);
+  });
+});
+
+describe('request body given as JSON', () => {
+  it('sends an object or array body as JSON text', async () => {
+    await runRouteTool(tool('send_proxied_request'), { url: TARGET, method: 'post', body: { a: 1, b: [2] }, proxy: { type: 'direct' }, async: true }, MANAGE);
+    expect(svc.calls[0].req.body).toBe('{"a":1,"b":[2]}');
+  });
+});
+
+describe('list_proxied_request_history with a cut binary body', () => {
+  it('reports the full recorded size, not the size of the kept prefix', async () => {
+    svc.history = [{
+      id: 'req_bin', url: TARGET, method: 'GET', headers: null, body: null, proxyType: 'direct', proxyLabel: 'Direct',
+      status: 'completed', responseStatus: 200, responseHeaders: {}, responseBody: null,
+      responseBodyBase64: 'AAAA', responseBodyTruncated: true, responseBodyBytes: 5_000_000,
+      timingMs: 1, error: null, createdAt: 'a', completedAt: 'b',
+    }];
+    const [e] = await runRouteTool(tool('list_proxied_request_history'), {}, READ) as any[];
+    expect(e.responseBodyBinaryBytes).toBe(5_000_000);
+    expect(e.responseBodyTruncated).toBe(true);
+    expect(e).not.toHaveProperty('responseBodyBase64');
   });
 });
 
