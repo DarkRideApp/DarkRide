@@ -393,6 +393,7 @@ describe('Proxied Request API Endpoints', () => {
       expect(res.status).toBe(200);
       const results = res.body.data.results;
       expect(results.map((r: any) => r.index)).toEqual([0, 1, 2, 3, 4]);
+      expect(res.body.data.concurrency).toBe(1);
       // Each echo is a little over 20,000 characters, counted at 2 bytes each: two fit in 100,000.
       expect(results[0].result.body).toContain(big);
       expect(results[1].result.body).toContain(big);
@@ -427,8 +428,38 @@ describe('Proxied Request API Endpoints', () => {
         });
       expect(res.status).toBe(200);
       expect(res.body.data.results).toHaveLength(12);
+      expect(res.body.data.concurrency).toBe(5);
       expect(Math.max(...seen)).toBeLessThanOrEqual(service.syncBatchMaxConcurrency);
       expect(service.syncBatchMaxConcurrency).toBe(5);
+    });
+  });
+
+  describe('request body type', () => {
+    it.each([[{ a: 1 }], [5], [true], [['x']]])('refuses a body that is not a string (%o) with 400, and the queue count stays a number', async (bad) => {
+      const submit = vi.spyOn(service, 'submitRequest');
+      for (const path of ['/v1/proxied-request', '/v1/proxied-request?async=true']) {
+        const res = await request(app).post(path).send({ url: `http://127.0.0.1:${echoPort}/echo`, proxy: { type: 'direct' }, body: bad });
+        expect(res.status).toBe(400);
+        expect(res.body.error).toMatch(/body must be a string/);
+      }
+      const batch = await request(app).post('/v1/proxied-request/batch').send({
+        requests: [{ url: `http://127.0.0.1:${echoPort}/echo`, proxy: { type: 'direct' }, body: bad }],
+      });
+      expect(batch.status).toBe(400);
+      expect(batch.body.error).toMatch(/index 0: body must be a string/);
+      expect(submit).not.toHaveBeenCalled();
+      const status = await request(app).get('/v1/proxied-request/status');
+      expect(status.body.data.queuedBodyBytes).toBe(0);
+    });
+
+    it('accepts a string body and a null one', async () => {
+      const ok = new ProxiedRequestService(db as any, { connectLookup: null });
+      const a = createApp(db, ok);
+      for (const body of ['{"a":1}', null]) {
+        const res = await request(a).post('/v1/proxied-request').send({ url: `http://127.0.0.1:${echoPort}/echo`, method: 'POST', proxy: { type: 'direct' }, body });
+        expect(res.status).toBe(200);
+      }
+      ok.stop();
     });
   });
 

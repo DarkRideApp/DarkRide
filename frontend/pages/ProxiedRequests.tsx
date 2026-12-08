@@ -10,6 +10,11 @@ import { useAuthOptional } from '@darkrideapp/plugin-sdk/react';
 import { AccessDenied } from '../components/auth/AccessDenied';
 import { formatBytes } from '../utils/format';
 
+/** For an entry whose bodies were dropped because the whole request was too large to keep. */
+function notKeptNote(total: number | null | undefined): string {
+  return `Body not kept (too large for history${total != null ? `: ${formatBytes(total)}` : ''}).`;
+}
+
 /** Decoded size of a base64 string. */
 function base64Bytes(b64: string): number {
   const pad = b64.endsWith('==') ? 2 : b64.endsWith('=') ? 1 : 0;
@@ -332,6 +337,14 @@ export function ProxiedRequests() {
                             <pre>{e.bodyTruncated ? e.body : tryPrettyJson(e.body)}</pre>
                           </>
                         )}
+                        {!e.body && e.bodyTruncated && (
+                          <>
+                            <h4>Request Body</h4>
+                            <p style={{ fontSize: 12, color: 'var(--text-muted)' }} data-testid={`body-dropped-${e.id}`}>
+                              {notKeptNote(e.bodyBytes)}
+                            </p>
+                          </>
+                        )}
                         {e.responseHeaders && (
                           <>
                             <h4>Response Headers</h4>
@@ -352,6 +365,13 @@ export function ProxiedRequests() {
                           <>
                             <h4>Response Body</h4>
                             <pre>(binary, {e.responseBodyBytes ?? base64Bytes(e.responseBodyBase64)} bytes{e.responseBodyTruncated ? `. ${keptNote(historyBodyMax, null)}` : ''})</pre>
+                          </>
+                        ) : e.responseBodyTruncated ? (
+                          <>
+                            <h4>Response Body</h4>
+                            <p style={{ fontSize: 12, color: 'var(--text-muted)' }} data-testid={`response-dropped-${e.id}`}>
+                              {notKeptNote(e.responseBodyBytes)}
+                            </p>
                           </>
                         ) : null}
                       </div>

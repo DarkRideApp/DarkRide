@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach, vi } from 'vitest';
 import * as http from 'http';
 import * as zlib from 'zlib';
 import { ProxiedRequestService } from './proxied-request-service';
@@ -107,7 +107,7 @@ async function waitForJobs(service: ProxiedRequestService, ids: string[]): Promi
 
 describe('ProxiedRequestService retained memory', () => {
   let service: ProxiedRequestService;
-  const BUDGET = 512 * KB;
+  const BUDGET = 1024 * KB;
   const ENTRY_CAP = 64 * KB;
 
   beforeEach(() => {
@@ -252,7 +252,7 @@ describe('ProxiedRequestService retained memory', () => {
     expect(retained).toBeLessThan(80000 + 4000);
   });
 
-  it('keeps an async result bigger than the whole budget as metadata only, without wiping history', async () => {
+  it('keeps an async result over half the budget as metadata only, without wiping history', async () => {
     for (let i = 0; i < 3; i++) await send(`/text?n=20000&tag=k${i}`);
     const before = service.getHistory().map((h) => h.id);
     const job = sendAsync('/bintext?n=400000');
@@ -269,8 +269,40 @@ describe('ProxiedRequestService retained memory', () => {
     const j = service.getJob(job.id)!;
     expect(j.status).toBe('expired');
     expect(j.result).toBeNull();
-    expect(j.error).toMatch(/larger than the memory budget/);
+    expect(j.error).toMatch(/larger than the memory budget allows/);
     expect(service.getStatus().retainedBytes).toBeLessThanOrEqual(BUDGET);
+  });
+
+  it('still answers a sync send, and drops the job result, when recording history throws', async () => {
+    const spy = vi.spyOn(service as any, 'buildHistoryEntry').mockImplementation(() => { throw new Error('boom'); });
+    const res = await send('/text?n=1000&tag=t');
+    expect(bytes(res.body)).toBe(1000);
+    const job = sendAsync('/text?n=1000&tag=t2');
+    await waitForJobs(service, [job.id]);
+    // Not counted against the budget, so not kept.
+    expect(service.getJob(job.id)!.status).toBe('expired');
+    await expect(send('/nothing-here', { url: 'http://127.0.0.1:1/' })).rejects.toThrow();
+    spy.mockRestore();
+    expect(service.getStatus().retainedBytes).toBe(0);
+  });
+
+  it('settles the caller even if a failure cannot be recorded', async () => {
+    vi.spyOn(service as any, 'retainSafely').mockImplementation(() => { throw new Error('boom'); });
+    await expect(send('/text?n=10')).rejects.toThrow(/failed unexpectedly/);
+    const job = sendAsync('/text?n=10');
+    await waitForJobs(service, [job.id]);
+    expect(service.getJob(job.id)!.status).toBe('failed');
+    expect(service.getStatus().activeCount).toBe(0);
+  });
+
+  it('counts a body that is not a string as 0, never NaN', async () => {
+    const res = await (service.submitRequest({ url: `http://127.0.0.1:${port}/text?n=10`, proxy: { type: 'direct' }, body: { a: 1 } } as any, false) as Promise<any>)
+      .then(() => 'resolved', (e: Error) => `rejected: ${e.message}`);
+    expect(res).toMatch(/resolved|rejected/);
+    const st = service.getStatus();
+    expect(Number.isFinite(st.queuedBodyBytes)).toBe(true);
+    expect(Number.isFinite(st.retainedBytes)).toBe(true);
+    expect(st.queuedBodyBytes).toBe(0);
   });
 
   it('refuses to queue past its request limit, by count and by body bytes', async () => {
@@ -368,7 +400,9 @@ describe('ProxiedRequestService retained memory defaults', () => {
     // 50 MB of text counts as up to 100 MB of heap; 50 MB of binary is ~67 MB of base64.
     expect(mod.MAX_RESPONSE_HEAP_BYTES).toBe(100 * 1024 * 1024);
     expect(mod.RETAINED_BODY_BUDGET_BYTES).toBeGreaterThanOrEqual(mod.MAX_RESPONSE_HEAP_BYTES + 4 * 1024 * 1024);
-    expect(mod.SYNC_BATCH_INFLIGHT_BUDGET_BYTES / mod.MAX_RESPONSE_HEAP_BYTES).toBeGreaterThanOrEqual(1);
+    const limits = await import('./proxied-request-limits');
+    // The advertised cap and the in-flight budget agree.
+    expect(Math.floor(mod.SYNC_BATCH_INFLIGHT_BUDGET_BYTES / mod.MAX_RESPONSE_HEAP_BYTES)).toBe(limits.SYNC_BATCH_MAX_CONCURRENCY);
     expect(mod.HISTORY_BODY_MAX_BYTES).toBe(1024 * 1024);
     const s = new ProxiedRequestService(createTestDb() as any);
     expect(s.getStatus().retainedBudgetBytes).toBe(mod.RETAINED_BODY_BUDGET_BYTES);
@@ -396,9 +430,12 @@ describe('ProxiedRequestService retained memory with the default budget', () => 
       const history = service.getHistory();
       for (const id of small) expect(history.some((h) => h.id === id)).toBe(true);
       expect(service.getStatus().retainedBytes).toBeLessThanOrEqual(mod.RETAINED_BODY_BUDGET_BYTES);
-      // 50M U+FFFD characters are 100 MB of heap: under the budget, so the caller can still fetch it.
-      expect(service.getJob(job.id)!.status).toBe('completed');
-      expect(service.getJob(job.id)!.result!.body!.length).toBe(50 * 1024 * 1024 - 1);
+      // 50M U+FFFD characters are 100 MB of heap, over half the budget: kept as metadata, the job expires.
+      const j = service.getJob(job.id)!;
+      expect(j.status).toBe('expired');
+      expect(j.error).toMatch(/larger than the memory budget allows/);
+      expect(history[0].responseBody).toBeNull();
+      expect(history[0].responseBodyTruncated).toBe(true);
     } finally {
       service.stop();
     }

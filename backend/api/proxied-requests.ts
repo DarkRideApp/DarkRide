@@ -161,6 +161,10 @@ function validateProxiedRequest(body: any): { valid: true; request: ProxiedHttpR
   const limitError = proxiedRequestLimitError(body);
   if (limitError) return { valid: false, error: limitError };
 
+  if (body.body !== undefined && body.body !== null && typeof body.body !== 'string') {
+    return { valid: false, error: 'body must be a string (send JSON as text)' };
+  }
+
   if (!body.proxy || typeof body.proxy !== 'object') {
     return { valid: false, error: 'proxy is required' };
   }
@@ -357,7 +361,8 @@ export function registerProxiedRequestEndpoints(
     // - each response is counted as it arrives, and once the bodies pass the
     //   batch budget the batch stops: that response and any still in flight come
     //   back as errors, and requests not yet started are not sent.
-    const batchConcurrency = Math.min(Math.max(concurrency ?? 5, 1), 20, service.syncBatchMaxConcurrency);
+    const asked = typeof concurrency === 'number' && Number.isFinite(concurrency) ? Math.floor(concurrency) : 5;
+    const batchConcurrency = Math.min(Math.max(asked, 1), service.syncBatchMaxConcurrency);
     const bodyBudget = service.syncBatchBodyBudgetBytes;
     const results: Array<{ index: number; result?: any; error?: string }> = new Array(validated.length);
     let next = 0;
@@ -382,13 +387,14 @@ export function registerProxiedRequestEndpoints(
           bodyBytes += size;
           results[i] = { index: i, result };
         } catch (err: any) {
-          results[i] = { index: i, error: err.message };
+          results[i] = { index: i, error: String(err?.message ?? err) };
         }
       }
     };
     await Promise.all(Array.from({ length: Math.min(batchConcurrency, validated.length) }, worker));
 
-    res.json({ success: true, data: { results } });
+    // `concurrency` is what the batch actually ran with, after the in-flight cap.
+    res.json({ success: true, data: { results, concurrency: batchConcurrency } });
   }, { requires: ['core.traffic:manage'] });
 
   // GET /v1/proxied-request/status — service status

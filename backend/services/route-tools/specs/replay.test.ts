@@ -233,6 +233,13 @@ describe('list_proxied_request_history', () => {
   });
 });
 
+describe('request body given as JSON', () => {
+  it('sends an object or array body as JSON text', async () => {
+    await runRouteTool(tool('send_proxied_request'), { url: TARGET, method: 'post', body: { a: 1, b: [2] }, proxy: { type: 'direct' }, async: true }, MANAGE);
+    expect(svc.calls[0].req.body).toBe('{"a":1,"b":[2]}');
+  });
+});
+
 describe('list_proxied_request_history with a cut binary body', () => {
   it('reports the full recorded size, not the size of the kept prefix', async () => {
     svc.history = [{

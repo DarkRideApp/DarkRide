@@ -23,7 +23,7 @@ import { createLoggers } from '../logs';
 import { guardedLookup, isPrivateHost } from '../utils/private-host';
 import * as net from 'net';
 import type { LookupFunction } from 'net';
-import { effectiveProxiedRequestLimits } from './proxied-request-limits';
+import { effectiveProxiedRequestLimits, SYNC_BATCH_MAX_CONCURRENCY } from './proxied-request-limits';
 
 const { log, error: logError } = createLoggers('proxied-request');
 
@@ -81,7 +81,7 @@ const EXPIRED_JOB_TTL_MS = 60 * 60 * 1000;
 export const JOB_EXPIRED_MESSAGE =
   'Result expired: finished results are kept for about 10 minutes and within a memory budget, oldest dropped first. Send the request again.';
 export const JOB_TOO_LARGE_MESSAGE =
-  'Result not kept: this response alone is larger than the memory budget for finished results. Send it without async to get the body.';
+  'Result not kept: this response is larger than the memory budget allows one finished result (half the total). Send it without async to get the body.';
 
 /** The queue is full (by count or by request-body bytes). Routes answer it with 429. */
 export class ProxiedQueueFullError extends Error {
@@ -163,13 +163,14 @@ interface RetainedRecord {
  * Upper bound on the V8 heap a string takes: 2 bytes per UTF-16 unit. A string
  * of only Latin-1 characters takes half that, so this never undercounts.
  */
-export function heapBytes(s: string | null | undefined): number {
-  return s ? s.length * 2 : 0;
+export function heapBytes(s: unknown): number {
+  // Anything that is not a string counts 0, so a bad value can never turn the counters into NaN.
+  return typeof s === 'string' ? s.length * 2 : 0;
 }
 
 /** Base64 is ASCII, so V8 stores it one byte per character. */
-function base64HeapBytes(s: string | null | undefined): number {
-  return s ? s.length : 0;
+function base64HeapBytes(s: unknown): number {
+  return typeof s === 'string' ? s.length : 0;
 }
 
 function headerBytes(h: Record<string, string> | null | undefined): number {
@@ -270,7 +271,10 @@ export class ProxiedRequestService {
   private readonly historyBodyMax: number;
   readonly syncBatchBodyBudgetBytes: number;
   /** Highest concurrency a synchronous batch may use, from SYNC_BATCH_INFLIGHT_BUDGET_BYTES. */
-  readonly syncBatchMaxConcurrency = Math.max(1, Math.floor(SYNC_BATCH_INFLIGHT_BUDGET_BYTES / MAX_RESPONSE_HEAP_BYTES));
+  readonly syncBatchMaxConcurrency = Math.max(
+    1,
+    Math.min(SYNC_BATCH_MAX_CONCURRENCY, Math.floor(SYNC_BATCH_INFLIGHT_BUDGET_BYTES / MAX_RESPONSE_HEAP_BYTES)),
+  );
   private readonly maxQueued: number;
   private readonly queueBodyBudget: number;
   private queuedBodyBytes = 0;
@@ -494,8 +498,8 @@ export class ProxiedRequestService {
     this.history.push(entry);
     const rec: RetainedRecord = { history: entry, jobId, bytes: 0 };
     rec.bytes = this.recordBytes(rec);
-    if (rec.bytes > this.retainedBudget) {
-      // One request bigger than the whole budget must not push everything else out:
+    if (rec.bytes > this.retainedBudget / 2) {
+      // One request over half the budget must not push (nearly) everything else out:
       // keep only what it was, not its bodies or headers.
       this.clipRecord(rec);
       rec.bytes = this.recordBytes(rec);
@@ -1056,60 +1060,101 @@ export class ProxiedRequestService {
 
   private async executeItem(item: QueueItem): Promise<void> {
     const startedAt = new Date().toISOString();
-    broadcastToAll({
-      type: 'proxied-request-started',
-      id: item.trackingId,
-      startedAt,
-    });
-
+    // Whatever goes wrong below, the caller must get an answer: a sync send or batch waits on it.
+    let settled = false;
     try {
-      const proxy = this.resolveProxy(item.request.proxy);
-      const result = await this.makeRequest(item.request, proxy);
-
-      const completedAt = new Date().toISOString();
-      const responseSize = result.body
-        ? Buffer.byteLength(result.body, 'utf-8')
-        : result.bodyBase64
-          ? Math.ceil((result.bodyBase64.length * 3) / 4)
-          : 0;
-
       broadcastToAll({
-        type: 'proxied-request-completed',
+        type: 'proxied-request-started',
         id: item.trackingId,
-        status: result.status,
-        timingMs: result.timingMs,
-        responseSize,
-        proxyUsed: result.proxyUsed,
-        completedAt,
+        startedAt,
       });
 
-      const job = item.jobId ? this.jobs.get(item.jobId) : undefined;
-      if (job) {
-        job.status = 'completed';
-        job.completedAt = completedAt;
-        job.result = result;
+      let result: ProxiedHttpResponse | null = null;
+      let failure: Error | null = null;
+      try {
+        const proxy = this.resolveProxy(item.request.proxy);
+        result = await this.makeRequest(item.request, proxy);
+      } catch (err: any) {
+        failure = err instanceof Error ? err : new Error(String(err?.message ?? err));
       }
-      this.retain(this.buildHistoryEntry(item, startedAt, completedAt, { result }), job ? job.id : null);
 
-      item.resolve(result);
-    } catch (err: any) {
       const completedAt = new Date().toISOString();
-      broadcastToAll({
-        type: 'proxied-request-failed',
-        id: item.trackingId,
-        error: err.message,
-        completedAt,
-      });
-
       const job = item.jobId ? this.jobs.get(item.jobId) : undefined;
-      if (job) {
-        job.status = 'failed';
-        job.completedAt = completedAt;
-        job.error = err.message;
-      }
-      this.retain(this.buildHistoryEntry(item, startedAt, completedAt, { error: err.message }), job ? job.id : null);
 
-      item.reject(err);
+      if (result) {
+        const responseSize = result.body
+          ? Buffer.byteLength(result.body, 'utf-8')
+          : result.bodyBase64
+            ? Math.ceil((result.bodyBase64.length * 3) / 4)
+            : 0;
+        broadcastToAll({
+          type: 'proxied-request-completed',
+          id: item.trackingId,
+          status: result.status,
+          timingMs: result.timingMs,
+          responseSize,
+          proxyUsed: result.proxyUsed,
+          completedAt,
+        });
+        if (job) {
+          job.status = 'completed';
+          job.completedAt = completedAt;
+          job.result = result;
+        }
+        this.retainSafely(item, startedAt, completedAt, { result }, job);
+        settled = true;
+        item.resolve(result);
+      } else {
+        const message = failure!.message;
+        broadcastToAll({
+          type: 'proxied-request-failed',
+          id: item.trackingId,
+          error: message,
+          completedAt,
+        });
+        if (job) {
+          job.status = 'failed';
+          job.completedAt = completedAt;
+          job.error = message;
+        }
+        this.retainSafely(item, startedAt, completedAt, { error: message }, job);
+        settled = true;
+        item.reject(failure!);
+      }
+    } catch (e: any) {
+      logError(`Proxied request ${item.trackingId} failed unexpectedly: ${String(e?.message ?? e)}`);
+    } finally {
+      if (!settled) {
+        // Nothing counted this job's result against the budget, so it does not keep one.
+        const job = item.jobId ? this.jobs.get(item.jobId) : undefined;
+        if (job && job.status !== 'failed' && job.status !== 'expired') {
+          job.status = 'failed';
+          job.completedAt = new Date().toISOString();
+          job.result = null;
+          job.error = 'Proxied request failed unexpectedly';
+        }
+        item.reject(new Error('Proxied request failed unexpectedly'));
+      }
+    }
+  }
+
+  /**
+   * Record a finished request in history and the budget. If that fails, the
+   * request is still answered; a job result that could not be counted is
+   * dropped, so nothing outside the budget stays in memory.
+   */
+  private retainSafely(
+    item: QueueItem,
+    startedAt: string,
+    completedAt: string,
+    outcome: { result: ProxiedHttpResponse } | { error: string },
+    job: ProxiedJob | undefined,
+  ): void {
+    try {
+      this.retain(this.buildHistoryEntry(item, startedAt, completedAt, outcome), job ? job.id : null);
+    } catch (e: any) {
+      logError(`Could not record proxied request ${item.trackingId} in history: ${String(e?.message ?? e)}`);
+      if (job && job.status === 'completed') this.expireJob(job);
     }
   }
 

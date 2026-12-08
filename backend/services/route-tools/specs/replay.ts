@@ -26,7 +26,7 @@ import { countPlaceholders } from '../../masked-restore';
 // Header masking lives in header-masking.ts, shared with intercept.ts and traffic.ts.
 export { isSecretHeader, maskHeaderValue, maskHeaderObject as maskHeaders } from './header-masking';
 import { maskHeaderObject as maskHeaders } from './header-masking';
-import { PROXIED_REQUEST_LIMITS } from '../../proxied-request-limits';
+import { PROXIED_REQUEST_LIMITS, SYNC_BATCH_MAX_CONCURRENCY } from '../../proxied-request-limits';
 
 /** Cap a text field. Returns the value and, when cut, the full length. */
 export function capText(value: unknown, max: number): { value: unknown; totalChars?: number } {
@@ -141,6 +141,8 @@ function refuseUnrestorable(req: Record<string, unknown>): void {
 export function buildReplayRequest(args: Record<string, unknown>): Record<string, unknown> {
   const out: Record<string, unknown> = {};
   for (const f of REQUEST_FIELDS) if (args[f] !== undefined) out[f] = args[f];
+  // Callers often pass a JSON body as an object; the route takes text, so send it as JSON text.
+  if (out.body !== null && out.body !== undefined && typeof out.body !== 'string') out.body = JSON.stringify(out.body);
   if (typeof out.method === 'string') out.method = out.method.toUpperCase();
   if (args.headers !== undefined) out.headers = normaliseRequestHeaders(args.headers);
   out.proxy = buildProxy(args.proxy);
@@ -246,7 +248,7 @@ const REQUEST_PROPERTIES: Record<string, unknown> = {
       'Request headers as a name to value object. A JSON string (as get_request_detail returns requestHeaders) is also accepted. ' +
       'Content-Length, Transfer-Encoding, Connection and HTTP/2 pseudo-headers (":authority" etc.) are dropped; the length is recomputed.',
   },
-  body: { type: 'string', description: 'Request body text. Omit for none.' },
+  body: { type: 'string', description: 'Request body text. Omit for none. A JSON object or array given here is sent as JSON text.' },
   timeout: {
     type: 'integer',
     minimum: PROXIED_REQUEST_LIMITS.minTimeoutMs,
@@ -342,7 +344,7 @@ export const REPLAY_TOOLS: readonly RouteToolSpec[] = [
       'All items are validated first; one bad item refuses the whole batch, naming its index. ' +
       'Default async=true: returns {jobs:[{index, jobId}]} at once; poll each with get_proxied_request_job. ' +
       'Finished results share a memory budget and the oldest expire first, so poll large responses promptly. ' +
-      'With async=false it waits and returns {results:[{index, result | error}]}, running `concurrency` at a time (at most 5); ' +
+      'With async=false it waits and returns {results:[{index, result | error}]}, running `concurrency` at a time (at most ' + SYNC_BATCH_MAX_CONCURRENCY + ', reported back as concurrency); ' +
       'once its response bodies pass 128 MB it stops and the rest come back as errors. A full queue answers 429. ' +
       'response headers, url and body are masked as in send_proxied_request and each body capped at maxBodyChars. ' +
       BUILD_FROM_CAPTURE,
@@ -364,8 +366,8 @@ export const REPLAY_TOOLS: readonly RouteToolSpec[] = [
         concurrency: {
           type: 'integer',
           minimum: 1,
-          maximum: 20,
-          description: 'Requests in flight at once when async=false. Default 5, which is also the most it runs at once; a higher value is treated as 5.',
+          maximum: SYNC_BATCH_MAX_CONCURRENCY,
+          description: `Requests in flight at once when async=false. Default and most ${SYNC_BATCH_MAX_CONCURRENCY}; the result's concurrency says what was used.`,
         },
         maxBodyChars: {
           type: 'integer',
@@ -392,6 +394,7 @@ export const REPLAY_TOOLS: readonly RouteToolSpec[] = [
       const d = data as Record<string, unknown> | null;
       if (d && Array.isArray(d.results)) {
         return {
+          ...(d.concurrency !== undefined ? { concurrency: d.concurrency } : {}),
           results: d.results.map((r) => {
             const item = r as Record<string, unknown>;
             return item && item.result ? { ...item, result: shapeReplayResponse(item.result, maxBody) } : item;

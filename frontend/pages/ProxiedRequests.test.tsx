@@ -228,6 +228,20 @@ describe('ProxiedRequests', () => {
     });
   });
 
+  it('says when a body was too large to keep at all', async () => {
+    const clipped = {
+      ...mockHistory[0], id: 'req_clip', headers: null, body: null, bodyTruncated: true, bodyBytes: 3 * 1024 * 1024,
+      responseHeaders: null, responseBody: null, responseBodyBase64: null, responseBodyTruncated: true, responseBodyBytes: 60 * 1024 * 1024,
+    };
+    renderPage(createMockWs([clipped] as any));
+    await waitFor(() => screen.getByTestId('row-req_clip'));
+    fireEvent.click(screen.getByTestId('row-req_clip'));
+    await waitFor(() => {
+      expect(screen.getByTestId('body-dropped-req_clip').textContent).toBe('Body not kept (too large for history: 3.0 MB).');
+      expect(screen.getByTestId('response-dropped-req_clip').textContent).toBe('Body not kept (too large for history: 60.0 MB).');
+    });
+  });
+
   it('subscribes to WebSocket events', async () => {
     const ws = renderPage();
     await waitFor(() => {
