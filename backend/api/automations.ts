@@ -1,10 +1,12 @@
 import { eq, and, gte, lte, like, desc, sql } from 'drizzle-orm';
-import { randomUUID } from 'crypto';
+import { randomUUID, timingSafeEqual } from 'crypto';
 import { existsSync, unlinkSync } from 'fs';
 import { stat } from 'fs/promises';
 import { join, resolve } from 'path';
 import { getDataRoot } from '../config/paths';
 import { registerEndpoint } from './api-service';
+import { withMaskedLogs } from '../services/execution-log-masking';
+import { scopeMatches } from '../auth/scope-matcher';
 import { automations, automationAuthors, automationSessions, screenshots, capturedTraffic, websocketMessages, apiEndpointSessions } from '../db/schema';
 import { claimAutomation, claimUnclaimed, listUnclaimed } from '../services/automation-authors';
 import type { AppDatabase } from '../db/index';
@@ -19,6 +21,23 @@ import type { FileStorageService } from '../services/file-storage';
 import type { TriggerType, SessionStatus, ScheduleConfig } from '../../shared/types/api';
 
 const SCREENSHOT_PATH = resolve(process.env.SCREENSHOT_PATH || join(getDataRoot(), 'screenshots'));
+
+/**
+ * The passcode is a standing right to run the automation, so only a caller who
+ * may run automations sees it.
+ */
+function withPasscodeFor<T extends { passcode?: string | null }>(row: T, caller: { effectiveScopes: Set<string> } | undefined): T {
+  if (caller && scopeMatches(caller.effectiveScopes, 'core.automations:execute')) return row;
+  const { passcode: _hidden, ...rest } = row;
+  return rest as T;
+}
+
+function passcodeMatches(stored: string | null | undefined, given: string | undefined): boolean {
+  if (!stored || typeof given !== 'string') return false;
+  const a = Buffer.from(stored);
+  const b = Buffer.from(given);
+  return a.length === b.length && timingSafeEqual(a, b);
+}
 
 export function registerAutomationEndpoints(
   db: AppDatabase,
@@ -95,7 +114,7 @@ export function registerAutomationEndpoints(
       results = db.select().from(automations).all();
     }
 
-    res.json({ success: true, data: results });
+    res.json({ success: true, data: results.map((a) => withPasscodeFor(a, req.authUser)) });
   }, { requires: ['core.automations:read'] });
 
   // GET /v1/automation/unclaimed — how many scripts cannot use gated calls until someone claims them
@@ -187,7 +206,7 @@ export function registerAutomationEndpoints(
       return;
     }
 
-    res.json({ success: true, data: automation });
+    res.json({ success: true, data: withPasscodeFor(automation, req.authUser) });
   }, { requires: ['core.automations:read'] });
 
   // PUT /v1/automation/update/:id
@@ -402,8 +421,12 @@ export function registerAutomationEndpoints(
       return;
     }
 
-    if (automation.passcode !== req.params.passcode) {
+    if (!passcodeMatches(automation.passcode, req.params.passcode)) {
       res.status(403).json({ success: false, error: 'Invalid passcode' });
+      return;
+    }
+    if (automation.enabled === false) {
+      res.status(409).json({ success: false, error: 'Automation is disabled' });
       return;
     }
 
@@ -449,8 +472,12 @@ export function registerAutomationEndpoints(
       return;
     }
 
-    if (automation.passcode !== req.params.passcode) {
+    if (!passcodeMatches(automation.passcode, req.params.passcode)) {
       res.status(403).json({ success: false, error: 'Invalid passcode' });
+      return;
+    }
+    if (automation.enabled === false) {
+      res.status(409).json({ success: false, error: 'Automation is disabled' });
       return;
     }
 
@@ -619,7 +646,7 @@ export function registerAutomationEndpoints(
     }
 
     const results = query.all();
-    res.json({ success: true, data: { items: results, total, managedTotal, limit: limit || results.length, offset } });
+    res.json({ success: true, data: { items: results.map(withMaskedLogs), total, managedTotal, limit: limit || results.length, offset } });
   }, { requires: ['core.automations:read'] });
 
   // GET /v1/automation/sessions/:id — session history for a specific automation
@@ -658,7 +685,7 @@ export function registerAutomationEndpoints(
       results = results.filter((s) => s.startedAt && s.startedAt <= end);
     }
 
-    res.json({ success: true, data: results });
+    res.json({ success: true, data: results.map(withMaskedLogs) });
   }, { requires: ['core.automations:read'] });
 
   // GET /v1/automation/session/:sessionId — full session detail
@@ -698,13 +725,16 @@ export function registerAutomationEndpoints(
       .where(eq(websocketMessages.sessionId, sessionId))
       .all();
 
+    // Captured traffic and frames hold the app's real values: they need core.traffic:read, as the MCP tools do.
+    const mayReadTraffic = !!req.authUser && scopeMatches(req.authUser.effectiveScopes, 'core.traffic:read');
     res.json({
       success: true,
       data: {
-        session,
+        session: withMaskedLogs(session),
         screenshots: sessionScreenshots,
-        traffic: sessionTraffic,
-        wsMessages,
+        traffic: mayReadTraffic ? sessionTraffic : [],
+        wsMessages: mayReadTraffic ? wsMessages : [],
+        ...(mayReadTraffic ? {} : { trafficHidden: true }),
       },
     });
   }, { requires: ['core.automations:read'] });
@@ -844,7 +874,7 @@ export function registerAutomationEndpoints(
     if (!found) {
       res.status(404).json({ success: false, error: 'Session not found' });
     }
-  }, { requires: ['core.automations:read'] });
+  }, { requires: ['core.automations:read', 'core.traffic:read'] });
 
   // GET /v1/automation/session/:sessionId/export/zip
   registerEndpoint('GET', '/v1/automation/session/:sessionId/export/zip', async (req, res) => {
@@ -858,7 +888,7 @@ export function registerAutomationEndpoints(
     if (!found) {
       res.status(404).json({ success: false, error: 'Session not found' });
     }
-  }, { requires: ['core.automations:read'] });
+  }, { requires: ['core.automations:read', 'core.traffic:read'] });
 
   // POST /v1/automation/session/import/har — import session from HAR JSON
   registerEndpoint('POST', '/v1/automation/session/import/har', (req, res) => {
