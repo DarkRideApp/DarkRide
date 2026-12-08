@@ -2,10 +2,13 @@
  * Interactive intercept ("breakpoints") — E2E.
  *
  * Drives the real UI end to end: arm interception from the Traffic subheader,
- * play the mitmproxy addon's role by long-polling POST /v1/intercept/hold over
- * loopback (auth-bypassed like the other bridge callbacks), watch the hold panel
- * appear via WebSocket broadcast, edit the request, Forward Modified, and assert
- * the addon receives the edited resolution.
+ * play the mitmproxy addon's role by long-polling POST /v1/intercept/hold, watch
+ * the hold panel appear via WebSocket broadcast, edit the request, Forward
+ * Modified, and assert the addon receives the edited resolution.
+ *
+ * The real addon authenticates with the per-process bridge secret, which a spec
+ * cannot know, and a bare loopback request is refused. So the spec posts as the
+ * logged-in admin, with the session's CSRF token like every other POST.
  *
  * The rule-based Intercept feature is untouched — this is a separate capability.
  *
@@ -71,7 +74,9 @@ test.describe('Interactive intercept (breakpoints)', () => {
 
     // Play the addon: long-poll a held request flow. Do NOT await yet — it
     // blocks until the UI resolves it.
+    const csrfToken = await getCsrfToken(page);
     const holdPromise: Promise<APIResponse> = page.request.post(`${API_BASE}/v1/intercept/hold`, {
+      headers: { 'X-CSRF-Token': csrfToken },
       data: {
         flowId: 'e2e-flow-1',
         phase: 'request',
@@ -122,7 +127,9 @@ test.describe('Interactive intercept (breakpoints)', () => {
 
     await ensureArmed(page);
 
+    const csrfToken = await getCsrfToken(page);
     const holdPromise: Promise<APIResponse> = page.request.post(`${API_BASE}/v1/intercept/hold`, {
+      headers: { 'X-CSRF-Token': csrfToken },
       data: {
         flowId: 'e2e-flow-drop',
         phase: 'response',
@@ -148,5 +155,17 @@ test.describe('Interactive intercept (breakpoints)', () => {
     const holdRes = await holdPromise;
     const resolution = await holdRes.json();
     expect(resolution.action).toBe('drop');
+  });
+});
+
+test.describe('Interactive intercept: hold route auth', () => {
+  test('a loopback POST without a session or the bridge secret cannot hold a flow', async ({ request }) => {
+    // The bare `request` fixture has no session. A wrong bridge secret over
+    // loopback must be refused before the route runs, not left hanging.
+    const res = await request.post(`${API_BASE}/v1/intercept/hold`, {
+      headers: { 'X-DarkRide-Bridge-Token': 'not-the-bridge-secret' },
+      data: { flowId: 'e2e-flow-anon', phase: 'request', method: 'GET', url: 'https://api.example.com/' },
+    });
+    expect(res.status()).toBe(401);
   });
 });

@@ -10,6 +10,7 @@ import {
   countPlaceholders,
   headerPairs,
   originOf,
+  sameOrigin,
   originalHeaderValues,
   restoreBody,
   restoreHeaderValue,
@@ -128,7 +129,7 @@ export function hostHeaderRetargets(
   const sent = headerValue(setHeaders, 'host') ?? headerValue(modifiedHeaders, 'host');
   if (sent === undefined) return false;
   const heldHost = headerPairs(heldHeaders).filter(([k]) => k.toLowerCase() === 'host').map(([, v]) => v);
-  if (heldHost.includes(sent) && originOf(url) === originOf(heldUrl)) return false;
+  if (heldHost.includes(sent) && sameOrigin(url, heldUrl)) return false;
   try {
     const target = new URL(url);
     return new URL(`${target.protocol}//${sent.trim()}`).host !== target.host;
@@ -174,7 +175,7 @@ export function buildResolveBody(args: Record<string, unknown>): Record<string, 
   // from its headers or body) to the new server.
   const targetUrl = typeof raw.url === 'string' ? raw.url : held.url;
   const originChanged =
-    (typeof raw.url === 'string' && originOf(raw.url) !== originOf(held.url)) ||
+    (typeof raw.url === 'string' && !sameOrigin(raw.url, held.url)) ||
     hostHeaderRetargets(targetUrl, held.url, held.headers, raw.headers, args.setHeaders);
   const refuseCrossOrigin = (what: string): never => {
     throw new Error(
@@ -184,9 +185,12 @@ export function buildResolveBody(args: Record<string, unknown>): Record<string, 
     );
   };
 
+  // Path, query and fragment values (in the URL and in URL headers such as Location) go back only for the
+  // flow's own method and path.
+  const sameMethod = typeof raw.method !== 'string' || raw.method.trim().toUpperCase() === (held.method ?? '').toUpperCase();
   if (typeof raw.url === 'string') {
     if (originChanged && countPlaceholders(raw.url) > 0) refuseCrossOrigin('modified.url');
-    raw.url = restoreUrl(raw.url, held.url);
+    raw.url = restoreUrl(raw.url, held.url, { sameMethod });
     assertNoNewPlaceholder('modified.url', raw.url, held.url, KEEP_HINT);
   }
 
@@ -209,7 +213,7 @@ export function buildResolveBody(args: Record<string, unknown>): Record<string, 
     if (raw.headers !== undefined) {
       headers = {};
       for (const [k, v] of Object.entries(asStringRecord(raw.headers, 'modified.headers'))) {
-        headers[k] = restoreHeaderValue(k, v, originalHeaderValues(original, k));
+        headers[k] = restoreHeaderValue(k, v, originalHeaderValues(original, k), { sameMethod });
         if (headers[k] !== v) fromOriginal.add(k);
       }
     } else {

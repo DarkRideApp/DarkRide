@@ -6,6 +6,7 @@ import type { HeldFlow, InterceptArmedConfig } from '../../../../shared/types/we
 import type { ToolCaller } from '../../ai-tools';
 import { runRouteTool, type RouteToolSpec } from '../dispatch';
 import { INTERCEPT_TOOLS } from './intercept';
+import { MASKED_VALUE } from '../../secret-masking';
 
 function caller(scopes: string[]): ToolCaller {
   return { userId: 3, username: 'tester', via: 'oauth', effectiveScopes: new Set(scopes) };
@@ -267,11 +268,53 @@ describe('held flow URLs and bodies', () => {
     await runRouteTool(tool('resolve_held_flow'), {
       flowId: 'f1',
       action: 'forward',
-      modified: { url: shown.url.replace('lang=en', 'lang=fr'), body: JSON.stringify(edited) },
+      modified: { url: shown.url, body: JSON.stringify(edited) },
     }, MANAGE);
     const m = (await verdict).modified!;
-    expect(m.url).toBe('https://api.example.com/v1/login?access_token=tok-real&lang=fr');
+    expect(m.url).toBe('https://api.example.com/v1/login?access_token=tok-real&lang=en');
     expect(JSON.parse(m.body!)).toEqual({ username: 'bob', password: 'hunter2', device: { refreshToken: JWT, model: 'Pixel' } });
+  });
+
+  it('refuses a URL whose other query values were changed, so a masked value cannot ride an edited query', async () => {
+    void holdFlow(secretFlow());
+    const [shown] = await runRouteTool(tool('list_held_flows'), {}, READ) as any[];
+    await expect(runRouteTool(tool('resolve_held_flow'), {
+      flowId: 'f1', action: 'forward', modified: { url: shown.url.replace('lang=en', 'lang=fr') },
+    }, MANAGE)).rejects.toThrow(/masked placeholder/);
+  });
+
+  it('a held redirect pointed at another host does not get its code back', async () => {
+    const code = 'fakeCodeValue0123456789abcdefABCDEF';
+    const redirect = () => flow({
+      phase: 'response', method: 'GET', url: 'https://idp.example.com/authorize?client_id=a', statusCode: 302, body: '',
+      headers: { Location: `https://app.example.com/cb?code=${code}`, 'Content-Type': 'text/html' },
+    });
+    // A percent-encoded placeholder is forwarded as the literal text it is, never as the code.
+    const verdict = holdFlow(redirect());
+    await runRouteTool(tool('resolve_held_flow'), {
+      flowId: 'f1', action: 'forward',
+      modified: { headers: { Location: 'https://other.example.net/cb?code=%2A%2A%2A%2A%2A%2A%2A%2A', 'Content-Type': 'text/html' } },
+    }, MANAGE);
+    expect(JSON.stringify((await verdict).modified)).not.toContain(code);
+
+    void holdFlow(redirect());
+    for (const location of [
+      `https://other.example.net/cb?code=${MASKED_VALUE}`,
+      `//other.example.net/cb?code=${MASKED_VALUE}`,
+      `https://app.example.com/echo?code=${MASKED_VALUE}`,
+    ]) {
+      await expect(runRouteTool(tool('resolve_held_flow'), {
+        flowId: 'f1', action: 'forward', modified: { headers: { Location: location, 'Content-Type': 'text/html' } },
+      }, MANAGE)).rejects.toThrow(/masked placeholder/);
+    }
+  });
+
+  it('a held request whose Referer is pointed at another host does not get its code back', async () => {
+    const code = 'fakeCodeValue0123456789abcdefABCDEF';
+    void holdFlow(flow({ method: 'GET', headers: { Referer: `https://app.example.com/cb?code=${code}` } }));
+    await expect(runRouteTool(tool('resolve_held_flow'), {
+      flowId: 'f1', action: 'forward', modified: { headers: { Referer: `https://other.example.net/cb?code=${MASKED_VALUE}` } },
+    }, MANAGE)).rejects.toThrow(/masked placeholder/);
   });
 
   it('forwards the original body bytes when the display copy is sent back unchanged', async () => {

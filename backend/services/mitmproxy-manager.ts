@@ -15,6 +15,7 @@ import { getArmed, dropAllHeld } from './intercept-hold-store';
 import { clearWsFlowMap } from '../api/traffic';
 import { resolveVenvBin } from './venv-bin';
 import type { AppDatabase } from '../db';
+import { bridgeChildEnv } from '../auth/bridge-token';
 
 const { log, error } = createLoggers('mitmproxy-manager');
 
@@ -275,7 +276,8 @@ export class MitmproxyManager {
     log(`Starting mitmdump for ${deviceId} (${mitmdumpBin})`);
     const child = spawn(mitmdumpBin, mitmdumpArgs, {
       stdio: ['ignore', 'pipe', 'pipe'],
-      env: { ...process.env, PYTHONUNBUFFERED: '1' },
+      // The bridge secret goes in the child's environment, not argv (ps).
+      env: bridgeChildEnv(),
     });
 
     // Wait for [DarkRide] READY sentinel before declaring capture started.
@@ -419,7 +421,8 @@ export class MitmproxyManager {
     log(`Starting mitmdump (http-proxy mode) for ${deviceId} on 0.0.0.0:${port} (${mitmdumpBin})`);
     const child = spawn(mitmdumpBin, mitmdumpArgs, {
       stdio: ['ignore', 'pipe', 'pipe'],
-      env: { ...process.env, PYTHONUNBUFFERED: '1' },
+      // The bridge secret goes in the child's environment, not argv (ps).
+      env: bridgeChildEnv(),
     });
 
     const readyPromise = new Promise<void>((resolve, reject) => {
