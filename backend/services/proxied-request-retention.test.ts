@@ -32,7 +32,7 @@ beforeAll(async () => {
     if (u.pathname === '/hang') return; // never answers; the request times out
     if (u.pathname === '/bintext') {
       // Binary bytes labelled as text: decoded as UTF-8 they become a two-byte string full of U+FFFD.
-      const n = Number(u.searchParams.get('n'));
+      const n = Math.min(Math.max(0, Number(u.searchParams.get('n')) || 0), 64 * 1024 * 1024);
       const b = Buffer.alloc(n);
       for (let i = 0; i < n; i++) b[i] = 0x80 + (i % 0x40);
       res.writeHead(200, { 'Content-Type': 'text/plain' });
