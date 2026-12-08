@@ -237,6 +237,23 @@ describe('WebSocket-only endpoints', () => {
     ws.close();
   });
 
+  it('refuses a message whose deviceId is not a plain serial, before any handler runs', async () => {
+    let ran = 0;
+    registerWebsocketEndpoint('probe-device', (message, socket) => {
+      ran++;
+      socket.send(JSON.stringify({ type: 'probe', deviceId: message.deviceId }));
+    });
+    const ws = await connectWs();
+    ws.send(JSON.stringify({ action: 'probe-device', deviceId: 'x;id' }));
+    expect((await waitForMessage(ws)).error).toBe('Invalid device id');
+    ws.send(JSON.stringify({ action: 'probe-device', deviceId: { $ne: 1 } }));
+    expect((await waitForMessage(ws)).error).toBe('Invalid device id');
+    ws.send(JSON.stringify({ action: 'probe-device', deviceId: 'emulator-5554' }));
+    expect((await waitForMessage(ws)).deviceId).toBe('emulator-5554');
+    expect(ran).toBe(1);
+    ws.close();
+  });
+
   it('should pass full message to handler', async () => {
     registerWebsocketEndpoint('echo', (message, socket) => {
       socket.send(JSON.stringify({ type: 'echo', data: message.data }));

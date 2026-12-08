@@ -97,9 +97,13 @@ Saved traffic keeps one entry per method, URL and device; saving the same reques
 | DELETE | /v1/automation/delete/:id | Delete automation |
 | POST | /v1/automation/enable/:id | Enable automation |
 | POST | /v1/automation/disable/:id | Disable automation |
-| POST | /v1/automation/run/:id | Trigger automation manually |
+| POST | /v1/automation/run/:id | Trigger automation manually (signed-in caller with `core.automations:execute`) |
 | GET | /v1/automation/run/:id/:passcode | External trigger (GET) |
 | POST | /v1/automation/run/:id/:passcode | External trigger (POST) |
+
+The two passcode routes are the only automation routes that need no sign-in; the passcode is the credential. They answer 409 for a disabled automation. `list` and `view` include `passcode` only for a caller with `core.automations:execute`, since it is a standing right to run the automation. Any route that names a scope refuses an anonymous caller with 401, even on a path the sign-in allow-list covers.
+
+Execution logs never hold a secret. As each step is written, `getCredentials` results keep the user name and field names only, `setText` keeps the text's length, script `http.*` and `device.httpGet`/`httpPost` calls have credential headers, secret query values and secret body fields masked, document-store values and other results have secret fields masked, and `console.*` lines have `name=value` secrets and tokens masked. Logs stored before this are masked when read (session routes, `get_execution_log`, `get_session_metadata`, the zip export). `GET /v1/automation/session/:sessionId` includes the session's captured traffic and WebSocket frames only for a caller with `core.traffic:read` (otherwise `traffic` and `wsMessages` are empty and `trafficHidden` is true), and the HAR and zip exports require `core.traffic:read`.
 | POST | /v1/automation/validate | Validate automation code |
 | GET | /v1/automation/types | Get TypeScript type definitions for editor |
 | GET | /v1/automation/unclaimed | Count scripts with no author (`core.automations:read`) |
