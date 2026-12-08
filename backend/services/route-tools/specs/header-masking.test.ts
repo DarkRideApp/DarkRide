@@ -7,9 +7,17 @@ describe('header masking', () => {
     'treats %s as secret',
     (h) => expect(isSecretHeader(h)).toBe(true),
   );
-  it.each(['Content-Type', 'User-Agent', 'WWW-Authenticate', 'Proxy-Authenticate', 'Accept'])('leaves %s readable', (h) =>
+  it.each(['Content-Type', 'User-Agent', 'WWW-Authenticate', 'Proxy-Authenticate', 'Accept', 'Access-Control-Allow-Credentials'])('leaves %s readable', (h) =>
     expect(isSecretHeader(h)).toBe(false),
   );
+
+  it('shows the CORS credentials flag as sent', () => {
+    expect(maskHeaderValue('access-control-allow-credentials', 'true')).toBe('true');
+    expect(maskHeaderObject({ 'Access-Control-Allow-Credentials': 'true', 'X-Credential': 'c1' })).toEqual({
+      'Access-Control-Allow-Credentials': 'true',
+      'X-Credential': M,
+    });
+  });
 
   it('keeps the auth scheme and drops the credential', () => {
     expect(maskHeaderValue('Authorization', 'Bearer abc.def.ghi')).toBe(`Bearer ${M}`);
