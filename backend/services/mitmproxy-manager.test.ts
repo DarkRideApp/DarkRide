@@ -454,5 +454,64 @@ describe('MitmproxyManager', () => {
       expect(spawnMock).toHaveBeenCalledTimes(1);
     });
   });
-});
 
+  describe('bridge secret (capture addon callbacks)', () => {
+    const TOKEN_ENV = 'DARKRIDE_BRIDGE_TOKEN';
+    const spawned = (i: number) => ({
+      args: spawnMock.mock.calls[i][1] as string[],
+      env: (spawnMock.mock.calls[i][2] as { env: NodeJS.ProcessEnv }).env,
+    });
+
+    it('a WireGuard capture gets the secret in its environment and never in argv', async () => {
+      await manager.startCapture('device-1');
+      const { args, env } = spawned(0);
+      expect(env[TOKEN_ENV]).toMatch(/^[0-9a-f]{64}$/);
+      expect(args.join(' ')).not.toContain(env[TOKEN_ENV]!);
+      expect(env.PYTHONUNBUFFERED).toBe('1');
+    });
+
+    it('an emulator (HTTP proxy) capture gets the same secret in its environment and never in argv', async () => {
+      await manager.startCapture('device-1');
+      await manager.startHttpProxyCapture('emulator-5554');
+      const wg = spawned(0);
+      const http = spawned(1);
+      expect(http.args).toContain('--listen-port');
+      expect(http.env[TOKEN_ENV]).toMatch(/^[0-9a-f]{64}$/);
+      expect(http.env[TOKEN_ENV]).toBe(wg.env[TOKEN_ENV]);
+      expect(http.args.join(' ')).not.toContain(http.env[TOKEN_ENV]!);
+      await manager.stopCapture('emulator-5554');
+    });
+
+    it('replaces any DARKRIDE_BRIDGE_TOKEN inherited from the parent environment', async () => {
+      const before = process.env[TOKEN_ENV];
+      process.env[TOKEN_ENV] = 'inherited-not-the-secret';
+      try {
+        await manager.startCapture('device-1');
+        expect(spawned(0).env[TOKEN_ENV]).toMatch(/^[0-9a-f]{64}$/);
+      } finally {
+        if (before === undefined) delete process.env[TOKEN_ENV];
+        else process.env[TOKEN_ENV] = before;
+      }
+    });
+
+    it('never writes the secret into process.env, so other children do not inherit it', async () => {
+      const before = process.env[TOKEN_ENV];
+      await manager.startCapture('device-1');
+      expect(process.env[TOKEN_ENV]).toBe(before);
+      expect(Object.values(process.env)).not.toContain(spawned(0).env[TOKEN_ENV]);
+    });
+
+    it('the pass-through tunnel, which makes no callbacks, does not get the secret', async () => {
+      const before = process.env[TOKEN_ENV];
+      delete process.env[TOKEN_ENV];
+      try {
+        await manager.enablePassthrough('iphone', 51821);
+        expect(spawned(0).args.some((a) => a.endsWith('mitm_passthrough.py'))).toBe(true);
+        expect(spawned(0).env[TOKEN_ENV]).toBeUndefined();
+      } finally {
+        if (before !== undefined) process.env[TOKEN_ENV] = before;
+      }
+      manager.stopAll();
+    });
+  });
+});

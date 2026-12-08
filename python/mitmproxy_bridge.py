@@ -4,8 +4,11 @@ mitmproxy addon script for DarkRide.
 Captures HTTP request/response data and forwards it to the Node.js
 webhook endpoint as fire-and-forget POST requests.
 
-Usage:
-    mitmdump -s mitmproxy_bridge.py --set node_webhook=http://127.0.0.1:3000/v1/traffic/ingest
+DarkRide starts this addon itself. Every callback carries the backend's
+per-process bridge secret, which DarkRide passes to mitmdump in the
+DARKRIDE_BRIDGE_TOKEN environment variable; the backend refuses callbacks
+without it. A mitmdump started by hand has no secret, so the backend refuses
+its callbacks.
 """
 
 import asyncio
@@ -27,6 +30,25 @@ from mitmproxy import http, dns, ctx
 from mitmproxy.tls import ClientHelloData, TlsData
 from OpenSSL import SSL, crypto as openssl_crypto
 from OpenSSL._util import ffi as _ssl_ffi, lib as _ssl_lib
+
+
+# Environment variable that carries the backend's bridge secret, and the
+# header every callback to the backend sends it in.
+BRIDGE_TOKEN_ENV = "DARKRIDE_BRIDGE_TOKEN"
+BRIDGE_TOKEN_HEADER = "X-DarkRide-Bridge-Token"
+
+
+def _callback_headers() -> dict:
+    """Headers for a POST to the DarkRide backend: JSON plus the bridge secret.
+
+    Read at call time, not import time, so a hot-reloaded script still sees
+    it. Only ever used for the addon's own callbacks, never for proxied flows.
+    """
+    headers = {"Content-Type": "application/json"}
+    token = os.environ.get(BRIDGE_TOKEN_ENV, "")
+    if token:
+        headers[BRIDGE_TOKEN_HEADER] = token
+    return headers
 
 
 # Max body size to send to webhook (1 MB). Larger bodies are truncated.
@@ -484,7 +506,7 @@ class DarkRideAddon:
                 payload = json.dumps(data).encode("utf-8")
                 req = urllib.request.Request(
                     url, data=payload,
-                    headers={"Content-Type": "application/json"}, method="POST",
+                    headers=_callback_headers(), method="POST",
                 )
                 urllib.request.urlopen(req, timeout=5)
             except Exception as e:
@@ -732,7 +754,7 @@ class DarkRideAddon:
             req = urllib.request.Request(
                 url,
                 data=payload,
-                headers={"Content-Type": "application/json"},
+                headers=_callback_headers(),
                 method="POST",
             )
             # Generous ceiling; Node resolves sooner via its own shorter timeout.
@@ -1009,7 +1031,7 @@ class DarkRideAddon:
             req = urllib.request.Request(
                 url,
                 data=payload,
-                headers={"Content-Type": "application/json"},
+                headers=_callback_headers(),
                 method="POST",
             )
             resp = urllib.request.urlopen(req, timeout=10)

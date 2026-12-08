@@ -1,6 +1,7 @@
 import type { Express } from 'express';
 import cookieParser from 'cookie-parser';
 import { createAuthMiddleware, csrfProtection } from './middleware';
+import { getBridgeToken } from './bridge-token';
 import type { BetterSQLite3Database } from 'drizzle-orm/better-sqlite3';
 
 /**
@@ -24,7 +25,8 @@ export function initAuth(app: Express, db: BetterSQLite3Database<any>): void {
     /^\/\.well-known\/oauth-/, // OAuth discovery endpoints
     '/mcp',                  // MCP endpoint — handler enforces auth + emits WWW-Authenticate
   ], [
-    // Internal callbacks from mitmproxy bridge — only trusted over loopback.
+    // Internal callbacks from the mitmproxy capture addon. Accepted without a
+    // user only over loopback AND with the per-process bridge secret.
     '/v1/traffic/ingest',
     '/v1/traffic/intercept',
     '/v1/traffic/request-started',
@@ -32,7 +34,7 @@ export function initAuth(app: Express, db: BetterSQLite3Database<any>): void {
     '/v1/traffic/ws-message',
     '/v1/traffic/ws-end',
     '/v1/intercept/hold',    // interactive-intercept long-poll from the bridge
-  ]);
+  ], getBridgeToken());
 
   app.use(authMiddleware);
   app.use(csrfProtection);
