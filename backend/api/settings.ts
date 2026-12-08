@@ -7,8 +7,8 @@ import { validateModelPriceOverrides } from '../../shared/lib/ai-model-pricing';
 import { IOS_SETTINGS, IOS_SETTING_KEYS, isIosSettingKey, iosSettingsInEffect } from '../services/ios/ios-settings';
 import { MASKED_VALUE } from '../services/secret-masking';
 import { maskHeaderObject } from '../services/route-tools/specs/header-masking';
-import { headerPairs, originalHeaderValues, restoreHeaderValue, restoreUrl } from '../services/masked-restore';
-import { isSecretParamName } from '../services/captured-sample-masking';
+import { headerPairs, originalHeaderValues, restoreHeaderValue, restoreUrl, sameOrigin } from '../services/masked-restore';
+import { maskUrlString } from '../services/captured-sample-masking';
 
 const ALLOWED_KEYS = new Set([
   'nordvpn_username', 'nordvpn_password',
@@ -60,32 +60,15 @@ const SECRET_SETTING_NAME = /password|token|api_key|secret/i;
 const DOC_STORE_HEADERS = 'document_store_headers';
 const DOC_STORE_URL = 'document_store_url';
 
-/** A URL with its password and secret query values masked; user, host and path stay readable. */
+/**
+ * A URL masked as a captured URL is (password, secret or token-shaped query
+ * and fragment values, token-shaped path segments, and the segment after a
+ * secret-named one such as a topic after `/token/`), with the user name kept
+ * readable. Returned as it was when nothing in it is secret.
+ */
 function maskSettingUrl(value: string): string {
-  let u: URL;
-  try {
-    u = new URL(value);
-  } catch {
-    return value;
-  }
-  let changed = false;
-  if (u.password) {
-    u.password = MASKED_VALUE;
-    changed = true;
-  }
-  if (u.search) {
-    const pairs = u.search.slice(1).split('&').map((pair) => {
-      const eq = pair.indexOf('=');
-      if (eq <= 0) return pair;
-      let name = pair.slice(0, eq);
-      try { name = decodeURIComponent(name); } catch { /* keep raw */ }
-      if (!isSecretParamName(name)) return pair;
-      changed = true;
-      return `${pair.slice(0, eq)}=${MASKED_VALUE}`;
-    });
-    u.search = `?${pairs.join('&')}`;
-  }
-  return changed ? u.toString().split(encodeURIComponent(MASKED_VALUE)).join(MASKED_VALUE) : value;
+  const masked = maskUrlString(value, true);
+  return masked !== null && masked.includes(MASKED_VALUE) ? masked : value;
 }
 
 /**
@@ -173,7 +156,7 @@ export function prepareSettingWrite(key: string, rawValue: unknown, stored: stri
     } catch {
       return refused;
     }
-    if (sentUrl.origin !== storedUrl.origin || sentUrl.username !== storedUrl.username) return refused;
+    if (!sameOrigin(value, stored) || sentUrl.username !== storedUrl.username) return refused;
     const restored = restoreUrl(value, stored);
     if (restored.includes(MASKED_VALUE) || restored.includes(encodeURIComponent(MASKED_VALUE))) return refused;
     value = restored;
@@ -198,16 +181,90 @@ export function prepareSettingWrite(key: string, rawValue: unknown, stored: stri
   return { ok: true, value, ...(warning ? { warning } : {}) };
 }
 
-/** Validate and store one setting; the same path for REST and the agent tools. */
-export function writeSetting(db: AppDatabase, key: string, rawValue: unknown): SettingWrite {
-  const existing = db.select().from(settings).where(eq(settings.key, key)).all()[0];
-  const prepared = prepareSettingWrite(key, rawValue, existing?.value);
-  if (!prepared.ok) return prepared;
-  if (existing) {
-    db.update(settings).set({ value: prepared.value }).where(eq(settings.key, key)).run();
-  } else {
-    db.insert(settings).values({ key, value: prepared.value }).run();
+export interface SettingWriteExtras {
+  /**
+   * With document_store_url only: the full header set (a JSON object as a
+   * string) to store with the URL in the same write. `{}` removes the headers.
+   */
+  headers?: unknown;
+}
+
+/** A JSON object as text, parsed; null when the text is not one. */
+function headerObject(text: string): Record<string, unknown> | null {
+  try {
+    const parsed = JSON.parse(text);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
+  } catch {
+    return null;
   }
+}
+
+function storedSetting(db: AppDatabase, key: string): string | undefined {
+  return db.select().from(settings).where(eq(settings.key, key)).all()[0]?.value;
+}
+
+function upsertSetting(db: AppDatabase, key: string, value: string, exists: boolean): void {
+  if (exists) db.update(settings).set({ value }).where(eq(settings.key, key)).run();
+  else db.insert(settings).values({ key, value }).run();
+}
+
+/**
+ * Validate and store one setting; the same path for REST and the agent tools.
+ *
+ * The document store headers are sent to whatever document_store_url names.
+ * A URL write that moves to another server (scheme, host or port changed, or
+ * no readable URL stored before) is refused while headers are stored, unless
+ * the same write supplies the headers for the new server in full: otherwise
+ * the old server's credentials would be sent to the new one.
+ */
+export function writeSetting(db: AppDatabase, key: string, rawValue: unknown, extras: SettingWriteExtras = {}): SettingWrite {
+  if (extras.headers !== undefined && key !== DOC_STORE_URL) {
+    return { ok: false, status: 400, error: `headers can only be sent with ${DOC_STORE_URL}` };
+  }
+  const existing = storedSetting(db, key);
+  const prepared = prepareSettingWrite(key, rawValue, existing);
+  if (!prepared.ok) return prepared;
+  if (key !== DOC_STORE_URL) {
+    upsertSetting(db, key, prepared.value, existing !== undefined);
+    return prepared;
+  }
+
+  const storedHeaders = storedSetting(db, DOC_STORE_HEADERS);
+  const moved = existing === undefined || !sameOrigin(prepared.value, existing);
+  let headers: string | undefined;
+  if (extras.headers !== undefined) {
+    if (typeof extras.headers !== 'string') {
+      return { ok: false, status: 400, error: `headers must be a JSON object of header names to values, as a string` };
+    }
+    if (moved && extras.headers.includes(MASKED_VALUE)) {
+      return {
+        ok: false, status: 400,
+        error: `${DOC_STORE_URL} points at a different server, so the stored ${DOC_STORE_HEADERS} cannot be kept: ` +
+          `send every header value in full, none masked as ${MASKED_VALUE}`,
+      };
+    }
+    const preparedHeaders = prepareSettingWrite(DOC_STORE_HEADERS, extras.headers, storedHeaders);
+    if (!preparedHeaders.ok) return preparedHeaders;
+    if (headerObject(preparedHeaders.value) === null) {
+      return { ok: false, status: 400, error: `headers must be a JSON object of header names to values, as a string` };
+    }
+    headers = preparedHeaders.value;
+  } else if (moved && storedHeaders !== undefined && headerPairs(storedHeaders).length > 0) {
+    return {
+      ok: false, status: 400,
+      error: `${DOC_STORE_URL} points at a different server (scheme, host or port changed), and the stored ` +
+        `${DOC_STORE_HEADERS} would be sent to it. Send the headers for the new server in the same request ` +
+        `(headers: a JSON object with every value in full, or {} for none).`,
+    };
+  }
+
+  db.transaction((tx) => {
+    const t = tx as unknown as AppDatabase;
+    upsertSetting(t, key, prepared.value, existing !== undefined);
+    if (headers === undefined) return;
+    if (Object.keys(headerObject(headers) ?? {}).length === 0) t.delete(settings).where(eq(settings.key, DOC_STORE_HEADERS)).run();
+    else upsertSetting(t, DOC_STORE_HEADERS, headers, storedHeaders !== undefined);
+  });
   return prepared;
 }
 
@@ -263,7 +320,7 @@ export function registerSettingsEndpoints(db: AppDatabase, defaults: SettingsDef
       return;
     }
 
-    const written = writeSetting(db, key, req.body?.value);
+    const written = writeSetting(db, key, req.body?.value, { headers: req.body?.headers });
     if (!written.ok) {
       res.status(written.status).json({ success: false, error: written.error });
       return;

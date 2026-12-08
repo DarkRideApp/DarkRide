@@ -2788,16 +2788,20 @@ export function registerAllTools(
       properties: {
         key: { type: 'string', description: 'The setting key' },
         value: { type: 'string', description: 'New value (stored as string)' },
+        headers: {
+          type: 'string',
+          description: 'Only with document_store_url: the document store headers to store with it, as a JSON object string ({} for none). Required, with every value in full, when the URL moves to another scheme, host or port while headers are stored.',
+        },
       },
       required: ['key', 'value'],
     },
     context: ['settings'],
     requiredScope: 'core.settings:write',
     requiresConfirmation: true,
-    async execute(params: { key: string; value: string }) {
+    async execute(params: { key: string; value: string; headers?: string }) {
       // The same checks as PUT /v1/settings/:key: known keys only, per-key validation, masked values kept.
       const { writeSetting } = await import('../api/settings');
-      const written = writeSetting(db, params.key, params.value);
+      const written = writeSetting(db, params.key, params.value, { headers: params.headers });
       if (!written.ok) throw new Error(written.error);
       return { key: params.key, updated: true, ...(written.warning ? { warning: written.warning } : {}) };
     },

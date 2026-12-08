@@ -97,7 +97,8 @@ function maskOne(name: string, value: string): string {
 }
 
 /** JWTs and bearer/basic credentials inside a longer value. */
-const TOKEN_RUN = /eyJ[\w-]+\.[\w-]+\.[\w-]*|\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+/gi;
+// Starts a JWT only where a word run begins, so a long run of `eyJ` is scanned once.
+const TOKEN_RUN = /(?<![\w-])eyJ[\w-]+\.[\w-]+\.[\w-]*|\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+/gi;
 
 /**
  * A value under a header name that is not on the secret list: masked whole
@@ -111,10 +112,17 @@ const TOKEN_RUN = /eyJ[\w-]+\.[\w-]+\.[\w-]*|\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=
  * shape rule below does not hide them.
  */
 const SHAPE_EXEMPT_HEADER_NAMES = new Set([
-  'traceparent', 'tracestate', 'x-b3-traceid', 'x-b3-spanid', 'x-cloud-trace-context', 'x-amzn-trace-id',
-  'x-request-id', 'x-correlation-id', 'x-amz-request-id', 'x-amz-id-2', 'x-amz-cf-id',
+  'traceparent', 'tracestate', 'x-trace-id', 'b3', 'sentry-trace', 'baggage', 'x-cloud-trace-context',
+  'x-amzn-trace-id', 'x-amzn-requestid', 'x-request-id', 'x-correlation-id', 'x-amz-request-id', 'x-amz-id-2',
+  'x-amz-cf-id', 'x-amz-content-sha256',
   'etag', 'if-match', 'if-none-match', 'content-md5', 'digest', 'sec-websocket-key', 'sec-websocket-accept',
 ]);
+
+/** Zipkin B3 headers (`X-B3-TraceId`, `X-B3-SpanId`, `X-B3-ParentSpanId`, `X-B3-Sampled`...). */
+function isShapeExempt(name: string): boolean {
+  const n = name.toLowerCase();
+  return SHAPE_EXEMPT_HEADER_NAMES.has(n) || n.startsWith('x-b3-');
+}
 
 function maskByShape(value: string): string {
   if (looksLikeToken(value.trim())) {
@@ -136,7 +144,7 @@ export function maskHeaderValue(name: string, value: unknown): unknown {
     return value;
   }
   if (!isSecretHeader(name)) {
-    if (SHAPE_EXEMPT_HEADER_NAMES.has(name.toLowerCase())) return value;
+    if (isShapeExempt(name)) return value;
     if (typeof value === 'string') return maskByShape(value);
     if (Array.isArray(value)) return value.map((v) => (typeof v === 'string' ? maskByShape(v) : v));
     return value;

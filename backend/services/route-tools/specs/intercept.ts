@@ -9,6 +9,7 @@ import {
   countPlaceholders,
   headerPairs,
   originOf,
+  sameOrigin,
   originalHeaderValues,
   restoreBody,
   restoreHeaderValue,
@@ -127,7 +128,7 @@ export function hostHeaderRetargets(
   const sent = headerValue(setHeaders, 'host') ?? headerValue(modifiedHeaders, 'host');
   if (sent === undefined) return false;
   const heldHost = headerPairs(heldHeaders).filter(([k]) => k.toLowerCase() === 'host').map(([, v]) => v);
-  if (heldHost.includes(sent) && originOf(url) === originOf(heldUrl)) return false;
+  if (heldHost.includes(sent) && sameOrigin(url, heldUrl)) return false;
   try {
     const target = new URL(url);
     return new URL(`${target.protocol}//${sent.trim()}`).host !== target.host;
@@ -173,7 +174,7 @@ export function buildResolveBody(args: Record<string, unknown>): Record<string, 
   // from its headers or body) to the new server.
   const targetUrl = typeof raw.url === 'string' ? raw.url : held.url;
   const originChanged =
-    (typeof raw.url === 'string' && originOf(raw.url) !== originOf(held.url)) ||
+    (typeof raw.url === 'string' && !sameOrigin(raw.url, held.url)) ||
     hostHeaderRetargets(targetUrl, held.url, held.headers, raw.headers, args.setHeaders);
   const refuseCrossOrigin = (what: string): never => {
     throw new Error(

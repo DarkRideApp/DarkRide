@@ -1,0 +1,301 @@
+import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { eq } from 'drizzle-orm';
+import * as schema from '../db/schema';
+import { MASKED_VALUE } from './secret-masking';
+import { maskCapturedUrl, maskQuerySamples, maskSampleBody } from './captured-sample-masking';
+import { maskHeaderObject } from './route-tools/specs/header-masking';
+import { hostHeaderRetargets } from './route-tools/specs/intercept';
+import { assertSameOrigin, restoreHeaderValue, restoreUrl, sameOrigin } from './masked-restore';
+import { AiToolRegistry, type ToolCaller } from './ai-tools';
+import { registerAllTools } from './ai-tool-definitions';
+import { createTestDb } from '../test-utils/create-test-db';
+import { clearEndpoints, getRegisteredEndpoints } from '../api/api-service';
+import { maskSettingValue, registerSettingsEndpoints } from '../api/settings';
+import { buildRequest, runHandler } from './in-process-route';
+
+/**
+ * Limits on the maskers and the restore that undoes them: masking stays
+ * linear on hostile input, the document store's headers stay with the server
+ * they were set for, origins are compared by scheme, host and port for every
+ * scheme, nested and part-header secrets are masked, and build artefacts and
+ * trace ids stay readable so a replay still works. Every value is a fake.
+ */
+
+vi.mock('./frida-bridge', () => ({ callFridaBridge: vi.fn() }));
+vi.mock('./intercept-config-writer', () => ({ syncInterceptConfig: vi.fn() }));
+vi.mock('../websocket/index', () => ({ broadcastToAll: vi.fn(), broadcast: vi.fn() }));
+
+const TOKEN = 'fakeTok3nValue0123456789abcdefABCDEF'; // 36 chars, letters and digits
+const SHORT_TOKEN = 'Ab3dEf6hIj9kLm2nOp5q'; // 20 chars: under the general token length
+const JWT = 'eyJhbGciOiJub25lIn0.eyJzdWIiOiJmYWtlIn0.fakesig';
+const SECRET = 'fake-secret-99';
+
+function clear(out: unknown, ...secrets: string[]): void {
+  const text = typeof out === 'string' ? out : JSON.stringify(out);
+  for (const s of secrets) expect(text).not.toContain(s);
+}
+
+/** Milliseconds `fn` takes. */
+function timed(fn: () => unknown): number {
+  const start = performance.now();
+  fn();
+  return performance.now() - start;
+}
+
+const BUDGET_MS = 200;
+
+describe('masking stays linear on hostile input', () => {
+  // A JSON string leaf holding `a:"` and then thousands of escaped quotes: every quote used to start a scan to the end.
+  const escapedQuotes = (n: number) => `{"note":"a:\\"${'\\\\\\"'.repeat(n)}"}`;
+
+  for (const [label, n] of [['40 KB', 10_000], ['120 KB', 30_000], ['160 KB', 40_000]] as const) {
+    it(`a ${label} string leaf of escaped quotes is masked in under ${BUDGET_MS} ms`, () => {
+      const body = escapedQuotes(n);
+      expect(body.length).toBeGreaterThan(n * 4);
+      expect(timed(() => maskSampleBody(body))).toBeLessThan(BUDGET_MS);
+    });
+  }
+
+  const hostile: Array<[string, () => unknown]> = [
+    ['a scalar or object after escaped quotes, under the free-text cap', () =>
+      maskSampleBody(JSON.stringify({ note: `n: 1, "${'\\"'.repeat(15_000)}` }))],
+    ['JSON pairs in a cut-off body', () => maskSampleBody(`{"x":"${'\\"'.repeat(40_000)}`, 200_000)],
+    ['names followed by spaces and no colon', () => maskSampleBody(`{"x": "${'"a"   '.repeat(20_000)}`, 200_000)],
+    ['a run of eyJ with no dots, in a leaf', () => maskSampleBody(JSON.stringify({ note: `x: ${'eyJ'.repeat(40_000)}` }))],
+    ['a run of eyJ with one dot, in free text', () => maskSampleBody(`eyJa.${'eyJ'.repeat(40_000)}`, 200_000)],
+    ['bare names with no value', () => maskSampleBody(`${'abc: '.repeat(30_000)}`, 200_000)],
+    ['a long run with no =', () => maskSampleBody(`${'a'.repeat(120_000)} x`, 200_000)],
+    ['a header of eyJ runs', () => maskHeaderObject({ 'X-Thing': 'eyJ'.repeat(40_000) })],
+    ['a path of eyJ runs', () => maskCapturedUrl(`https://api.example.com/${'eyJ'.repeat(40_000)}.x`)],
+    ['a cookie restore over a long name', () => restoreHeaderValue('Cookie', `${'a'.repeat(120_000)} sid=${MASKED_VALUE}`, ['sid=1'])],
+  ];
+  for (const [label, fn] of hostile) {
+    it(`${label}: under ${BUDGET_MS} ms`, () => {
+      expect(timed(fn)).toBeLessThan(BUDGET_MS);
+    });
+  }
+
+  it('the linear pass still masks what the patterns masked', () => {
+    clear(maskSampleBody(`{"password":"${SECRET}","n":1,"pin":1234,"auth":{"k":"${SECRET}"},"ok":"yes"`), SECRET, '1234');
+    clear(maskSampleBody(`it's 5" tall, "password": "${SECRET}"`), SECRET);
+    clear(maskSampleBody(JSON.stringify({ note: `login(password: "${SECRET}") and "token":"${SECRET}"` })), SECRET);
+    expect(maskSampleBody('{"name":"ann","list":["a","b"],"count":3')).toBe('{"name":"ann","list":["a","b"],"count":3');
+  });
+
+  it('a leaf over the free-text cap still has JWT and bearer runs masked', () => {
+    const big = `${'word '.repeat(20_000)} Bearer ${TOKEN} ${JWT}`;
+    clear(maskSampleBody(JSON.stringify({ log: big }), 500_000), TOKEN, JWT);
+  });
+});
+
+describe('origins are compared by scheme, host and port for every scheme', () => {
+  it('two hosts under a non-web scheme are different origins', () => {
+    expect(sameOrigin('couchdb://docs.example/db', 'couchdb://other.example/db')).toBe(false);
+    expect(sameOrigin('couchdb://docs.example/db', 'couchdb://docs.example/other')).toBe(true);
+    expect(sameOrigin('couchdb://docs.example:5984/db', 'couchdb://docs.example:5985/db')).toBe(false);
+    expect(sameOrigin('not a url', 'not a url')).toBe(false);
+    expect(() => assertSameOrigin('couchdb://other.example/db', 'couchdb://docs.example/db', 'This request')).toThrow(/only sent to the origin/);
+  });
+
+  it('a held flow forwarded to another non-web host is a retarget', () => {
+    expect(hostHeaderRetargets('couchdb://other.example/x', 'couchdb://docs.example/x', { Host: 'docs.example' }, undefined, { Host: 'docs.example' }))
+      .toBe(true);
+  });
+});
+
+describe('secrets the maskers still missed', () => {
+  it('an Authorization header inside a multipart part', () => {
+    const body = [
+      '--XyZ', 'Content-Disposition: form-data; name="meta"', `Authorization: Bearer ${SECRET}`, '', 'hello',
+      '--XyZ--', '',
+    ].join('\r\n');
+    const out = maskSampleBody(body)!;
+    clear(out, SECRET);
+    expect(out).toContain(`Authorization: Bearer ${MASKED_VALUE}`);
+    expect(out).toContain('Content-Disposition: form-data; name="meta"');
+  });
+
+  it('a code inside a sample query value under a plain name', () => {
+    clear(maskQuerySamples('next', ['https://app.example.com/cb?code=abc123']), 'abc123');
+    expect(maskQuerySamples('page', ['2', 'https://app.example.com/list'])).toEqual(['2', 'https://app.example.com/list']);
+  });
+
+  it('a code inside a value encoded twice', () => {
+    const url = 'https://app.example.com/login?next=https%253A%252F%252Fapp.example.com%252Fcb%253Fcode%253Dabc123';
+    const out = maskCapturedUrl(url) as string;
+    clear(out, 'abc123');
+    // A secret nested inside a value is put back only when the URL is sent back exactly as shown.
+    expect(restoreUrl(out, url)).toBe(url);
+  });
+
+  it('the document store URL: fragments and token-shaped path segments', () => {
+    clear(maskSettingValue('document_store_url', 'https://docs.example.com/db#token=abc123'), 'abc123');
+    const topic = 'k3J9xQ2mV7bN4pL8wR1tY6uZ0aS5dF3gH7jK2lM9nB4';
+    expect(topic).toHaveLength(43);
+    clear(maskSettingValue('document_store_url', `https://push.example.com/${topic}`), topic);
+    expect(maskSettingValue('document_store_url', 'https://docs.example.com/db')).toBe('https://docs.example.com/db');
+  });
+
+  it('a shorter random segment after a secret-named segment', () => {
+    for (const name of ['reset', 'token', 'verify-email', 'confirm', 'invite', 'magic-link', 'auth']) {
+      const url = `https://app.example.com/${name}/${SHORT_TOKEN}`;
+      const shown = maskCapturedUrl(url) as string;
+      expect(shown).toBe(`https://app.example.com/${name}/${MASKED_VALUE}`);
+      expect(restoreUrl(shown, url)).toBe(url);
+    }
+    // Elsewhere the general rule (32 characters) still applies, so ids stay readable.
+    expect(maskCapturedUrl(`https://app.example.com/users/${SHORT_TOKEN}`)).toBe(`https://app.example.com/users/${SHORT_TOKEN}`);
+    expect(maskCapturedUrl('https://app.example.com/auth/callback')).toBe('https://app.example.com/auth/callback');
+  });
+});
+
+describe('values a replay needs stay readable', () => {
+  it('trace and request id headers', () => {
+    const headers: Record<string, string> = {
+      'X-Trace-Id': TOKEN, b3: `${TOKEN}-1`, 'X-B3-TraceId': TOKEN, 'X-B3-ParentSpanId': TOKEN, 'sentry-trace': TOKEN,
+      baggage: `sentry-trace_id=${TOKEN}`, 'X-Amzn-RequestId': TOKEN, 'X-Amzn-Trace-Id': `Root=${TOKEN}`,
+      'x-amz-content-sha256': 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',
+      'X-Correlation-Id': TOKEN, 'X-Cloud-Trace-Context': `${TOKEN}/1`,
+    };
+    expect(maskHeaderObject(headers)).toEqual(headers);
+    expect(maskHeaderObject({ 'X-Other': TOKEN })).toEqual({ 'X-Other': MASKED_VALUE });
+  });
+
+  it('asset file names with a content hash, and commit hashes', () => {
+    for (const url of [
+      'https://cdn.example.com/static/js/main.3f9a1c0b7e2d4a6f8b1c3d5e7f9a0b2c.js',
+      'https://cdn.example.com/assets/index-Bx9fK2mQ7vL3pN8rT1wY6zA4cE5hJ0uS.css',
+      'https://cdn.example.com/img/logo.3f9a1c0b7e2d4a6f8b1c3d5e7f9a0b2c4d6e8f0a.svg',
+      'https://cdn.example.com/fonts/inter.Bx9fK2mQ7vL3pN8rT1wY6zA4cE5hJ0uS.woff2',
+      'https://git.example.com/repo/commit/0123456789abcdef0123456789abcdef01234567',
+    ]) expect(maskCapturedUrl(url)).toBe(url);
+    expect(maskCapturedUrl(`https://cdn.example.com/x/${JWT}.js`)).not.toContain(JWT);
+    expect(maskCapturedUrl('https://app.example.com/reset/0123456789abcdef0123456789abcdef01234567'))
+      .toBe(`https://app.example.com/reset/${MASKED_VALUE}`);
+  });
+
+  it('a bare query token is put back by its index among bare tokens', () => {
+    const original = `https://api.example.com/feed?${TOKEN}&v=2`;
+    const shown = maskCapturedUrl(original) as string;
+    expect(shown).toBe(`https://api.example.com/feed?${MASKED_VALUE}&v=2`);
+    expect(restoreUrl(shown.replace('v=2', 'v=3'), original)).toBe(`https://api.example.com/feed?${TOKEN}&v=3`);
+    // Only a bare token that was shown masked is put back.
+    expect(restoreUrl(`https://api.example.com/feed?${MASKED_VALUE}&v=2`, 'https://api.example.com/feed?plain&v=2'))
+      .toContain(MASKED_VALUE);
+  });
+
+  it('a path with segments added or removed is put back on matching neighbours', () => {
+    const original = `https://api.example.com/v1/reset/${TOKEN}/confirm`;
+    const shown = maskCapturedUrl(original) as string;
+    expect(restoreUrl(shown.replace('/v1/', '/v2/api/'), original)).toBe(`https://api.example.com/v2/api/reset/${TOKEN}/confirm`);
+    expect(restoreUrl(shown.replace('/confirm', '/confirm/now'), original)).toBe(`${original}/now`);
+    // No readable neighbour lined up with the original: left masked, so the caller refuses it.
+    expect(restoreUrl(`https://api.example.com/other/path/${MASKED_VALUE}`, `https://api.example.com/x/${TOKEN}`)).toContain(MASKED_VALUE);
+    expect(restoreUrl(`https://api.example.com/v2/${MASKED_VALUE}/x/y`, original)).toContain(MASKED_VALUE);
+  });
+
+  it('every new URL shape round-trips, as shown and edited', () => {
+    for (const url of [
+      `https://app.example.com/reset/${SHORT_TOKEN}?lang=en`,
+      `https://app.example.com/a/${TOKEN}/b/${JWT}?lang=en`,
+      `https://cdn.example.com/static/main.3f9a1c0b7e2d4a6f8b1c3d5e7f9a0b2c.js?lang=en`,
+      `https://api.example.com/feed?${TOKEN}&lang=en#token=${SECRET}`,
+    ]) {
+      const shown = maskCapturedUrl(url) as string;
+      expect(restoreUrl(shown, url)).toBe(url);
+      expect(restoreUrl(shown.replace('lang=en', 'lang=fr'), url)).toBe(url.replace('lang=en', 'lang=fr'));
+    }
+  });
+});
+
+describe('the document store headers stay with the server they were set for', () => {
+  let registry: AiToolRegistry;
+  let db: ReturnType<typeof createTestDb>;
+  const ADMIN: ToolCaller = { userId: 1, username: 'ui', via: 'session', effectiveScopes: new Set(['core.settings:read', 'core.settings:write']) };
+  const URL_KEY = 'document_store_url';
+  const HEADERS_KEY = 'document_store_headers';
+  const STORED_HEADERS = { Authorization: `Basic ${SECRET}`, 'X-Tenant': 'acme' };
+
+  async function rest(method: string, key: string, body?: unknown) {
+    const path = '/v1/settings/:key';
+    const ep = getRegisteredEndpoints().find((e) => e.method === method && e.path === path)!;
+    const req = buildRequest({ method, path: path.replace(':key', key), params: { key }, query: {}, body, caller: ADMIN });
+    return (await runHandler(ep.handler as any, req, 5000, 'test')) as any;
+  }
+  const stored = (key: string) => db.select().from(schema.settings).all().find((r) => r.key === key)?.value;
+
+  beforeEach(() => {
+    clearEndpoints();
+    db = createTestDb();
+    registry = new AiToolRegistry();
+    registerAllTools(registry, db as any, {});
+    registerSettingsEndpoints(db as any);
+    db.insert(schema.settings).values({ key: URL_KEY, value: `https://sync:${SECRET}@docs.example.com/db` }).run();
+    db.insert(schema.settings).values({ key: HEADERS_KEY, value: JSON.stringify(STORED_HEADERS) }).run();
+  });
+
+  it('REST: a move to another host is refused unless the headers come with it, in full', async () => {
+    const moved = 'https://sync:other-pass@docs.example.net/db';
+    const refused = await rest('PUT', URL_KEY, { value: moved });
+    expect(refused.status).toBe(400);
+    expect(refused.data.error).toMatch(/different server/);
+    expect(stored(URL_KEY)).toBe(`https://sync:${SECRET}@docs.example.com/db`);
+
+    const shownHeaders = (await rest('GET', HEADERS_KEY)).data.data.value;
+    const masked = await rest('PUT', URL_KEY, { value: moved, headers: shownHeaders });
+    expect(masked.status).toBe(400);
+    expect(masked.data.error).toMatch(/in full/);
+    expect(JSON.parse(stored(HEADERS_KEY)!)).toEqual(STORED_HEADERS);
+
+    const ok = await rest('PUT', URL_KEY, { value: moved, headers: JSON.stringify({ Authorization: 'Basic other-fake' }) });
+    expect(ok.status).toBe(200);
+    expect(stored(URL_KEY)).toBe(moved);
+    expect(JSON.parse(stored(HEADERS_KEY)!)).toEqual({ Authorization: 'Basic other-fake' });
+  });
+
+  it('REST: a port or scheme change counts as a move; {} drops the headers', async () => {
+    expect((await rest('PUT', URL_KEY, { value: 'https://docs.example.com:8443/db' })).status).toBe(400);
+    expect((await rest('PUT', URL_KEY, { value: 'http://docs.example.com/db' })).status).toBe(400);
+    expect((await rest('PUT', URL_KEY, { value: 'http://docs.example.com/db', headers: '{}' })).status).toBe(200);
+    expect(stored(HEADERS_KEY)).toBeUndefined();
+  });
+
+  it('REST: deleting the URL first does not get round the check', async () => {
+    expect((await rest('DELETE', URL_KEY)).status).toBe(200);
+    expect((await rest('PUT', URL_KEY, { value: 'https://docs.example.net/db' })).status).toBe(400);
+    expect(stored(URL_KEY)).toBeUndefined();
+  });
+
+  it('REST: the same server keeps the stored headers, masked values included', async () => {
+    const shownUrl = (await rest('GET', URL_KEY)).data.data.value;
+    const shownHeaders = (await rest('GET', HEADERS_KEY)).data.data.value;
+    const res = await rest('PUT', URL_KEY, { value: shownUrl.replace('/db', '/db2'), headers: shownHeaders });
+    expect(res.status).toBe(200);
+    expect(stored(URL_KEY)).toBe(`https://sync:${SECRET}@docs.example.com/db2`);
+    expect(JSON.parse(stored(HEADERS_KEY)!)).toEqual(STORED_HEADERS);
+    expect((await rest('PUT', URL_KEY, { value: 'https://docs.example.com/db3' })).status).toBe(200);
+  });
+
+  it('update_setting applies the same rule', async () => {
+    await expect(registry.executeTool('update_setting', { key: URL_KEY, value: 'https://docs.example.net/db' }))
+      .rejects.toThrow(/different server/);
+    await expect(registry.executeTool('update_setting', {
+      key: URL_KEY, value: 'https://docs.example.net/db', headers: JSON.stringify({ Authorization: `Basic ${MASKED_VALUE}` }),
+    })).rejects.toThrow(/in full/);
+    await registry.executeTool('update_setting', { key: URL_KEY, value: 'https://docs.example.net/db', headers: '{"X-Tenant":"beta"}' });
+    expect(stored(URL_KEY)).toBe('https://docs.example.net/db');
+    expect(JSON.parse(stored(HEADERS_KEY)!)).toEqual({ 'X-Tenant': 'beta' });
+    await expect(registry.executeTool('update_setting', { key: 'mcp_enabled', value: 'true', headers: '{}' })).rejects.toThrow(/only be sent with/);
+  });
+
+  it('a masked password is not put back for another host under a non-web scheme', async () => {
+    db.delete(schema.settings).where(eq(schema.settings.key, HEADERS_KEY)).run();
+    db.update(schema.settings).set({ value: `couchdb://sync:${SECRET}@docs.example/db` }).where(eq(schema.settings.key, URL_KEY)).run();
+    const sent = `couchdb://sync:${MASKED_VALUE}@other.example/db`;
+    expect((await rest('PUT', URL_KEY, { value: sent })).status).toBe(400);
+    await expect(registry.executeTool('update_setting', { key: URL_KEY, value: sent })).rejects.toThrow(/still contains/);
+    expect(stored(URL_KEY)).toBe(`couchdb://sync:${SECRET}@docs.example/db`);
+    await registry.executeTool('update_setting', { key: URL_KEY, value: `couchdb://sync:${MASKED_VALUE}@docs.example/db2` });
+    expect(stored(URL_KEY)).toBe(`couchdb://sync:${SECRET}@docs.example/db2`);
+  });
+});

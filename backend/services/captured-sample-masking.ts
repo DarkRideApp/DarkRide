@@ -1,5 +1,5 @@
 import { MASKED_VALUE } from './secret-masking';
-import { maskHeaderObject } from './route-tools/specs/header-masking';
+import { maskHeaderObject, maskHeaderValue } from './route-tools/specs/header-masking';
 
 /**
  * Masking for values DarkRide captured from an app's traffic and keeps as
@@ -109,14 +109,14 @@ export function maskStringValue(value: string, depth = 0): string {
     } catch { /* not JSON: fall through to text */ }
   }
   if (/^[a-z][a-z0-9+.-]*:\/\/\S+$/i.test(trimmed)) {
-    // Only user info, a query, a fragment, matrix parameters or a long segment can hold a secret.
-    if (!/[?#;@]|[^/]{32,}/.test(trimmed.slice(trimmed.indexOf('://') + 3))) return value;
+    // Only user info, a query, a fragment, matrix parameters or a long segment (20+ after a secret name) can hold a secret.
+    if (!/[?#;@]|[^/]{20,}/.test(trimmed.slice(trimmed.indexOf('://') + 3))) return value;
     const masked = maskCapturedUrl(trimmed);
     return typeof masked === 'string' && masked.includes(MASKED_VALUE) ? masked : value;
   }
   // Every free-text rule needs one of these; most strings have none and skip the regex passes.
   if (!/[=:]|eyJ|bearer|basic/i.test(value)) return value;
-  return maskText(value);
+  return maskFreeText(value);
 }
 
 /** A parsed JSON value with secrets masked. */
@@ -131,55 +131,117 @@ export function maskJsonValue(value: unknown, secret = false, depth = 0): unknow
   return out;
 }
 
-/** Token-shaped runs inside free text (JWTs, bearer/basic credentials). */
-const TOKEN_IN_TEXT = /eyJ[\w-]+\.[\w-]+\.[\w-]*|\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+/gi;
+/**
+ * A JWT inside longer text. The lookbehind starts a match only where a run of
+ * word characters begins, so a long run of `eyJ` with no dots is scanned once,
+ * not once per position.
+ */
+export const JWT_RUN = /(?<![\w-])eyJ[\w-]+\.[\w-]+\.[\w-]*/g;
 
-/** `"name": "value"` inside text that is not valid JSON (a body cut short, or JSON-like text). */
-const JSON_PAIR_IN_TEXT = /"((?:[^"\\]|\\.)*)"(\s*:\s*)"((?:[^"\\]|\\.)*)("?)/g;
+/** Token-shaped runs inside free text (JWTs, bearer/basic credentials). */
+export const TOKEN_IN_TEXT = /(?<![\w-])eyJ[\w-]+\.[\w-]+\.[\w-]*|\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+/gi;
+
 /** `name=value` inside free text. */
 // The lookbehind starts a name only at the start of a run, so a long run with no `=` is scanned once, not once per character.
 const FORM_PAIR_IN_TEXT = /(?<![A-Za-z0-9_.\-[\]])([A-Za-z0-9_.\-[\]]+)=([^&\s"';,]*)/g;
 
-/** `"name": 123`, `"name": true` inside text: a scalar that is not a string. */
-const JSON_SCALAR_PAIR_IN_TEXT = /"((?:[^"\\]|\\.)*)"(\s*:\s*)(-?\d[\d.eE+-]*|true|false)/g;
 /** GraphQL or JS-style `name: "value"` with an unquoted name, e.g. `login(password: "...")`. */
 const BARE_NAME_PAIR_IN_TEXT = /(?<![\w"$])([A-Za-z_][A-Za-z0-9_]*)(\s*:\s*)"((?:[^"\\]|\\.)*)("?)/g;
-/** A quoted secret-looking name followed by an object or array. */
-const JSON_CONTAINER_AFTER_NAME = /"((?:[^"\\]|\\.)*)"\s*:\s*[{[]/g;
+
+/** A JSON scalar that is not a string, read where a value starts. */
+const JSON_SCALAR_AT = /-?\d[\d.eE+-]*|true|false/y;
+
+/** Index of the quote that closes the string opened at `open`, or -1 when the text ends first. */
+function closingQuote(text: string, open: number): number {
+  for (let i = open + 1; i < text.length; i++) {
+    const c = text.charCodeAt(i);
+    if (c === 92) i++;
+    else if (c === 34) return i;
+  }
+  return -1;
+}
+
+function skipSpace(text: string, i: number): number {
+  for (; i < text.length; i++) {
+    const c = text.charCodeAt(i);
+    if (c !== 32 && c !== 9 && c !== 10 && c !== 13) break;
+  }
+  return i;
+}
+
+/** Index of the bracket that closes the object or array opened at `open`, or the last index when cut short. */
+function closingBracket(text: string, open: number): number {
+  let level = 0;
+  let inString = false;
+  let i = open;
+  for (; i < text.length; i++) {
+    const c = text[i];
+    if (inString) {
+      if (c === '\\') i++;
+      else if (c === '"') inString = false;
+    } else if (c === '"') inString = true;
+    else if (c === '{' || c === '[') level++;
+    else if (c === '}' || c === ']') {
+      level--;
+      if (level === 0) return i;
+    }
+  }
+  return text.length - 1;
+}
 
 /**
- * `"auth": { ... }` inside text: the object or array under a secret name is
- * replaced by the placeholder, up to its matching close bracket, or to the end
- * of the text when it was cut before closing.
+ * `"name": value` pairs inside text that is not valid JSON (a body cut short,
+ * or JSON-like text in a string), with the value masked when the name looks
+ * secret, or when a string value looks like a token. A string value, a number
+ * or boolean, or a whole object or array (up to its closing bracket, or to the
+ * end when cut short) becomes the placeholder.
+ *
+ * One pass from left to right, so its cost grows with the length of the text:
+ * each quoted run is read once. A run that is not followed by `:` is not a
+ * name, and scanning goes on from its closing quote, so a stray quote in free
+ * text does not hide a later pair.
  */
-function maskSecretContainers(text: string): string {
-  let out = '';
+function maskJsonPairsInText(text: string): string {
+  const parts: string[] = [];
   let at = 0;
-  JSON_CONTAINER_AFTER_NAME.lastIndex = 0;
-  let m: RegExpExecArray | null;
-  while ((m = JSON_CONTAINER_AFTER_NAME.exec(text)) !== null) {
-    if (!SECRET_KEY.test(m[1])) continue;
-    const open = m.index + m[0].length - 1;
-    let level = 0;
-    let i = open;
-    let inString = false;
-    for (; i < text.length; i++) {
-      const c = text[i];
-      if (inString) {
-        if (c === '\\') i++;
-        else if (c === '"') inString = false;
-      } else if (c === '"') inString = true;
-      else if (c === '{' || c === '[') level++;
-      else if (c === '}' || c === ']') {
-        level--;
-        if (level === 0) break;
-      }
+  let i = text.indexOf('"');
+  while (i !== -1) {
+    const close = closingQuote(text, i);
+    if (close < 0) break;
+    const colon = skipSpace(text, close + 1);
+    if (text[colon] !== ':') {
+      i = close;
+      continue;
     }
-    out += `${text.slice(at, open)}"${MASKED_VALUE}"`;
-    at = Math.min(i + 1, text.length);
-    JSON_CONTAINER_AFTER_NAME.lastIndex = at;
+    const secret = SECRET_KEY.test(text.slice(i + 1, close));
+    const v = skipSpace(text, colon + 1);
+    const c = text[v];
+    if (c === '"') {
+      const vClose = closingQuote(text, v);
+      const vEnd = vClose < 0 ? text.length : vClose;
+      if (secret || looksLikeToken(text.slice(v + 1, vEnd))) {
+        parts.push(text.slice(at, v + 1), MASKED_VALUE);
+        at = vEnd;
+      }
+      if (vClose < 0) break;
+      i = text.indexOf('"', vClose + 1);
+    } else if (secret && (c === '{' || c === '[')) {
+      const end = closingBracket(text, v);
+      parts.push(text.slice(at, v), `"${MASKED_VALUE}"`);
+      at = end + 1;
+      i = text.indexOf('"', at);
+    } else {
+      JSON_SCALAR_AT.lastIndex = v;
+      const m = secret ? JSON_SCALAR_AT.exec(text) : null;
+      if (m) {
+        parts.push(text.slice(at, v), `"${MASKED_VALUE}"`);
+        at = v + m[0].length;
+      }
+      i = text.indexOf('"', m ? at : v);
+    }
   }
-  return out + text.slice(at);
+  parts.push(text.slice(at));
+  return parts.join('');
 }
 
 /**
@@ -187,17 +249,26 @@ function maskSecretContainers(text: string): string {
  * a secret name; and the value of any `"name": "value"`, `"name": 123`,
  * `name: "value"` or `name=value` pair whose name looks secret. Used when a
  * body cannot be parsed, so a cut-off JSON body does not pass a password through.
+ * Every pass is linear in the length of the text.
  */
 function maskText(text: string): string {
-  return maskSecretContainers(text.replace(TOKEN_IN_TEXT, MASKED_VALUE))
-    .replace(JSON_PAIR_IN_TEXT, (all, name: string, sep: string, value: string, close: string) =>
-      SECRET_KEY.test(name) || looksLikeToken(value) ? `"${name}"${sep}"${MASKED_VALUE}${close}` : all)
-    .replace(JSON_SCALAR_PAIR_IN_TEXT, (all, name: string, sep: string) =>
-      SECRET_KEY.test(name) ? `"${name}"${sep}"${MASKED_VALUE}"` : all)
+  return maskJsonPairsInText(text.replace(TOKEN_IN_TEXT, MASKED_VALUE))
     .replace(BARE_NAME_PAIR_IN_TEXT, (all, name: string, sep: string, value: string, close: string) =>
       SECRET_KEY.test(name) || looksLikeToken(value) ? `${name}${sep}"${MASKED_VALUE}${close}` : all)
     .replace(FORM_PAIR_IN_TEXT, (all, name: string, value: string) =>
       value && (isSecretParamName(name) || looksLikeToken(value)) ? `${name}=${MASKED_VALUE}` : all);
+}
+
+/**
+ * Longest string value given every free-text rule. A longer one (a captured
+ * log, a large blob) has only JWT and bearer runs masked, so one value cannot
+ * hold the masker up.
+ */
+export const FREE_TEXT_MAX_CHARS = 65_536;
+
+/** maskText, or only the token pass for text over FREE_TEXT_MAX_CHARS. */
+function maskFreeText(text: string): string {
+  return text.length > FREE_TEXT_MAX_CHARS ? text.replace(TOKEN_IN_TEXT, MASKED_VALUE) : maskText(text);
 }
 
 /** A multipart/form-data body: starts with a `--boundary` line. */
@@ -206,9 +277,18 @@ const MULTIPART_START = /^--([^\r\n]{1,200})\r?\n/;
 /**
  * A multipart/form-data body with each part masked: the content of a part
  * whose `name` (or file name) looks secret becomes the placeholder, and other
- * parts are masked as text. Part headers stay readable. Returns null when the
- * text is not multipart.
+ * parts are masked as text. Part header names stay readable; their values are
+ * masked as request headers are (an `Authorization` line inside a part, say).
+ * Returns null when the text is not multipart.
  */
+/** A part's header lines (`Name: value`) with each value masked as a request header's would be. */
+function maskPartHeaders(head: string): string {
+  return head.replace(/^([!#$%&'*+.^`|~\w-]+)([ \t]*:[ \t]*)([^\r\n]*)/gm, (all, name: string, sep: string, value: string) => {
+    const masked = maskHeaderValue(name, value);
+    return typeof masked === 'string' ? `${name}${sep}${masked}` : all;
+  });
+}
+
 function maskMultipart(text: string): string | null {
   const m = text.match(MULTIPART_START);
   if (!m) return null;
@@ -219,7 +299,7 @@ function maskMultipart(text: string): string | null {
     if (i === 0 || piece.startsWith('--')) return piece;
     const sep = piece.match(/\r?\n\r?\n/);
     if (!sep || sep.index === undefined) return maskText(piece);
-    const head = piece.slice(0, sep.index + sep[0].length);
+    const head = maskPartHeaders(piece.slice(0, sep.index + sep[0].length));
     const body = piece.slice(sep.index + sep[0].length);
     const name = head.match(/\bname="([^"]*)"/i)?.[1] ?? '';
     if (isSecretParamName(name)) {
@@ -296,7 +376,7 @@ export function maskSampleBody(body: unknown, max = SAMPLE_BODY_MAX_CHARS): stri
   return total > max ? `${masked.slice(0, max)}\n[truncated: showing ${max} of ${total} characters]` : masked;
 }
 
-/** Sample query values for one parameter, masked when the name or the value looks secret. */
+/** Sample query values for one parameter, masked when the name or the value looks secret, or with the secrets inside a value masked. */
 export function maskQuerySamples(paramName: string, samples: unknown): unknown[] {
   let list: unknown = samples;
   if (typeof samples === 'string') {
@@ -304,7 +384,8 @@ export function maskQuerySamples(paramName: string, samples: unknown): unknown[]
   }
   if (!Array.isArray(list)) return [];
   const secretName = isSecretParamName(paramName);
-  return list.map((v) => (secretName || (typeof v === 'string' && looksLikeToken(v)) ? MASKED_VALUE : v));
+  // A value is masked inside too: a redirect URL under `next` can carry an OAuth code.
+  return list.map((v) => (secretName ? MASKED_VALUE : typeof v === 'string' ? maskStringValue(v) : v));
 }
 
 /** Request/response headers as stored (JSON text) with secret values masked. */
@@ -346,28 +427,79 @@ function maskParamPairs(text: string): string {
   }).join('&');
 }
 
+/** Re-encode a masked value `levels` times, keeping the placeholder literal. */
+function encodeLevels(value: string, levels: number): string {
+  let out = value;
+  for (let i = 0; i < levels; i++) out = encodeURIComponent(out);
+  return out.split(encodeURIComponent(MASKED_VALUE)).join(MASKED_VALUE);
+}
+
+/** Most times a parameter value is percent-decoded to find a secret inside it. */
+const MAX_DECODE_LEVELS = 2;
+
 /**
  * A parameter value with secrets inside it masked (a redirect URL carrying a
  * code, JSON with a token), re-encoded; the raw text when nothing is secret.
+ * A value encoded twice (`%253Fcode%253D...`) is decoded once more, never
+ * further.
  */
 function maskNestedParamValue(raw: string, decoded: string): string {
-  const masked = maskStringValue(decoded);
-  if (masked === decoded) return raw;
-  return encodeURIComponent(masked).split(encodeURIComponent(MASKED_VALUE)).join(MASKED_VALUE);
+  let value = decoded;
+  for (let level = 1; level <= MAX_DECODE_LEVELS; level++) {
+    if (level > 1) {
+      if (!/%[0-9a-f]{2}/i.test(value)) break;
+      const next = decodeLoose(value);
+      if (next === value) break;
+      value = next;
+      if (looksLikeToken(value)) return MASKED_VALUE;
+    }
+    const masked = maskStringValue(value);
+    if (masked !== value) return encodeLevels(masked, level);
+  }
+  return raw;
 }
 
 /** Session ids carried as matrix parameters (`;jsessionid=...`) or in the fragment. */
 const SESSION_PARAM = /^(j?session[-_]?id|sid|phpsessid|aspsessionid\w*)$/i;
 
 /**
+ * A path segment named for a one-time secret (`/reset/`, `/verify-email/`,
+ * `/magic-link/`, `/invite/`, `/auth/`): the segment after it is masked when
+ * it is a shorter random-looking value than the general token rule needs.
+ */
+const SECRET_PATH_NAME = /reset|token|verif|confirm|invit|magic|auth|activat/i;
+const SECRET_PATH_MIN_CHARS = 20;
+
+function looksLikeShortToken(value: string): boolean {
+  return value.length >= SECRET_PATH_MIN_CHARS && /^[\w~=+-]+$/.test(value) && /[A-Za-z]/.test(value) && /\d/.test(value);
+}
+
+/**
+ * A file name, not a secret: a segment ending in a static asset extension
+ * (`main.3f9a1c0b7e2d4a6f8b1c3d5e7f9a0b2c.js`), or a 40-character git commit
+ * hash. Content hashes in build output look like tokens but replay needs them.
+ */
+const ASSET_FILE_NAME =
+  /\.(?:m?js|cjs|css|map|png|jpe?g|gif|webp|avif|svg|ico|woff2?|ttf|otf|eot|wasm|json|html?|txt|xml|webmanifest)$/i;
+const GIT_SHA = /^[0-9a-f]{40}$/i;
+
+/**
  * One path segment with secrets masked: a token-shaped segment (a reset or
  * magic-link token, a JWT, a long key) becomes the placeholder, and so does
- * the value of a secret-named matrix parameter (`;jsessionid=...`). UUIDs,
- * numbers and words stay readable.
+ * the value of a secret-named matrix parameter (`;jsessionid=...`). After a
+ * segment named for a secret (`previous`), a random-looking segment of 20 or
+ * more characters is masked too. UUIDs, numbers, words, asset file names and
+ * commit hashes stay readable, except after a secret-named segment; JWTs are
+ * masked wherever they are.
  */
-export function maskPathSegment(segment: string): string {
+export function maskPathSegment(segment: string, previous = ''): string {
   const parts = segment.split(';');
-  const head = looksLikeToken(decodeLoose(parts[0])) ? MASKED_VALUE : parts[0];
+  const head = decodeLoose(parts[0]);
+  const afterSecretName = previous !== '' && SECRET_PATH_NAME.test(decodeLoose(previous));
+  const fileName = ASSET_FILE_NAME.test(head) || GIT_SHA.test(head);
+  const secretHead =
+    (afterSecretName && (looksLikeToken(head) || looksLikeShortToken(head) || GIT_SHA.test(head))) ||
+    (!fileName && looksLikeToken(head));
   const params = parts.slice(1).map((p) => {
     const eq = p.indexOf('=');
     if (eq <= 0) return p;
@@ -375,13 +507,41 @@ export function maskPathSegment(segment: string): string {
     const value = decodeLoose(p.slice(eq + 1));
     return isSecretParamName(name) || SESSION_PARAM.test(name) || looksLikeToken(value) ? `${p.slice(0, eq)}=${MASKED_VALUE}` : p;
   });
-  return [head, ...params].join(';').replace(/eyJ[\w-]+\.[\w-]+\.[\w-]*/g, MASKED_VALUE);
+  return [secretHead ? MASKED_VALUE : parts[0], ...params].join(';').replace(JWT_RUN, MASKED_VALUE);
+}
+
+/** Path segments (a path split on `/`) each masked, with the segment before it as context. */
+export function maskPathSegments(segments: readonly string[]): string[] {
+  return segments.map((seg, i) => maskPathSegment(seg, i > 0 ? segments[i - 1] : ''));
 }
 
 /** A URL path (or a catalogue path pattern such as `/v1/users/{id}`) with each segment masked. */
 export function maskUrlPath(path: unknown): unknown {
   if (typeof path !== 'string') return path;
-  return path.split('/').map(maskPathSegment).join('/');
+  return maskPathSegments(path.split('/')).join('/');
+}
+
+/**
+ * A URL with secrets masked, or null when it is not a URL: the password (and
+ * the user name unless `keepUsername`); query and fragment values whose name
+ * looks secret or whose value looks like a token; token-shaped path segments,
+ * secret matrix parameters, and JWTs anywhere.
+ */
+export function maskUrlString(url: string, keepUsername: boolean): string | null {
+  let u: URL;
+  try {
+    u = new URL(url);
+  } catch {
+    return null;
+  }
+  if (u.username && !keepUsername) u.username = MASKED_VALUE;
+  if (u.password) u.password = MASKED_VALUE;
+  const path = maskUrlPath(u.pathname) as string;
+  if (path !== u.pathname) u.pathname = path;
+  if (u.search) u.search = `?${maskParamPairs(u.search.slice(1))}`;
+  if (u.hash && u.hash.length > 1) u.hash = `#${maskParamPairs(u.hash.slice(1))}`;
+  const out = u.toString().replace(JWT_RUN, MASKED_VALUE);
+  return out.split(encodeURIComponent(MASKED_VALUE)).join(MASKED_VALUE);
 }
 
 /**
@@ -394,20 +554,7 @@ export function maskUrlPath(path: unknown): unknown {
  */
 export function maskCapturedUrl(url: unknown): unknown {
   if (typeof url !== 'string') return url;
-  let u: URL;
-  try {
-    u = new URL(url);
-  } catch {
-    return maskText(url);
-  }
-  if (u.username) u.username = MASKED_VALUE;
-  if (u.password) u.password = MASKED_VALUE;
-  const path = maskUrlPath(u.pathname) as string;
-  if (path !== u.pathname) u.pathname = path;
-  if (u.search) u.search = `?${maskParamPairs(u.search.slice(1))}`;
-  if (u.hash && u.hash.length > 1) u.hash = `#${maskParamPairs(u.hash.slice(1))}`;
-  const out = u.toString().replace(/eyJ[\w-]+\.[\w-]+\.[\w-]*/g, MASKED_VALUE);
-  return out.split(encodeURIComponent(MASKED_VALUE)).join(MASKED_VALUE);
+  return maskUrlString(url, false) ?? maskFreeText(url);
 }
 
 /** Captured-traffic columns a traffic tool returns as they are: none of them hold captured content. */

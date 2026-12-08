@@ -107,13 +107,10 @@ export function IntegrationsSection() {
       const check = (res: { status?: number; body?: { error?: string } } | undefined) => {
         if (res && typeof res.status === 'number' && res.status >= 400) throw new Error(res.body?.error || 'save failed');
       };
-      check(await ws.sendRestApi('PUT', '/v1/settings/document_store_url', { value: docStoreUrl }));
+      // URL and headers in one write: when the URL moves to another server the server refuses to keep
+      // masked header values, so the old server's credentials are never sent to the new one.
       const headersObj = pairsToObject(docStoreHeaders);
-      if (Object.keys(headersObj).length > 0) {
-        check(await ws.sendRestApi('PUT', '/v1/settings/document_store_headers', { value: JSON.stringify(headersObj) }));
-      } else {
-        check(await ws.sendRestApi('DELETE', '/v1/settings/document_store_headers'));
-      }
+      check(await ws.sendRestApi('PUT', '/v1/settings/document_store_url', { value: docStoreUrl, headers: JSON.stringify(headersObj) }));
       setDocStoreSaved(true);
       setTimeout(() => setDocStoreSaved(false), 3000);
       toast.success('Document store settings saved');
