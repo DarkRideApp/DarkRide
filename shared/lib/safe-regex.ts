@@ -397,7 +397,7 @@ const cache = new Map<string, CallerRegex>();
  * (UI selectors walk every node of a view tree). Errors are not cached.
  */
 export function cachedCallerRegex(pattern: string, opts: CallerRegexOptions = {}): CallerRegex {
-  const key = `${opts.ignoreCase ? 'i' : ''}${opts.multiline ? 'm' : ''}${opts.dotAll ? 's' : ''}/${pattern}`;
+  const key = `${opts.ignoreCase ? 'i' : ''}${opts.multiline ? 'm' : ''}${opts.dotAll ? 's' : ''}:${opts.maxLength ?? ''}:${opts.maxInstructions ?? ''}/${pattern}`;
   const hit = cache.get(key);
   if (hit) return hit;
   const compiled = compileCallerRegex(pattern, opts);

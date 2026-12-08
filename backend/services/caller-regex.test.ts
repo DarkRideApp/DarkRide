@@ -118,6 +118,12 @@ describe('callerRegexProblem', () => {
 });
 
 describe('cachedCallerRegex', () => {
+  it('does not hand an exempt compile to a caller that uses the default limits', () => {
+    const wide = '\\w{1,255}';
+    expect(() => cachedCallerRegex(wide, { maxInstructions: Infinity })).not.toThrow();
+    expect(() => cachedCallerRegex(wide)).toThrow(CallerRegexError);
+  });
+
   it('returns the same compiled matcher for the same pattern and options', () => {
     expect(cachedCallerRegex('^x$')).toBe(cachedCallerRegex('^x$'));
     expect(cachedCallerRegex('^x$', { ignoreCase: true })).not.toBe(cachedCallerRegex('^x$'));

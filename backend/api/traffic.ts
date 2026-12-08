@@ -54,6 +54,21 @@ export function resetFilterRules(): void {
   nextRuleId = 1;
 }
 
+const refusedFilterPatterns = new Set<string>();
+
+/** A stored filter rule pattern the caller-regex limits refuse never matches; say so once per pattern. */
+function filterRuleMatches(pattern: string, value: string): boolean {
+  try {
+    return cachedCallerRegex(pattern).test(value);
+  } catch (err) {
+    if (err instanceof CallerRegexError && !refusedFilterPatterns.has(pattern)) {
+      refusedFilterPatterns.add(pattern);
+      log(`traffic filter rule pattern inactive (${err.message}): ${pattern.slice(0, 200)}`);
+    }
+    return false;
+  }
+}
+
 /**
  * Check if a traffic entry should be ignored based on active filter rules.
  * All conditions in a rule must match for the traffic to be ignored.
@@ -78,7 +93,7 @@ export function shouldIgnoreTraffic(entry: {
             allMatch = false;
           }
         } else {
-          if (!cachedCallerRegex(pattern).test(urlObj.hostname)) {
+          if (!filterRuleMatches(pattern, urlObj.hostname)) {
             allMatch = false;
           }
         }
@@ -90,7 +105,7 @@ export function shouldIgnoreTraffic(entry: {
     if (rule.path && allMatch) {
       try {
         const urlObj = new URL(entry.url);
-        if (!cachedCallerRegex(rule.path).test(urlObj.pathname)) {
+        if (!filterRuleMatches(rule.path, urlObj.pathname)) {
           allMatch = false;
         }
       } catch {
