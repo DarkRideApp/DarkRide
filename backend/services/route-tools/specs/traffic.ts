@@ -129,7 +129,8 @@ const MATCH_MASKED = { match: 'masked' } as const;
 const SAVED_URL_CAVEAT =
   'The url filter is tried as a regular expression first and falls back to a plain substring only when it is not ' +
   'a valid regex, so escape regex characters such as ? and . or pass a short distinctive fragment such as a path. ' +
-  `It matches the URL as shown, with secret values already ${MASKED_VALUE}, so a masked value cannot be searched for.`;
+  `It matches the URL as shown, with secret values already ${MASKED_VALUE}, so a masked value cannot be searched for. ` +
+  'On a very large saved-traffic list the match covers the newest entries only (list_saved_traffic then answers scanTruncated: true).';
 
 export const TRAFFIC_TOOLS: readonly RouteToolSpec[] = [
   {
@@ -217,6 +218,7 @@ export const TRAFFIC_TOOLS: readonly RouteToolSpec[] = [
         returned: items.length,
         nextOffset: next < total ? next : null,
         ...(items.length < wanted.length ? { stoppedForSize: true } : {}),
+        ...(meta.scanTruncated ? { scanTruncated: true } : {}),
       };
     },
   },

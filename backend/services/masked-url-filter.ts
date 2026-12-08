@@ -51,35 +51,66 @@ export interface MaskedUrlRow {
 export const MASKED_SCAN_BATCH = 1000;
 
 /**
+ * How much one scan may read before it stops and reports where it got to:
+ * masking costs about 10-20µs a URL, so an unbounded scan of a large table
+ * could hold the server for many seconds.
+ */
+export const MASKED_SCAN_BUDGET = { maxRows: 200_000, maxMs: 3000 };
+
+export interface MaskedScanOptions {
+  /** Start below this id (continue an earlier scan); undefined starts at the newest row. */
+  beforeId?: number;
+  maxRows?: number;
+  maxMs?: number;
+}
+
+export interface MaskedScanResult {
+  hits: { id: number; maskedUrl: string }[];
+  /** True when the scan stopped on its budget before reaching `limit` matches or the oldest row. */
+  truncated: boolean;
+  /** Lowest id read so far; pass it as `beforeId` to continue. Set when truncated. */
+  scannedThroughId?: number;
+}
+
+/**
  * Newest-first scan for rows whose masked URL passes every matcher.
  *
  * `fetchBatch(beforeId, size)` returns up to `size` candidate rows with
  * `id < beforeId` (or from the newest when `beforeId` is undefined), newest
  * first, already narrowed by the filters that do not look at the URL. The
- * scan stops once `limit` rows match, and yields to the event loop between
- * batches so a long scan does not hold up other requests.
- *
- * Returns the matching ids, newest first, each with its masked URL.
+ * scan stops once `limit` rows match, at the oldest row, or when it has read
+ * `maxRows` rows or run `maxMs` (then `truncated` is set, with the id to
+ * continue from). It yields to the event loop between batches.
  */
 export async function scanMaskedUrls(
   fetchBatch: (beforeId: number | undefined, size: number) => MaskedUrlRow[],
   matchers: ((maskedUrl: string) => boolean)[],
   limit: number,
-): Promise<{ id: number; maskedUrl: string }[]> {
-  const out: { id: number; maskedUrl: string }[] = [];
-  if (limit <= 0) return out;
-  let beforeId: number | undefined;
+  options: MaskedScanOptions = {},
+): Promise<MaskedScanResult> {
+  const maxRows = options.maxRows ?? MASKED_SCAN_BUDGET.maxRows;
+  const maxMs = options.maxMs ?? MASKED_SCAN_BUDGET.maxMs;
+  const started = Date.now();
+  const hits: { id: number; maskedUrl: string }[] = [];
+  if (limit <= 0) return { hits, truncated: false };
+  let beforeId = options.beforeId;
+  let read = 0;
   for (;;) {
-    const batch = fetchBatch(beforeId, MASKED_SCAN_BATCH);
+    const size = Math.min(MASKED_SCAN_BATCH, maxRows - read);
+    const batch = fetchBatch(beforeId, size);
     for (const row of batch) {
       const maskedUrl = maskedUrlText(row.requestUrl);
       if (matchers.every((m) => m(maskedUrl))) {
-        out.push({ id: row.id, maskedUrl });
-        if (out.length >= limit) return out;
+        hits.push({ id: row.id, maskedUrl });
+        if (hits.length >= limit) return { hits, truncated: false };
       }
     }
-    if (batch.length < MASKED_SCAN_BATCH) return out;
+    read += batch.length;
+    if (batch.length < size) return { hits, truncated: false };
     beforeId = batch[batch.length - 1].id;
+    if (read >= maxRows || Date.now() - started >= maxMs) {
+      return { hits, truncated: true, scannedThroughId: beforeId };
+    }
     await new Promise<void>((resolve) => setImmediate(resolve));
   }
 }

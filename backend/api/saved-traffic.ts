@@ -59,7 +59,10 @@ export function registerSavedTrafficEndpoints(store: SavedTrafficStore, db: AppD
       res.status(404).json({ success: false, error: 'No matching saved traffic' });
       return;
     }
-    res.json({ success: true, data: page.items, total: page.total, limit: page.limit, offset: page.offset });
+    res.json({
+      success: true, data: page.items, total: page.total, limit: page.limit, offset: page.offset,
+      ...(page.scanTruncated ? { scanTruncated: true } : {}),
+    });
   }, { requires: ['core.traffic:read'] });
 
   // GET /v1/traffic/saved/latest — get the single most recent match

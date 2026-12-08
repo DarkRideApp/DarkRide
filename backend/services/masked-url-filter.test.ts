@@ -48,8 +48,28 @@ describe('scanMaskedUrls', () => {
       calls.push(beforeId);
       return rows.filter((r) => beforeId === undefined || r.id < beforeId).slice(0, size);
     };
-    const hits = await scanMaskedUrls(fetch, [likeMatcher('%/items/1_')], 3);
+    const { hits, truncated } = await scanMaskedUrls(fetch, [likeMatcher('%/items/1_')], 3);
     expect(hits.map((h) => h.id)).toEqual([19, 18, 17]);
+    expect(truncated).toBe(false);
     expect(calls).toHaveLength(2);
+  });
+
+  it('stops on its row budget and says where to continue', async () => {
+    const rows = Array.from({ length: 5000 }, (_, i) => ({ id: 5000 - i, requestUrl: `https://api.example.com/v1/items/${5000 - i}` }));
+    const fetch = (beforeId: number | undefined, size: number) =>
+      rows.filter((r) => beforeId === undefined || r.id < beforeId).slice(0, size);
+    const first = await scanMaskedUrls(fetch, [likeMatcher('%/items/7')], 5, { maxRows: 2500 });
+    expect(first).toEqual({ hits: [], truncated: true, scannedThroughId: 2501 });
+    const next = await scanMaskedUrls(fetch, [likeMatcher('%/items/7')], 5, { beforeId: first.scannedThroughId });
+    expect(next.hits.map((h) => h.id)).toEqual([7]);
+    expect(next.truncated).toBe(false);
+  });
+
+  it('stops on its time budget', async () => {
+    const fetch = (beforeId: number | undefined, size: number) =>
+      Array.from({ length: size }, (_, i) => ({ id: (beforeId ?? 1e9) - 1 - i, requestUrl: 'https://api.example.com/x' }));
+    const out = await scanMaskedUrls(fetch, [likeMatcher('%nothing%')], 5, { maxMs: 0 });
+    expect(out.truncated).toBe(true);
+    expect(out.scannedThroughId).toBe(1e9 - MASKED_SCAN_BATCH);
   });
 });
