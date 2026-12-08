@@ -512,6 +512,7 @@ describe('MitmproxyManager', () => {
         if (before !== undefined) process.env[TOKEN_ENV] = before;
       }
       manager.stopAll();
+      await new Promise((r) => setTimeout(r, 0));
     });
   });
 });
