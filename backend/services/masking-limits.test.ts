@@ -5,7 +5,7 @@ import { MASKED_VALUE } from './secret-masking';
 import { maskCapturedUrl, maskQuerySamples, maskSampleBody } from './captured-sample-masking';
 import { maskHeaderObject } from './route-tools/specs/header-masking';
 import { hostHeaderRetargets } from './route-tools/specs/intercept';
-import { assertSameOrigin, restoreHeaderValue, restoreUrl, sameOrigin } from './masked-restore';
+import { assertSameOrigin, restoreBody, restoreHeaderValue, restoreUrl, sameOrigin } from './masked-restore';
 import { AiToolRegistry, type ToolCaller } from './ai-tools';
 import { registerAllTools } from './ai-tool-definitions';
 import { createTestDb } from '../test-utils/create-test-db';
@@ -278,6 +278,43 @@ describe('values a replay needs stay readable', () => {
       shown.replace('op=view&', ''), shown.replace('?op=view&', '?op=view&x=1&'), `${shown}&extra=1`,
       shown.replace(`op=view&token=${MASKED_VALUE}`, `token=${MASKED_VALUE}&op=view`),
     ]) clear(restoreUrl(sent, original, { sameMethod: true }), SECRET);
+  });
+
+  it('readable query values are compared as raw text', () => {
+    const original = `https://api.example.com/api?op=view+all&token=${SECRET}`;
+    const shown = maskCapturedUrl(original) as string;
+    expect(restoreUrl(shown, original, { sameMethod: true })).toBe(original);
+    const swapped = restoreUrl(shown.replace('view+all', 'view%2Ball'), original, { sameMethod: true });
+    expect(swapped).toContain(`token=${MASKED_VALUE}`);
+    clear(swapped, SECRET);
+  });
+
+  it('a JSON placeholder goes back only where the original was shown masked', () => {
+    const original = JSON.stringify({ password: SECRET, plain: 'hello', redirect: 'https://app.example.com/home', auth: { k: SECRET } });
+    const shown = maskSampleBody(original)!;
+    expect(restoreBody(shown, original)).toBe(original);
+    for (const field of ['plain', 'redirect']) {
+      const moved = JSON.stringify({ ...JSON.parse(shown), [field]: MASKED_VALUE, note: 'x' });
+      const out = restoreBody(moved, original);
+      expect(JSON.parse(out)[field]).toBe(MASKED_VALUE);
+      expect(JSON.parse(out).password).toBe(SECRET);
+    }
+    // An object under a secret name is shown as one placeholder and goes back whole.
+    const edited = JSON.stringify({ ...JSON.parse(shown), plain: 'bye' });
+    expect(JSON.parse(restoreBody(edited, original)).auth).toEqual({ k: SECRET });
+    expect(restoreBody(JSON.stringify({ plain: MASKED_VALUE }), JSON.stringify({ plain: SECRET }))).toBe(`{"plain":"${MASKED_VALUE}"}`);
+  });
+
+  it('a code in a Link or Refresh header URL is masked, and goes back only from the exact copy', () => {
+    const code = 'fakeCodeValue0123456789abcdefABCDEF'.slice(0, 34);
+    const refresh = `0; url=https://app.example.com/cb?code=${code}`;
+    const link = `<https://api.example.com/items?page=2&access_token=${SECRET}>; rel="next"`;
+    const shown = maskHeaderObject({ Refresh: refresh, Link: link }) as Record<string, string>;
+    expect(shown.Refresh).toBe(`0; url=https://app.example.com/cb?code=${MASKED_VALUE}`);
+    expect(shown.Link).toBe(`<https://api.example.com/items?page=2&access_token=${MASKED_VALUE}>; rel="next"`);
+    expect(maskHeaderObject({ Refresh: '5; url=/home', Link: '</a>; rel="next"' })).toEqual({ Refresh: '5; url=/home', Link: '</a>; rel="next"' });
+    expect(restoreHeaderValue('Refresh', shown.Refresh, [refresh])).toBe(refresh);
+    expect(restoreHeaderValue('Refresh', shown.Refresh.replace('app.example.com', 'other.example.net'), [refresh])).toContain(MASKED_VALUE);
   });
 
   it('a path segment with + is not the same as one with a space', () => {

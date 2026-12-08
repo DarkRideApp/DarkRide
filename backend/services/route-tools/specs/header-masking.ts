@@ -1,5 +1,5 @@
 import { MASKED_VALUE } from '../../secret-masking';
-import { looksLikeToken, maskCapturedUrl, maskTokenRuns } from '../../captured-sample-masking';
+import { looksLikeToken, maskCapturedUrl, maskTokenRuns, maskUrlString } from '../../captured-sample-masking';
 
 /**
  * Header masking for route-tool results (replay, intercept, saved traffic).
@@ -134,7 +134,42 @@ function maskByShape(value: string): string {
  * masked by name, URL headers like a captured URL, and any other header by
  * the shape of its value, so a token under an unlisted name is masked too.
  */
+/** A URL inside a header value, masked as a captured URL is; as it was when nothing in it is secret. */
+function maskEmbeddedUrl(url: string): string {
+  const masked = maskUrlString(url, false);
+  return masked !== null && masked.includes(MASKED_VALUE) ? masked : url;
+}
+
+/**
+ * `Link: <https://...>; rel="next"` and `Refresh: 0; url=https://...` carry
+ * URLs that can hold an OAuth code or a token: the URL part is masked as a
+ * captured URL is, then the rest by shape. Put back only from an exact copy.
+ */
+function maskLinkOrRefresh(lower: string, value: string): string {
+  let out = value;
+  if (lower === 'link') {
+    out = value.replace(/<([^<>]*)>/g, (_all, url: string) => `<${maskEmbeddedUrl(url)}>`);
+  } else {
+    const at = value.search(/url\s*=/i);
+    if (at >= 0) {
+      const start = value.indexOf('=', at) + 1;
+      const rest = value.slice(start).trim();
+      const quote = rest[0] === '"' || rest[0] === "'" ? rest[0] : '';
+      const url = quote && rest.endsWith(quote) ? rest.slice(1, -1) : rest;
+      out = `${value.slice(0, start)}${value.slice(start).startsWith(' ') ? ' ' : ''}${quote}${maskEmbeddedUrl(url)}${quote}`;
+      if (maskEmbeddedUrl(url) === url) out = value;
+    }
+  }
+  return maskByShape(out);
+}
+
 export function maskHeaderValue(name: string, value: unknown): unknown {
+  const lowerName = name.toLowerCase();
+  if (lowerName === 'link' || lowerName === 'refresh') {
+    if (typeof value === 'string') return maskLinkOrRefresh(lowerName, value);
+    if (Array.isArray(value)) return value.map((v) => (typeof v === 'string' ? maskLinkOrRefresh(lowerName, v) : v));
+    return value;
+  }
   if (URL_HEADER_NAMES.has(name.toLowerCase())) {
     if (typeof value === 'string') return maskUrlHeader(value);
     if (Array.isArray(value)) return value.map((v) => (typeof v === 'string' ? maskUrlHeader(v) : v));

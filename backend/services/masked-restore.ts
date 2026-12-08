@@ -1,6 +1,6 @@
 import { MASKED_VALUE } from './secret-masking';
 import { URL_HEADER_NAMES, maskHeaderValue } from './route-tools/specs/header-masking';
-import { replaceJwts, maskCapturedUrl, maskPathSegments, maskSampleBody, maskStringValue } from './captured-sample-masking';
+import { replaceJwts, maskCapturedUrl, maskJsonValue, maskPathSegments, maskSampleBody, maskStringValue } from './captured-sample-masking';
 
 /**
  * Putting real values back into a request an agent built from masked output.
@@ -14,17 +14,23 @@ import { replaceJwts, maskCapturedUrl, maskPathSegments, maskSampleBody, maskStr
  *
  * Matching is by position, never by guess:
  * - a value sent back exactly as it was displayed gets the whole original;
- * - JSON: a placeholder string at a path gets the original's value at that
- *   path, copied as raw text (numbers, objects and big integers unchanged),
- *   unless an array on the way changed length;
- * - form bodies and URL query strings: by name and occurrence;
- * - headers: by name, cookies by cookie name.
+ * - JSON: a placeholder string at a path where the original was shown
+ *   masked gets the original's value at that path, copied as raw text
+ *   (numbers, objects and big integers unchanged), unless an array on the way
+ *   changed length;
+ * - form bodies: by name and occurrence;
+ * - URLs (and URL headers such as Location): user info for the same origin;
+ *   path, query and fragment values only for the same method and path, with
+ *   the query or fragment exactly as shown apart from the placeholders
+ *   (restoreUrl);
+ * - headers: by name, cookies by cookie name, for any path on the same origin.
  * Free text has no names, so only the exact display copy is restored.
  *
  * Real values only go back to where they came from: a request whose scheme,
  * host or port differs from the original's is refused if anything in it would
- * be restored (assertSameOrigin), so a placeholder cannot be used to send a
- * captured credential to another server.
+ * be restored (assertSameOrigin, and a URL header must point at the
+ * original's origin), so a placeholder cannot be used to send a captured
+ * credential to another server.
  */
 
 const ENCODED_MASK = /%2A%2A%2A%2A%2A%2A%2A%2A/gi;
@@ -215,11 +221,13 @@ export interface UrlRestoreOptions {
 }
 
 /**
- * A URL with its placeholders restored from `original`: user info; and, for
- * the same method and path (see UrlRestoreOptions), path segments by
- * position, query and fragment values by name and occurrence, and bare query
- * tokens by their index among bare tokens. Anything not put back keeps its
- * placeholder, for the caller to refuse.
+ * A URL with its placeholders restored from `original`: user info always;
+ * path segments by position, for the same method and path (see
+ * UrlRestoreOptions); query and fragment values, bare tokens included, by
+ * position, only when the query or fragment is the original's as shown apart
+ * from the placeholders (restorePairs). Without options only user info is
+ * put back. Anything not put back keeps its placeholder, for the caller to
+ * refuse. The caller checks the origin first.
  */
 export function restoreUrl(sent: string, original: string, options: UrlRestoreOptions = {}): string {
   if (countPlaceholders(sent) === 0) return sent;
@@ -280,8 +288,9 @@ function restorePath(sentPath: string, originalPath: string): string | null {
  * A query string (`?a=1&b=2`) or fragment (`#a=1`) with its placeholders put
  * back from the original, or returned as sent. Values go back only when the
  * sent string is the original's as shown, pair for pair: the same names in
- * the same order, every readable value unchanged, and a placeholder only
- * where the original showed one. A placeholder value then gets the
+ * the same order, every readable value unchanged as raw text (`view+all`
+ * and `view%2Ball` differ), and a placeholder only where the original
+ * showed one. A placeholder value then gets the
  * original's value at that position, a bare placeholder token the original's
  * bare token. Any added, removed, reordered or changed parameter means
  * nothing is put back (so `op=view&token=...` cannot become `op=echo`).
@@ -296,7 +305,7 @@ function restorePairs(sent: string, original: string, shown: string): string {
     const p = sp[i];
     if (p.value === null) {
       if (!isPlaceholder(p.raw)) {
-        if (decodePath(p.raw) !== decodePath(sh[i].raw)) return sent;
+        if (p.raw !== sh[i].raw) return sent;
         out.push(p.raw);
         continue;
       }
@@ -307,7 +316,7 @@ function restorePairs(sent: string, original: string, shown: string): string {
     if (p.name !== sh[i].name || p.name !== op[i].name || sh[i].value === null || op[i].value === null) return sent;
     const placeholder = isPlaceholder(p.value) || decode(p.value) === MASKED_VALUE;
     if (!placeholder) {
-      if (decodePath(p.value) !== decodePath(sh[i].value!)) return sent;
+      if (p.value !== sh[i].value) return sent;
       out.push(p.raw);
       continue;
     }
@@ -435,6 +444,22 @@ function restoreJson(sent: string, original: string): string | null {
   } catch {
     return null;
   }
+  // A whole placeholder goes back only where the original itself was shown masked, so `{"plain":"********"}`
+  // or a placeholder moved into a field such as `redirect` cannot pull a secret out from another place.
+  let shown: JsonScan | null = null;
+  let shownText = '';
+  if (s.placeholders.some((p) => p.whole)) {
+    try {
+      shownText = JSON.stringify(maskJsonValue(JSON.parse(original)));
+      shown = scanJson(shownText, true);
+    } catch {
+      shown = null;
+    }
+  }
+  const shownMasked = (key: string): boolean => {
+    const span = shown?.spans.get(key);
+    return span !== undefined && shownText.slice(span[0], span[1]) === PLACEHOLDER_TOKEN;
+  };
   // Built in one pass: splicing the string once per placeholder is quadratic on a large body.
   const parts: string[] = [];
   let at = 0;
@@ -443,6 +468,7 @@ function restoreJson(sent: string, original: string): string | null {
     const shifted = p.arrayKeys.some((k) => s.arrays.get(k) !== o.arrays.get(k));
     const span = o.spans.get(p.key);
     if (shifted || !span) continue;
+    if (p.whole && !shownMasked(p.key)) continue;
     if (!p.whole) {
       // A string with a placeholder inside goes back whole only when it is exactly how the original was shown.
       let sentValue: unknown;
