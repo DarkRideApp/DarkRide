@@ -3,6 +3,7 @@ import type { WebSocket } from 'ws';
 import { scopeMatches } from '../auth/scope-matcher';
 import { endpointAccessAllowed } from './endpoint-scope-policy';
 import { InsufficientScopeError } from '../auth/request-caller';
+import { isAnonymousAllowlisted } from '../auth/middleware';
 
 type HttpMethod = 'GET' | 'POST' | 'PUT' | 'DELETE' | 'PATCH';
 
@@ -55,6 +56,11 @@ export function registerEndpoint(
       // If authUser is undefined, the auth middleware already handled rejection or allowed through.
       if (!endpointAccessAllowed(method, path, opts?.requires, req.authUser)) {
         res.status(403).json({ success: false, error: 'Insufficient scope' });
+        return;
+      }
+      // An allow-listed path opens the path, never a scope: a scoped route needs a caller.
+      if (opts?.requires && opts.requires.length > 0 && !req.authUser && isAnonymousAllowlisted(req)) {
+        res.status(401).json({ success: false, error: 'Authentication required' });
         return;
       }
       if (opts?.requires && opts.requires.length > 0 && req.authUser) {

@@ -24,6 +24,7 @@ import { isScriptCallable, requiredHostScope } from './automation-host-scopes';
 import { scopeMatches } from '../auth/scope-matcher';
 import { runWithCaller } from '../auth/request-caller';
 import type { HookBus } from '@darkrideapp/plugin-sdk';
+import { redactExecutionLog, redactingLog } from './execution-log-masking';
 
 const { log, error } = createLoggers('automation-runner');
 
@@ -480,7 +481,7 @@ export class AutomationRunner implements IAutomationRunner {
       const timeoutMs = automation.timeoutMs ?? DEFAULT_TIMEOUT_MS;
       const rawDocStore = new DocumentStore(this.db);
       // For deviceless automations, create a minimal execution log
-      const execLog = deviceAPI ? deviceAPI.getExecutionLog() : [] as any[];
+      const execLog = deviceAPI ? deviceAPI.getExecutionLog() : redactingLog<any>();
       const documentStore = {
         async getDoc(docId: string) {
           const start = Date.now();
@@ -565,7 +566,7 @@ export class AutomationRunner implements IAutomationRunner {
       }
 
       // 8. Success — save execution log
-      const executionLog = JSON.stringify(deviceAPI ? deviceAPI.getExecutionLog() : execLog);
+      const executionLog = JSON.stringify(redactExecutionLog(deviceAPI ? deviceAPI.getExecutionLog() : execLog));
       this.updateSession(sessionId, 'success', executionLog);
       this.broadcastSessionStatus(sessionId, 'success', automationId, deviceId, triggerType);
       this.hookBus?.emit('automation:completed', { sessionId, automationId, deviceId, success: true });
@@ -601,7 +602,7 @@ export class AutomationRunner implements IAutomationRunner {
         durationMs: 0,
         ...(errorScreenshot ? { screenshotFilename: errorScreenshot } : {}),
       });
-      this.updateSession(sessionId, finalStatus, JSON.stringify(logEntries));
+      this.updateSession(sessionId, finalStatus, JSON.stringify(redactExecutionLog(logEntries)));
       this.broadcastSessionStatus(sessionId, finalStatus, automationId, deviceId, triggerType, errorMsg);
       this.hookBus?.emit('automation:completed', { sessionId, automationId, deviceId, success: false, error: errorMsg });
       return { sessionId, success: false, error: errorMsg };

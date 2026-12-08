@@ -1,7 +1,6 @@
 import { eq, and } from 'drizzle-orm';
 import path from 'path';
 import fs from 'fs';
-import { exec } from 'child_process';
 import { promisify } from 'util';
 import AdmZip from 'adm-zip';
 import { trackedApps, apkVersions, appSources } from '../db/schema';
@@ -23,8 +22,8 @@ import { enumerateApkPaths } from '../utils/apk-utils';
 import { applyRetentionForApp, applyRetentionForAllApps } from './apk-retention';
 import { backfillApkCloudFiles, cleanupStaleAnalysisDirs } from './apk-backfill';
 import { backfillNotesFromDisk } from './apk-notes';
+import { adb, isDeviceSerial, isPackageName } from './adb-exec';
 
-const execAsync = promisify(exec);
 const { log, error } = createLoggers('apk-tracker');
 const DEFAULT_CHECK_INTERVAL = 30 * 60 * 1000; // 30 minutes
 
@@ -911,17 +910,18 @@ export class ApkTracker {
     if (fs.existsSync(safeJoinInside(pkgDir,'icon.png')) || fs.existsSync(safeJoinInside(pkgDir,'icon.webp'))) return;
 
     // Method 1: Try cmd package dump-icon from device (Android 13+)
-    try {
+    // Both values reach a shell (the device's); a serial or name of any other shape skips this method.
+    if (isDeviceSerial(deviceId) && isPackageName(packageName)) try {
       const check = await adbShell(deviceId, `cmd package dump-icon ${packageName}`, 5000);
       if (check && !check.includes('Error') && !check.includes('Unknown')) {
-        const { stdout } = await execAsync(`adb -s ${deviceId} exec-out cmd package dump-icon ${packageName}`, {
+        const { stdout } = await adb(deviceId, ['exec-out', 'cmd', 'package', 'dump-icon', packageName], {
           maxBuffer: 1024 * 1024,
           timeout: 5000,
           encoding: 'buffer',
         });
-        if (stdout.length > 100) {
+        if ((stdout as unknown as Buffer).length > 100) {
           fs.mkdirSync(pkgDir, { recursive: true });
-          fs.writeFileSync(safeJoinInside(pkgDir,'icon.png'), stdout);
+          fs.writeFileSync(safeJoinInside(pkgDir,'icon.png'), stdout as unknown as Buffer);
           log(`Backfilled icon for ${packageName} (from device)`);
           return;
         }
