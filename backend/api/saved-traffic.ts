@@ -11,7 +11,12 @@ function stringParam(value: unknown): string | undefined {
 
 function pageQuery(query: Record<string, unknown>): SavedTrafficQuery {
   const num = (v: unknown) => (typeof v === 'string' && /^-?\d+$/.test(v) ? Number(v) : undefined);
-  return { limit: num(query.limit), offset: num(query.offset), deviceId: stringParam(query.deviceId) };
+  return {
+    limit: num(query.limit),
+    offset: num(query.offset),
+    deviceId: stringParam(query.deviceId),
+    matchMasked: query.match === 'masked',
+  };
 }
 
 export function registerSavedTrafficEndpoints(store: SavedTrafficStore, db: AppDatabase): void {
@@ -45,6 +50,7 @@ export function registerSavedTrafficEndpoints(store: SavedTrafficStore, db: AppD
   // ?url=<pattern> — filter by URL (RE2 regex, or substring when not a regex)
   // ?deviceId=<id> — only entries saved from that device
   // ?limit=<n>&offset=<n> — page (limit default 200, max 1000); the answer carries total
+  // ?match=masked — match url against the URL with secrets masked (what the agent tools show)
   registerEndpoint('GET', '/v1/traffic/saved', (req, res) => {
     const urlPattern = stringParam(req.query.url);
     const q = pageQuery(req.query);
@@ -59,6 +65,7 @@ export function registerSavedTrafficEndpoints(store: SavedTrafficStore, db: AppD
   // GET /v1/traffic/saved/latest — get the single most recent match
   // ?url=<pattern> — required URL pattern (regex or substring)
   // ?deviceId=<id> — only entries saved from that device
+  // ?match=masked — match url against the URL with secrets masked (what the agent tools show)
   registerEndpoint('GET', '/v1/traffic/saved/latest', (req, res) => {
     const urlPattern = stringParam(req.query.url);
     if (!urlPattern) {
@@ -66,7 +73,11 @@ export function registerSavedTrafficEndpoints(store: SavedTrafficStore, db: AppD
       return;
     }
 
-    const page = store.searchPage(urlPattern, { limit: 1, deviceId: stringParam(req.query.deviceId) });
+    const page = store.searchPage(urlPattern, {
+      limit: 1,
+      deviceId: stringParam(req.query.deviceId),
+      matchMasked: req.query.match === 'masked',
+    });
     if (page.items.length === 0) {
       res.status(404).json({ success: false, error: 'No matching saved traffic' });
       return;

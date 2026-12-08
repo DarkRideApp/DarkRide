@@ -1,4 +1,5 @@
 import { RE2JS } from 're2js';
+import { maskedUrlText } from './masked-url-filter';
 import { eq, and, desc, inArray, isNull, sql, type SQL } from 'drizzle-orm';
 import { savedTraffic } from '../db/schema';
 import type { AppDatabase } from '../db/index';
@@ -29,6 +30,13 @@ export interface SavedTrafficQuery {
   offset?: number;
   /** Only rows saved from this device. */
   deviceId?: string;
+  /**
+   * Match the URL pattern against the URL with secrets masked
+   * (`maskCapturedUrl`), as the agent tools show it, instead of the stored
+   * URL. Set for callers that only ever see masked URLs, so the pattern
+   * cannot be used to guess a masked value.
+   */
+  matchMasked?: boolean;
 }
 
 export interface SavedTrafficPage {
@@ -117,7 +125,8 @@ export class SavedTrafficStore {
     } catch {
       matches = (url) => url.includes(urlPattern);
     }
-    const ids = candidates.filter((r) => matches(r.url)).map((r) => r.id);
+    const shown = q.matchMasked ? (url: string) => maskedUrlText(url) : (url: string) => url;
+    const ids = candidates.filter((r) => matches(shown(r.url))).map((r) => r.id);
     const pageIds = ids.slice(offset, offset + limit);
     const items = pageIds.length === 0
       ? []

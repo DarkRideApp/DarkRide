@@ -1,4 +1,4 @@
-import { eq, like, desc, sql, inArray } from 'drizzle-orm';
+import { eq, like, desc, sql, inArray, and, lt, type SQL } from 'drizzle-orm';
 import path from 'path';
 import fs from 'fs';
 import os from 'os';
@@ -10,7 +10,8 @@ import * as schema from '../db/schema';
 import type { AiToolRegistry, ToolExecContext } from './ai-tools';
 import { SAMPLE_BODY_MAX_CHARS, maskCapturedTraffic, maskCapturedUrl, maskQuerySamples, maskSampleBody, maskSampleHeaders, maskStoredSpec } from './captured-sample-masking';
 import { currentCaller, mayStartAiRun } from '../auth/request-caller';
-import { hasRewriteUrl, rewriteUrlRefusal } from './intercept-rule-policy';
+import { agentMatcherRefusal, hasRewriteUrl, rewriteUrlRefusal } from './intercept-rule-policy';
+import { likeMatcher, scanMaskedUrls } from './masked-url-filter';
 import type { ImageToolResult } from './mcp-server';
 import type { PythonBridgeManager } from './python-bridge';
 import type { DeviceManager } from './device-manager';
@@ -141,6 +142,28 @@ async function spawnWaitCollectStop(
  * error at execute() time if their required service handle is missing
  * rather than silently failing.
  */
+/**
+ * Ids of captured traffic rows, newest first, that pass `conditions` (which
+ * must not look at the URL) and whose MASKED URL matches every LIKE pattern.
+ * The patterns never run on the stored URL, so a filter cannot be used to
+ * guess a masked value (see masked-url-filter.ts).
+ */
+async function trafficIdsByMaskedUrl(
+  db: AppDatabase,
+  conditions: SQL[],
+  likePatterns: string[],
+  limit: number,
+): Promise<number[]> {
+  const t = schema.capturedTraffic;
+  const matchers = likePatterns.map(likeMatcher);
+  const hits = await scanMaskedUrls((beforeId, size) => {
+    const conds = beforeId === undefined ? conditions : [...conditions, lt(t.id, beforeId)];
+    const q = db.select({ id: t.id, requestUrl: t.requestUrl }).from(t).orderBy(desc(t.id)).limit(size);
+    return (conds.length > 0 ? q.where(and(...conds)) : q).all();
+  }, matchers, limit);
+  return hits.map((h) => h.id);
+}
+
 /** What the captured-traffic tools mask, for their descriptions. */
 const TRAFFIC_MASK_NOTE =
   `Captured values that look like credentials (auth, cookie and key headers, secret-named body fields and query ` +
@@ -208,7 +231,7 @@ export function registerAllTools(
         sessionId: { type: 'number', description: 'The session ID' },
         urlPattern: {
           type: 'string',
-          description: 'URL pattern (LIKE match against the full request URL, e.g. %example.com% or %/api/v1%)',
+          description: 'URL pattern (LIKE match against the full request URL as shown, with secret values already masked, e.g. %example.com% or %/api/v1%)',
         },
         method: { type: 'string', description: 'HTTP method filter (e.g. GET, POST)' },
         statusCode: { type: 'number', description: 'Response status code filter' },
@@ -226,24 +249,32 @@ export function registerAllTools(
       limit?: number;
     }) {
       const limit = params.limit ?? 15;
-      const { and } = await import('drizzle-orm');
-      const conditions = [eq(schema.capturedTraffic.sessionId, params.sessionId)];
-      if (params.urlPattern) {
-        conditions.push(like(schema.capturedTraffic.requestUrl, params.urlPattern));
-      }
+      const conditions: SQL[] = [eq(schema.capturedTraffic.sessionId, params.sessionId)];
       if (params.method) {
         conditions.push(eq(schema.capturedTraffic.requestMethod, params.method));
       }
       if (params.statusCode != null) {
         conditions.push(eq(schema.capturedTraffic.responseStatus, params.statusCode));
       }
-      const rows = db
-        .select()
-        .from(schema.capturedTraffic)
-        .where(and(...conditions))
-        .orderBy(desc(schema.capturedTraffic.id))
-        .limit(limit)
-        .all();
+      let rows;
+      if (params.urlPattern) {
+        // The pattern runs on the masked URL, never the stored one.
+        const ids = await trafficIdsByMaskedUrl(db, conditions, [params.urlPattern], limit);
+        rows = ids.length === 0 ? [] : db
+          .select()
+          .from(schema.capturedTraffic)
+          .where(inArray(schema.capturedTraffic.id, ids))
+          .orderBy(desc(schema.capturedTraffic.id))
+          .all();
+      } else {
+        rows = db
+          .select()
+          .from(schema.capturedTraffic)
+          .where(and(...conditions))
+          .orderBy(desc(schema.capturedTraffic.id))
+          .limit(limit)
+          .all();
+      }
       return rows.map((r) => maskCapturedTraffic(r, 2000));
     },
   });
@@ -309,7 +340,7 @@ export function registerAllTools(
   registry.register({
     name: 'search_traffic',
     description:
-      'Search captured HTTP traffic with optional filters. Supports filtering by session ID, hostname, path, method, and status code. Returns summary fields only (no full bodies). Secret query values in requestUrl are shown as ' + MASKED_VALUE + '.',
+      'Search captured HTTP traffic with optional filters. Supports filtering by session ID, hostname, path, method, and status code. Returns summary fields only (no full bodies). Secret query values in requestUrl are shown as ' + MASKED_VALUE + ', and the hostname, path and urlPattern filters match that masked URL, so a masked value cannot be searched for.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -346,25 +377,23 @@ export function registerAllTools(
       limit?: number;
     }) {
       const limit = params.limit ?? 20;
-      const { and } = await import('drizzle-orm');
-      const conditions = [];
+      const conditions: SQL[] = [];
       if (params.sessionId != null) {
         conditions.push(eq(schema.capturedTraffic.sessionId, params.sessionId));
-      }
-      if (params.hostname) {
-        conditions.push(like(schema.capturedTraffic.requestUrl, params.hostname));
-      }
-      if (params.path) {
-        conditions.push(like(schema.capturedTraffic.requestUrl, params.path));
-      }
-      if (params.urlPattern) {
-        conditions.push(like(schema.capturedTraffic.requestUrl, params.urlPattern));
       }
       if (params.method) {
         conditions.push(eq(schema.capturedTraffic.requestMethod, params.method));
       }
       if (params.statusCode != null) {
         conditions.push(eq(schema.capturedTraffic.responseStatus, params.statusCode));
+      }
+      // hostname, path and urlPattern are LIKE patterns over the whole URL; they run on the masked URL.
+      const urlPatterns = [params.hostname, params.path, params.urlPattern].filter((p): p is string => !!p);
+      if (urlPatterns.length > 0) {
+        const ids = await trafficIdsByMaskedUrl(db, conditions, urlPatterns, limit);
+        if (ids.length === 0) return [];
+        conditions.length = 0;
+        conditions.push(inArray(schema.capturedTraffic.id, ids));
       }
 
       let query = db
@@ -381,9 +410,7 @@ export function registerAllTools(
         .orderBy(desc(schema.capturedTraffic.id))
         .limit(limit);
 
-      if (conditions.length === 1) {
-        query = query.where(conditions[0]) as typeof query;
-      } else if (conditions.length > 1) {
+      if (conditions.length > 0) {
         query = query.where(and(...conditions)) as typeof query;
       }
 
@@ -901,8 +928,8 @@ export function registerAllTools(
         matchPath: { type: 'string', description: 'Path pattern (optional)' },
         matchMethod: { type: 'string', description: 'HTTP method filter (optional)' },
         matchStatusCode: { type: 'number', description: 'Status code filter, only meaningful in response phase' },
-        matchHeader: { type: 'string', description: 'Header name to require (optional)' },
-        matchBody: { type: 'string', description: 'Body substring to match (optional)' },
+        matchHeader: { type: 'string', description: 'Header name to require (optional). A name only: the rule fires when the header is present. Matching on a header value is refused here.' },
+        matchBody: { type: 'string', description: 'Refused here: body matching is only available to a signed-in user in the UI.' },
         phase: { type: 'string', enum: ['request', 'response'], description: "When the rule fires" },
         actions: { type: 'array', description: 'Action list — each item describes a mutation to perform' },
         deviceFilter: { type: 'string', description: 'Only fire for matching device ID (optional)' },
@@ -919,6 +946,8 @@ export function registerAllTools(
       // Agent tools only: a person creates rewrite rules in the UI, over REST.
       const rewriteRefusal = rewriteUrlRefusal(params.actions, undefined);
       if (rewriteRefusal) throw new Error(rewriteRefusal);
+      const matcherRefusal = agentMatcherRefusal(params);
+      if (matcherRefusal) throw new Error(matcherRefusal);
       const now = new Date();
       const actionsStr = Array.isArray(params.actions) ? JSON.stringify(params.actions) : '[]';
       const result = db.insert(schema.interceptRules).values({
@@ -956,8 +985,8 @@ export function registerAllTools(
         matchPath: { type: 'string' },
         matchMethod: { type: 'string' },
         matchStatusCode: { type: 'number' },
-        matchHeader: { type: 'string' },
-        matchBody: { type: 'string' },
+        matchHeader: { type: 'string', description: 'Header name to require. A name only; matching on a header value is refused here.' },
+        matchBody: { type: 'string', description: 'Refused here: body matching is only available to a signed-in user in the UI. Pass an empty string to clear it.' },
         phase: { type: 'string', enum: ['request', 'response'] },
         actions: { type: 'array' },
         deviceFilter: { type: 'string' },
@@ -973,6 +1002,8 @@ export function registerAllTools(
       // Agent tools only: a person creates or changes rewrite rules in the UI, over REST.
       const rewriteRefusal = params.actions !== undefined ? rewriteUrlRefusal(params.actions, undefined) : null;
       if (rewriteRefusal) throw new Error(rewriteRefusal);
+      const matcherRefusal = agentMatcherRefusal(params);
+      if (matcherRefusal) throw new Error(matcherRefusal);
       const existing = db.select().from(schema.interceptRules).where(eq(schema.interceptRules.id, params.id)).all()[0];
       if (!existing) return { error: 'Rule not found' };
       if (hasRewriteUrl(existing.actions)) {
@@ -3068,7 +3099,7 @@ export function registerAllTools(
 
   registry.register({
     name: 'search_api_traffic',
-    description: 'Search captured HTTP traffic for specific URLs or patterns. Secret query values in requestUrl are shown as ' + MASKED_VALUE + '.',
+    description: 'Search captured HTTP traffic for specific URLs or patterns. Secret query values in requestUrl are shown as ' + MASKED_VALUE + ', and the search term matches that masked URL, so a masked value cannot be searched for.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -3081,12 +3112,16 @@ export function registerAllTools(
     context: ['api-catalogue'],
     requiredScope: 'core.traffic:read',
     async execute(params: { search: string; method?: string; limit?: number }) {
-      const { and } = await import('drizzle-orm');
       const limit = params.limit ?? 20;
-      const conditions = [like(schema.capturedTraffic.requestUrl, `%${params.search}%`)];
+      const conditions: SQL[] = [];
       if (params.method) {
         conditions.push(eq(schema.capturedTraffic.requestMethod, params.method));
       }
+      // The search term runs on the masked URL, never the stored one.
+      const ids = await trafficIdsByMaskedUrl(db, conditions, [`%${params.search ?? ''}%`], limit);
+      if (ids.length === 0) return [];
+      conditions.length = 0;
+      conditions.push(inArray(schema.capturedTraffic.id, ids));
       let query = db
         .select({
           id: schema.capturedTraffic.id,
