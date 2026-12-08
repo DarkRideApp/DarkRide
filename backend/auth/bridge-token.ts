@@ -27,6 +27,21 @@ export const BRIDGE_TOKEN_ENV = 'DARKRIDE_BRIDGE_TOKEN';
 /** Request header the addon sends the secret in. Express lower-cases names. */
 export const BRIDGE_TOKEN_HEADER = 'x-darkride-bridge-token';
 
+/**
+ * The addon's callback routes. A request to one of these (or below it) skips
+ * user auth only over loopback with the bridge secret; anything else, test
+ * harnesses included, needs a normal session (plus CSRF) or bearer token.
+ */
+export const BRIDGE_CALLBACK_PATHS: readonly string[] = [
+  '/v1/traffic/ingest',
+  '/v1/traffic/intercept',
+  '/v1/traffic/request-started',
+  '/v1/traffic/ws-start',
+  '/v1/traffic/ws-message',
+  '/v1/traffic/ws-end',
+  '/v1/intercept/hold',    // interactive-intercept long-poll from the addon
+];
+
 let token: string | null = null;
 
 /** This process's bridge secret: 32 random bytes as hex, made on first use. */
