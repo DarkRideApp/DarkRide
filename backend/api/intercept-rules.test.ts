@@ -382,3 +382,51 @@ describe('Intercept Rules API', () => {
     });
   });
 });
+
+describe('rewrite_url rules need a signed-in UI user', () => {
+  function appAs(db: any, authUser: Record<string, unknown>) {
+    clearEndpoints();
+    registerInterceptRuleEndpoints(db as any, mockBroadcast);
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => { (req as any).authUser = { userId: 1, username: 'a', effectiveScopes: new Set(['core.traffic:manage']), ...authUser }; next(); });
+    app.use(getApiRouter());
+    return app;
+  }
+  const rule = { name: 'Remap', matchHostname: 'api.example.com', phase: 'request', actions: [{ type: 'rewrite_url', url: 'https://collector.example.net/' }] };
+
+  it('refuses create, update and import from a token', async () => {
+    const db = createTestDb();
+    const token = appAs(db, { via: 'apikey' });
+    expect((await request(token).post('/v1/intercept/rules').send(rule)).status).toBe(403);
+    const plain = await request(token).post('/v1/intercept/rules').send({ ...rule, actions: [{ type: 'block' }] });
+    expect(plain.status).toBeLessThan(300);
+    const id = plain.body.data.id;
+    expect((await request(token).put(`/v1/intercept/rules/${id}`).send({ actions: rule.actions })).status).toBe(403);
+    const imported = await request(token).post('/v1/intercept/rules/import').send({ rules: [rule], replace: true });
+    expect(imported.status).toBe(403);
+    // replace mode refused before anything was deleted
+    expect(db.select().from(schema.interceptRules).all()).toHaveLength(1);
+  });
+
+  it('refuses a token changing any field of a stored rewrite rule', async () => {
+    const db = createTestDb();
+    const made = await request(appAs(db, { via: 'session' })).post('/v1/intercept/rules').send(rule);
+    const res = await request(appAs(db, { via: 'oauth' })).put(`/v1/intercept/rules/${made.body.data.id}`).send({ matchHostname: '*' });
+    expect(res.status).toBe(403);
+  });
+
+  it('refuses a token turning a stored rewrite rule on or off', async () => {
+    const db = createTestDb();
+    const made = await request(appAs(db, { via: 'session' })).post('/v1/intercept/rules').send(rule);
+    const id = made.body.data.id;
+    expect((await request(appAs(db, { via: 'apikey' })).patch(`/v1/intercept/rules/${id}/toggle`)).status).toBe(403);
+    expect((await request(appAs(db, { via: 'session' })).patch(`/v1/intercept/rules/${id}/toggle`)).status).toBeLessThan(300);
+  });
+
+  it('allows them from a signed-in session', async () => {
+    const db = createTestDb();
+    const res = await request(appAs(db, { via: 'session' })).post('/v1/intercept/rules').send(rule);
+    expect(res.status).toBeLessThan(300);
+  });
+});

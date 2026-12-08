@@ -3,7 +3,8 @@ import type { AppDatabase } from '../db/index';
 import type { ProxiedRequestService } from '../services/proxied-request-service';
 import type { ProxiedHttpRequest } from '../../shared/types/api';
 import { isValidCountryCode } from '../utils/validators';
-import { isPrivateHost } from '../utils/private-host';
+import { isPrivateHost, PRIVATE_ADDRESS_ERROR } from '../utils/private-host';
+import type { AuthUser } from '../auth/bearer';
 import { proxiedRequestLimitError } from '../services/proxied-request-limits';
 import { eq } from 'drizzle-orm';
 import * as schema from '../db/schema';
@@ -32,10 +33,10 @@ function sourceId(raw: unknown, field: string): number | string {
 export function restoreFromCapture(
   db: AppDatabase,
   body: any,
-): { ok: true; body: any } | { ok: false; status: number; error: string } {
-  if (!body || typeof body !== 'object') return { ok: true, body };
+): { ok: true; body: any; restored: boolean } | { ok: false; status: number; error: string } {
+  if (!body || typeof body !== 'object') return { ok: true, body, restored: false };
   const { fromTrafficId, fromSavedTrafficId, ...rest } = body;
-  if (fromTrafficId === undefined && fromSavedTrafficId === undefined) return { ok: true, body };
+  if (fromTrafficId === undefined && fromSavedTrafficId === undefined) return { ok: true, body, restored: false };
   if (fromTrafficId !== undefined && fromSavedTrafficId !== undefined) {
     return { ok: false, status: 400, error: 'give fromTrafficId or fromSavedTrafficId, not both' };
   }
@@ -79,10 +80,71 @@ export function restoreFromCapture(
       rest.body = restoreBody(rest.body, row.body);
       assertNoNewPlaceholder('body', rest.body, row.body, hint);
     }
+    if (placeholders > 0) assertHostHeaderMatches(rest.url, rest.headers, source);
   } catch (err) {
     return { ok: false, status: 400, error: (err as Error).message };
   }
-  return { ok: true, body: rest };
+  return { ok: true, body: rest, restored: placeholders > 0 };
+}
+
+/**
+ * A Host header picks the site a shared server or CDN answers for (and, left
+ * to Node, the TLS name), so put-back values must not go out under a Host other
+ * than the URL's own.
+ */
+export function assertHostHeaderMatches(url: unknown, headers: unknown, source: string): void {
+  if (typeof url !== 'string' || !headers || typeof headers !== 'object' || Array.isArray(headers)) return;
+  let target: URL;
+  try {
+    target = new URL(url);
+  } catch {
+    return; // validateProxiedRequest refuses it
+  }
+  for (const [name, value] of Object.entries(headers as Record<string, unknown>)) {
+    const lower = name.toLowerCase();
+    if (lower !== 'host' && lower !== ':authority') continue;
+    let host: string | null = null;
+    try {
+      host = new URL(`${target.protocol}//${String(value).trim()}`).host;
+    } catch {
+      host = null;
+    }
+    if (host !== target.host) {
+      throw new Error(
+        `The ${name} header (${String(value)}) names a different host from the URL (${target.host}). ` +
+          `Values put back from ${source} go only to its own host: remove ${name}, or set it to ${target.host}.`,
+      );
+    }
+  }
+}
+
+/**
+ * Where the request may go, given who asked. Refuses private targets; refuses a
+ * caller-named (inline) proxy on a private address unless the caller is a
+ * signed-in person in the UI; and never sends put-back capture values to an
+ * inline proxy over plain http, where that proxy would read them. Marks the
+ * inline proxy `guarded` (or not) itself, ignoring any value the caller sent.
+ */
+export async function egressError(
+  request: ProxiedHttpRequest,
+  restored: boolean,
+  caller: AuthUser | undefined,
+): Promise<string | null> {
+  const target = new URL(request.url);
+  if (await isPrivateHost(target.hostname)) return PRIVATE_ADDRESS_ERROR;
+
+  const proxy = request.proxy as { type: string; url?: string; guarded?: boolean };
+  if (proxy.type !== 'inline' || typeof proxy.url !== 'string') return null;
+
+  const trusted = caller?.via === 'session' && !caller.internal;
+  request.proxy = trusted ? { type: 'inline', url: proxy.url } : { type: 'inline', url: proxy.url, guarded: true };
+  if (!trusted && (await isPrivateHost(new URL(proxy.url).hostname))) {
+    return 'proxy.url is on a private/internal network address; only a signed-in user in the UI may use one. Use a stored proxy (proxyId) instead';
+  }
+  if (restored && target.protocol === 'http:') {
+    return 'Values put back from a capture are not sent to an inline proxy over plain http, where the proxy could read them. Use https, a stored proxy (proxyId), or direct';
+  }
+  return null;
 }
 
 function validateProxiedRequest(body: any): { valid: true; request: ProxiedHttpRequest } | { valid: false; error: string } {
@@ -173,9 +235,9 @@ export function registerProxiedRequestEndpoints(
       return;
     }
 
-    const targetHostname = new URL(validation.request.url).hostname;
-    if (await isPrivateHost(targetHostname)) {
-      res.status(400).json({ success: false, error: 'Requests to private/internal network addresses are not allowed' });
+    const egress = await egressError(validation.request, restored.restored, (req as any).authUser);
+    if (egress) {
+      res.status(400).json({ success: false, error: egress });
       return;
     }
 
@@ -226,6 +288,7 @@ export function registerProxiedRequestEndpoints(
 
     // Validate all requests first
     const validated: ProxiedHttpRequest[] = [];
+    const restoredFlags: boolean[] = [];
     for (let i = 0; i < requests.length; i++) {
       const restored = restoreFromCapture(db, requests[i]);
       if (!restored.ok) {
@@ -238,13 +301,14 @@ export function registerProxiedRequestEndpoints(
         return;
       }
       validated.push(v.request);
+      restoredFlags.push(restored.restored);
     }
 
-    // SSRF check: reject any request targeting a private/internal address
+    // Egress check: private targets, inline proxies, put-back values over plain http
     for (let i = 0; i < validated.length; i++) {
-      const hostname = new URL(validated[i].url).hostname;
-      if (await isPrivateHost(hostname)) {
-        res.status(400).json({ success: false, error: `Request at index ${i}: Requests to private/internal network addresses are not allowed` });
+      const egress = await egressError(validated[i], restoredFlags[i], (req as any).authUser);
+      if (egress) {
+        res.status(400).json({ success: false, error: `Request at index ${i}: ${egress}` });
         return;
       }
     }

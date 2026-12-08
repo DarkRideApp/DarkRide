@@ -95,7 +95,8 @@ describe('send_proxied_request', () => {
 
   it('masks Set-Cookie values and proxy credentials in the response, keeping cookie names', async () => {
     const out = await runRouteTool(tool('send_proxied_request'), { url: TARGET, proxy: { type: 'inline', url: 'http://user:hunter2@proxy.example.com:8080' } }, MANAGE) as any;
-    expect(svc.calls[0].req.proxy).toEqual({ type: 'inline', url: 'http://user:hunter2@proxy.example.com:8080' });
+    // An MCP caller's inline proxy is marked guarded by the route: its address must be public.
+    expect(svc.calls[0].req.proxy).toEqual({ type: 'inline', url: 'http://user:hunter2@proxy.example.com:8080', guarded: true });
     expect(out.status).toBe(200);
     expect(out.body).toBe('{"ok":true}');
     expect(out.headers['x-request-id']).toBe('r-1');

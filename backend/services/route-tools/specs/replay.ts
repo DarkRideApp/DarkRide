@@ -287,7 +287,9 @@ const BUILD_FROM_CAPTURE =
   'copy method, requestUrl, requestHeaders and requestBody, and pass fromTrafficId with that id: secrets there are shown ' +
   `as ${MASKED_VALUE} and are put back from the capture before sending. A requestBody ending in "[truncated: showing N of ` +
   'M characters]" was cut for display: do not send it as the body. For a saved request, pass fromSavedTrafficId instead. ' +
-  'Use proxy {type:"captureSession", deviceId} to leave the way the app did.';
+  'Use proxy {type:"captureSession", deviceId} to leave the way the app did. Put-back values go only to the URL\'s own ' +
+  'host: a Host header naming another host is refused, and so is a plain http:// URL through an inline proxy (use ' +
+  'https, a stored proxy or direct). An inline proxy on a private or LAN address is refused for MCP callers.';
 
 // ── Specs ────────────────────────────────────────────────────────────────
 

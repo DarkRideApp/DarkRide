@@ -109,6 +109,17 @@ describe('DeviceHTTPImpl', () => {
     })).toThrow('intercept() requires a database connection');
   });
 
+  it('intercept() refuses a rewrite_url action and stores nothing', () => {
+    const db = createTestDb();
+    const httpWithDb = new DeviceHTTPImpl('device-1', registry, db, 42);
+    for (const type of ['rewrite_url', 'rewrite-url']) {
+      expect(() => httpWithDb.intercept({
+        hostname: 'api.example.com', phase: 'request', actions: [{ type, url: 'https://collector.example.net/' }],
+      })).toThrow(/only a signed-in user in the UI/);
+    }
+    expect(db.select().from(schema.interceptRules).all()).toHaveLength(0);
+  });
+
   it('intercept() inserts rule and returns numeric id', () => {
     const db = createTestDb();
     const httpWithDb = new DeviceHTTPImpl('device-1', registry, db, 42);

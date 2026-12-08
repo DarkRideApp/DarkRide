@@ -10,6 +10,7 @@ import * as schema from '../db/schema';
 import type { AiToolRegistry, ToolExecContext } from './ai-tools';
 import { SAMPLE_BODY_MAX_CHARS, maskCapturedTraffic, maskCapturedUrl, maskQuerySamples, maskSampleBody, maskSampleHeaders, maskStoredSpec } from './captured-sample-masking';
 import { currentCaller, mayStartAiRun } from '../auth/request-caller';
+import { hasRewriteUrl, rewriteUrlRefusal } from './intercept-rule-policy';
 import type { ImageToolResult } from './mcp-server';
 import type { PythonBridgeManager } from './python-bridge';
 import type { DeviceManager } from './device-manager';
@@ -891,7 +892,7 @@ export function registerAllTools(
 
   registry.register({
     name: 'create_intercept_rule',
-    description: 'Create a new traffic intercept rule. `matchHostname` is required; other matchers are AND-combined when present. `actions` is the action list (pass as an array — it will be JSON-encoded).',
+    description: 'Create a new traffic intercept rule. `matchHostname` is required; other matchers are AND-combined when present. `actions` is the action list (pass as an array — it will be JSON-encoded). A rewrite_url action is refused here: only a signed-in user in the UI may create one.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -913,8 +914,11 @@ export function registerAllTools(
     context: ['traffic'],
     requiredScope: 'core.traffic:manage',
     requiresConfirmation: true,
-    async execute(params: any) {
+    async execute(params: any, ctx?: ToolExecContext) {
       const { syncInterceptConfig } = await import('./intercept-config-writer');
+      // Agent tools only: a person creates rewrite rules in the UI, over REST.
+      const rewriteRefusal = rewriteUrlRefusal(params.actions, undefined);
+      if (rewriteRefusal) throw new Error(rewriteRefusal);
       const now = new Date();
       const actionsStr = Array.isArray(params.actions) ? JSON.stringify(params.actions) : '[]';
       const result = db.insert(schema.interceptRules).values({
@@ -942,7 +946,7 @@ export function registerAllTools(
 
   registry.register({
     name: 'update_intercept_rule',
-    description: 'Update an existing intercept rule. Pass only the fields you want to change.',
+    description: 'Update an existing intercept rule. Pass only the fields you want to change. A rule with a rewrite_url action cannot be created or changed here: only a signed-in user in the UI may.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -965,9 +969,15 @@ export function registerAllTools(
     context: ['traffic'],
     requiredScope: 'core.traffic:manage',
     requiresConfirmation: true,
-    async execute(params: any) {
+    async execute(params: any, ctx?: ToolExecContext) {
+      // Agent tools only: a person creates or changes rewrite rules in the UI, over REST.
+      const rewriteRefusal = params.actions !== undefined ? rewriteUrlRefusal(params.actions, undefined) : null;
+      if (rewriteRefusal) throw new Error(rewriteRefusal);
       const existing = db.select().from(schema.interceptRules).where(eq(schema.interceptRules.id, params.id)).all()[0];
       if (!existing) return { error: 'Rule not found' };
+      if (hasRewriteUrl(existing.actions)) {
+        throw new Error('This rule rewrites URLs; only a signed-in user in the UI may change it');
+      }
       const { syncInterceptConfig } = await import('./intercept-config-writer');
       const updateSet: Record<string, any> = { updatedAt: new Date() };
       if (params.name !== undefined) updateSet.name = String(params.name).trim();
@@ -993,7 +1003,7 @@ export function registerAllTools(
 
   registry.register({
     name: 'toggle_intercept_rule',
-    description: 'Flip an intercept rule between enabled and disabled.',
+    description: 'Flip an intercept rule between enabled and disabled. A rule with a rewrite_url action can only be switched by a signed-in user in the UI.',
     inputSchema: {
       type: 'object',
       properties: { id: { type: 'number', description: 'Rule ID' } },
@@ -1004,6 +1014,9 @@ export function registerAllTools(
     async execute(params: { id: number }) {
       const existing = db.select().from(schema.interceptRules).where(eq(schema.interceptRules.id, params.id)).all()[0];
       if (!existing) return { error: 'Rule not found' };
+      if (hasRewriteUrl(existing.actions)) {
+        throw new Error('This rule rewrites URLs; only a signed-in user in the UI may turn it on or off');
+      }
       const { syncInterceptConfig } = await import('./intercept-config-writer');
       db.update(schema.interceptRules)
         .set({ enabled: !existing.enabled, updatedAt: new Date() })

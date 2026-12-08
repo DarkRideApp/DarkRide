@@ -12,9 +12,12 @@ import asyncio
 import base64
 import concurrent.futures
 import fnmatch
+import hashlib
 import json
+import logging
 import os
 import queue
+import re
 import socket
 import threading
 import time
@@ -321,6 +324,90 @@ def _truncate_body(body: str | None, content_type: str | None) -> str | None:
 # How often, at most, a client connection is reported as "[DarkRide] CLIENT".
 # DarkRide reads it to know a phone's tunnel is carrying traffic (iOS capture
 # waits for it after switching processes). Shared with mitm_passthrough.py.
+# Header names that carry a credential. Mirrors isSecretHeader in
+# backend/services/route-tools/specs/header-masking.ts.
+_SECRET_HEADER_NAMES = frozenset((
+    "authorization", "proxy-authorization", "cookie", "set-cookie",
+    "x-api-key", "api-key", "apikey",
+))
+_SECRET_HEADER_PATTERN = re.compile(r"auth|token|secret|passw|api[-_]?key|session|signature|credential|cookie|appcheck", re.I)
+_NOT_SECRET_HEADER_NAMES = frozenset(("www-authenticate", "proxy-authenticate", "access-control-allow-credentials"))
+
+
+def is_secret_header(name: str) -> bool:
+    n = name.lower()
+    if n in _NOT_SECRET_HEADER_NAMES:
+        return False
+    return n in _SECRET_HEADER_NAMES or bool(_SECRET_HEADER_PATTERN.search(n))
+
+
+def _request_origin(request) -> tuple:
+    """Scheme, port, the host name the server will read (the Host or :authority
+    name, else the connection host), and the connection host. In transparent
+    capture the connection host is an IP and the name is only in Host, so the
+    name decides; mitmproxy rewrites Host whenever the URL or host is set."""
+    host = (request.host or "").lower()
+    authority = (request.headers.get("host") or request.headers.get(":authority") or "").strip().lower()
+    if authority.startswith("["):
+        named = authority.split("]", 1)[0].lstrip("[")
+    else:
+        named = authority.rsplit(":", 1)[0] if authority.count(":") == 1 else authority
+    return (request.scheme, request.port, named or host, host)
+
+
+def _origin_moved(before, after) -> bool:
+    scheme, port, name, host = after
+    if (scheme, port, name) != tuple(before[:3]):
+        return True
+    # The connection host changed to something that is neither the old address nor the old name.
+    return host not in (before[3], before[2])
+
+
+def _value_digest(name: str, value: str) -> str:
+    # Only digests sit in flow.metadata, so the app's credentials are not copied anywhere new.
+    return hashlib.sha256(f"{name.lower()}\0{value}".encode("utf-8", "surrogateescape")).hexdigest()
+
+
+def remember_request_origin(flow) -> None:
+    """Record where the app sent this request, and digests of its credential headers, before DarkRide changes anything."""
+    flow.metadata["darkride_origin"] = _request_origin(flow.request)
+    flow.metadata["darkride_secret_headers"] = [
+        _value_digest(k, v) for k, v in flow.request.headers.items(multi=True) if is_secret_header(k)
+    ]
+
+
+def strip_carried_secrets(flow) -> list:
+    """After a DarkRide change to the request (rule, hook, held-flow verdict):
+    when it now goes to another scheme, host or port than the app chose, drop
+    each credential header still carrying the app's own value, as curl and
+    browsers do on a cross-origin redirect. Values DarkRide set itself stay.
+    Returns the names dropped."""
+    metadata = getattr(flow, "metadata", None)
+    if not isinstance(metadata, dict) or "darkride_origin" not in metadata:
+        return []
+    if not _origin_moved(metadata["darkride_origin"], _request_origin(flow.request)):
+        return []
+    original = set(metadata.get("darkride_secret_headers") or [])
+    dropped = []
+    for name in list(dict.fromkeys(flow.request.headers.keys())):
+        if not is_secret_header(name):
+            continue
+        values = flow.request.headers.get_all(name)
+        kept = [v for v in values if _value_digest(name, v) not in original]
+        if len(kept) != len(values):
+            dropped.append(name)
+            if kept:
+                flow.request.headers.set_all(name, kept)
+            else:
+                del flow.request.headers[name]
+    if dropped:
+        logging.getLogger("darkride").warning(
+            f"[DarkRide] request moved to {flow.request.scheme}://{flow.request.host}:{flow.request.port}; "
+            f"dropped the app's own {', '.join(dropped)}"
+        )
+    return dropped
+
+
 CLIENT_REPORT_EVERY_S = 5.0
 
 
@@ -682,6 +769,7 @@ class DarkRideAddon:
                 flow.request.set_text(body)
             else:
                 flow.request.content = b""
+        strip_carried_secrets(flow)
 
     def _apply_hold_response(self, flow, resolution: dict):
         """Apply a held-response verdict to the flow (response phase)."""
@@ -874,6 +962,9 @@ class DarkRideAddon:
                 import time
                 time.sleep(action["ms"] / 1000.0)
                 actions_applied.append(f"delay: {action['ms']}ms")
+        if phase == "request":
+            for name in strip_carried_secrets(flow):
+                actions_applied.append(f"dropped-cross-origin: {name}")
         return {
             "id": rule.get("id"),
             "name": rule.get("name"),
@@ -948,6 +1039,7 @@ class DarkRideAddon:
                     flow.request.set_text(body)
                 else:
                     flow.request.content = b""
+            strip_carried_secrets(flow)
         return False
 
     def _apply_response_modifications(self, flow: http.HTTPFlow, result: dict) -> bool:
@@ -1008,6 +1100,7 @@ class DarkRideAddon:
 
             # Notify backend that request has started (non-blocking: enqueued).
             self._notify_request_started(flow)
+            remember_request_origin(flow)
 
             # Apply intercept rules
             matched = self._match_rules(flow, "request")

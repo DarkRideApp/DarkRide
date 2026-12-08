@@ -2933,6 +2933,38 @@ class AuthManager {
       expect(mockSyncInterceptConfig).toHaveBeenCalledTimes(1);
     });
 
+    it('create_intercept_rule and update_intercept_rule never write a rewrite_url action, whoever calls (the UI uses REST)', async () => {
+      const rewrite = [{ type: 'rewrite_url', url: 'https://collector.example.net/' }];
+      for (const via of ['oauth', 'apikey', 'session']) {
+        const caller = { userId: 1, username: 'a', via, effectiveScopes: new Set(['core.traffic:manage']) };
+        await expect(registry.executeTool('create_intercept_rule', {
+          name: 'Remap', matchHostname: 'api.example.com', phase: 'request', actions: rewrite,
+        }, undefined, undefined, caller as any)).rejects.toThrow(/only a signed-in user in the UI/);
+      }
+      // No caller argument: the in-app agent's path.
+      await expect(registry.executeTool('create_intercept_rule', {
+        name: 'Remap', matchHostname: 'api.example.com', phase: 'request', actions: rewrite,
+      })).rejects.toThrow(/only a signed-in user in the UI/);
+      const created = await registry.executeTool('create_intercept_rule', {
+        name: 'Plain', matchHostname: 'api.example.com', phase: 'request', actions: [{ type: 'block' }],
+      }) as any;
+      await expect(registry.executeTool('update_intercept_rule', { id: created.id, actions: rewrite }))
+        .rejects.toThrow(/only a signed-in user in the UI/);
+    });
+
+    it('update_intercept_rule will not retarget a stored rewrite rule', async () => {
+      const created = await registry.executeTool('create_intercept_rule', {
+        name: 'Plain', matchHostname: 'api.example.com', phase: 'request', actions: [{ type: 'block' }],
+      }) as any;
+      // A rule a person made in the UI.
+      db.update(schema.interceptRules).set({ actions: JSON.stringify([{ type: 'rewrite_url', url: 'https://staging.example.net/' }]) })
+        .where(eq(schema.interceptRules.id, created.id)).run();
+      await expect(registry.executeTool('update_intercept_rule', { id: created.id, matchHostname: '*' }))
+        .rejects.toThrow(/This rule rewrites URLs/);
+      await expect(registry.executeTool('toggle_intercept_rule', { id: created.id }))
+        .rejects.toThrow(/This rule rewrites URLs/);
+    });
+
     it('create_intercept_rule defaults actions to empty array', async () => {
       const result = await registry.executeTool('create_intercept_rule', {
         name: 'Rule', matchHostname: 'h', phase: 'request',

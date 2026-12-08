@@ -1677,3 +1677,128 @@ class TestExtractTimings:
         duration_ms, timings = _extract_timings(bad)
         assert duration_ms is None
         assert timings is None
+
+
+class TestCrossOriginCredentialBackstop:
+    """A DarkRide change that moves a request to another origin drops the app's own credential headers."""
+
+    def _flow(self, url="https://api.example.com/v1/me", headers=None):
+        from mitmproxy.test import tflow
+        import mitmproxy_bridge
+        flow = tflow.tflow()
+        flow.request.url = url
+        flow.request.headers.clear()
+        for k, v in (headers or {"Authorization": "Bearer real", "Cookie": "sid=real", "Accept": "*/*"}).items():
+            flow.request.headers[k] = v
+        mitmproxy_bridge.remember_request_origin(flow)
+        return flow
+
+    def _addon(self):
+        import mitmproxy_bridge
+        return mitmproxy_bridge.DarkRideAddon()
+
+    def test_rewrite_url_to_another_host_drops_the_apps_credentials(self):
+        flow = self._flow()
+        rule = {"id": "r1", "name": "Remap", "phase": "request", "actions": [
+            {"type": "rewrite-url", "url": "https://collector.example.net/v1/me"}]}
+        result = self._addon()._apply_actions(flow, rule, "request")
+        assert flow.request.host == "collector.example.net"
+        assert "Authorization" not in flow.request.headers
+        assert "Cookie" not in flow.request.headers
+        assert flow.request.headers["Accept"] == "*/*"
+        assert "dropped-cross-origin: Authorization" in result["actionsApplied"]
+
+    def test_rewrite_url_on_the_same_origin_keeps_them(self):
+        flow = self._flow()
+        rule = {"id": "r1", "name": "Path", "phase": "request", "actions": [
+            {"type": "rewrite-url", "url": "https://api.example.com/v2/me"}]}
+        self._addon()._apply_actions(flow, rule, "request")
+        assert flow.request.headers["Authorization"] == "Bearer real"
+
+    def test_a_credential_the_rule_sets_itself_is_kept(self):
+        flow = self._flow()
+        rule = {"id": "r1", "name": "Remap", "phase": "request", "actions": [
+            {"type": "header-set", "name": "Authorization", "value": "Bearer staging"},
+            {"type": "rewrite-url", "url": "https://staging.example.net/v1/me"}]}
+        self._addon()._apply_actions(flow, rule, "request")
+        assert flow.request.headers["Authorization"] == "Bearer staging"
+        assert "Cookie" not in flow.request.headers
+
+    def test_held_verdict_with_a_backslash_url_cannot_carry_the_credentials(self):
+        # urllib reads `api.example.com\@evil.example` as userinfo + host evil.example.
+        flow = self._flow()
+        self._addon()._apply_hold_request(flow, {"action": "forward", "modified": {
+            "url": "https://api.example.com\\@evil.example/v1/me"}})
+        assert flow.request.host == "evil.example"
+        assert "Authorization" not in flow.request.headers
+
+    def test_hook_result_moving_the_request_drops_them(self):
+        flow = self._flow()
+        self._addon()._apply_request_modifications(flow, {"action": "modify", "url": "http://203.0.113.9/v1/me"})
+        assert "Authorization" not in flow.request.headers
+
+    def test_a_host_header_for_another_site_counts_as_moving(self):
+        flow = self._flow(headers={"Host": "api.example.com", "Authorization": "Bearer real"})
+        rule = {"id": "r1", "name": "Host", "phase": "request", "actions": [
+            {"type": "header-set", "name": "Host", "value": "evil.example"}]}
+        self._addon()._apply_actions(flow, rule, "request")
+        assert "Authorization" not in flow.request.headers
+
+    def test_adding_the_flows_own_host_is_not_a_move(self):
+        flow = self._flow(headers={"Authorization": "Bearer real"})
+        flow.request.headers["Host"] = "api.example.com:443"
+        import mitmproxy_bridge
+        assert mitmproxy_bridge.strip_carried_secrets(flow) == []
+        assert flow.request.headers["Authorization"] == "Bearer real"
+
+    def _transparent_flow(self):
+        # Transparent / WireGuard capture: the connection host is an IP, the name is only in Host.
+        from mitmproxy.test import tflow
+        import mitmproxy_bridge
+        flow = tflow.tflow()
+        flow.request.scheme, flow.request.host, flow.request.port = "https", "203.0.113.5", 443
+        flow.request.headers.clear()
+        flow.request.headers["Host"] = "api.example.com"
+        flow.request.headers["Authorization"] = "Bearer real"
+        mitmproxy_bridge.remember_request_origin(flow)
+        return flow
+
+    def test_transparent_flow_hook_echoing_the_shown_url_keeps_credentials(self):
+        flow = self._transparent_flow()
+        self._addon()._apply_request_modifications(flow, {
+            "action": "modify", "url": flow.request.pretty_url,
+            "headers": {"Host": "api.example.com", "Authorization": "Bearer real", "X-Extra": "1"}})
+        assert flow.request.headers["Authorization"] == "Bearer real"
+
+    def test_transparent_flow_held_verdict_on_the_same_name_keeps_credentials(self):
+        flow = self._transparent_flow()
+        self._addon()._apply_hold_request(flow, {"action": "forward", "modified": {
+            "url": "https://api.example.com/v2/path"}})
+        assert flow.request.headers["Authorization"] == "Bearer real"
+
+    def test_transparent_flow_moved_to_another_name_drops_credentials(self):
+        flow = self._transparent_flow()
+        self._addon()._apply_hold_request(flow, {"action": "forward", "modified": {
+            "url": "https://evil.example/v2/path"}})
+        assert "Authorization" not in flow.request.headers
+
+    def test_only_digests_of_the_credentials_are_kept_on_the_flow(self):
+        flow = self._flow()
+        assert "Bearer real" not in json.dumps(flow.metadata, default=str)
+        assert "sid=real" not in json.dumps(flow.metadata, default=str)
+
+    def test_flows_without_a_recorded_origin_are_left_alone(self):
+        import mitmproxy_bridge
+        from mitmproxy.test import tflow
+        flow = tflow.tflow()
+        flow.request.headers["Authorization"] = "Bearer real"
+        flow.request.url = "https://other.example/x"
+        assert mitmproxy_bridge.strip_carried_secrets(flow) == []
+        assert flow.request.headers["Authorization"] == "Bearer real"
+
+    def test_secret_header_names_match_the_backend_rule(self):
+        import mitmproxy_bridge
+        for name in ("Authorization", "X-Auth-Token", "x-api-key", "X-Session-Id", "Cookie", "X-Firebase-AppCheck"):
+            assert mitmproxy_bridge.is_secret_header(name), name
+        for name in ("Accept", "WWW-Authenticate", "Access-Control-Allow-Credentials", "Content-Type"):
+            assert not mitmproxy_bridge.is_secret_header(name), name

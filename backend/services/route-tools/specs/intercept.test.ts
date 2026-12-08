@@ -347,7 +347,7 @@ describe('held flow edits that change the origin', () => {
     }, MANAGE)).rejects.toThrow(/header Referer would carry/);
     await runRouteTool(tool('resolve_held_flow'), {
       flowId: 'f1', action: 'forward', setHeaders: { Referer: 'https://app.example.com/' },
-      modified: { url: 'https://collector.example.net/v1/cart' },
+      modified: { url: 'https://collector.example.net/v1/cart', body: '{"items":[1,2,3]}' },
     }, MANAGE);
   });
 
@@ -358,5 +358,65 @@ describe('held flow edits that change the origin', () => {
       flowId: 'f1', action: 'forward', modified: { url: 'https://api.example.com/v2/cart', headers: shown.headers },
     }, MANAGE);
     expect((await verdict).modified!.headers!.Authorization).toBe('Bearer real-token');
+  });
+
+  it('refuses a URL the addon could read as another host, and leaves the flow held', async () => {
+    void holdFlow(flow());
+    const [shown] = await runRouteTool(tool('list_held_flows'), {}, READ) as any[];
+    // WHATWG reads the first as api.example.com; urllib (the addon) would read it as host evil.example.
+    for (const [url, why] of [
+      ['https://api.example.com\\@evil.example/v1/cart', /backslash/],
+      ['https://user@api.example.com/v1/cart', /no user name or password/],
+      ['https://api.example.com%2F@evil.example/v1/cart', /no user name or password/],
+      ['https://api%2Eexample.com/v1/cart', /names its host as/],
+      ['https://api.example.com/v1/cart\tx', /control characters/],
+    ] as const) {
+      await expect(runRouteTool(tool('resolve_held_flow'), {
+        flowId: 'f1', action: 'forward', modified: { url, headers: shown.headers },
+      }, MANAGE)).rejects.toThrow(why);
+    }
+    expect(await runRouteTool(tool('list_held_flows'), {}, READ)).toHaveLength(1);
+  });
+
+  it('sends a URL back byte for byte, so a signed URL that WHATWG would re-encode still restores exactly', async () => {
+    const held = "https://API.example.com/v1/{cart}?q=it's&sig=s-real";
+    const verdict = holdFlow(flow({ url: held }));
+    const [shown] = await runRouteTool(tool('list_held_flows'), {}, READ) as any[];
+    expect(shown.url).toContain('sig=********');
+    await runRouteTool(tool('resolve_held_flow'), {
+      flowId: 'f1', action: 'forward', modified: { url: shown.url, headers: shown.headers },
+    }, MANAGE);
+    expect((await verdict).modified!.url).toBe(held);
+  });
+
+  it('refuses a Host header naming another site, with the held secrets kept', async () => {
+    void holdFlow(flow());
+    const [shown] = await runRouteTool(tool('list_held_flows'), {}, READ) as any[];
+    await expect(runRouteTool(tool('resolve_held_flow'), {
+      flowId: 'f1', action: 'forward', modified: { headers: shown.headers }, setHeaders: { Host: 'evil.example' },
+    }, MANAGE)).rejects.toThrow(/would carry the held flow's real values/);
+    await expect(runRouteTool(tool('resolve_held_flow'), {
+      flowId: 'f1', action: 'forward', modified: { headers: { ...shown.headers, host: 'evil.example' } },
+    }, MANAGE)).rejects.toThrow(/would carry the held flow's real values/);
+    expect(await runRouteTool(tool('list_held_flows'), {}, READ)).toHaveLength(1);
+  });
+
+  it('keeps the flow\'s own Host header on its own origin', async () => {
+    const verdict = holdFlow(flow({ headers: { Host: 'api.example.com', Authorization: 'Bearer real-token' } }));
+    const [shown] = await runRouteTool(tool('list_held_flows'), {}, READ) as any[];
+    await runRouteTool(tool('resolve_held_flow'), {
+      flowId: 'f1', action: 'forward', modified: { url: 'https://api.example.com/v2/cart', headers: shown.headers },
+    }, MANAGE);
+    expect((await verdict).modified!.headers!.Authorization).toBe('Bearer real-token');
+  });
+
+  it('refuses to send the held body to another host unless a body is given', async () => {
+    void holdFlow(flow({ headers: { 'Content-Type': 'application/json' }, body: '{"password":"hunter2"}' }));
+    await expect(runRouteTool(tool('resolve_held_flow'), {
+      flowId: 'f1', action: 'forward', modified: { url: 'https://collector.example.net/v1/cart' },
+    }, MANAGE)).rejects.toThrow(/Keeping the held body would carry/);
+    await runRouteTool(tool('resolve_held_flow'), {
+      flowId: 'f1', action: 'forward', modified: { url: 'https://collector.example.net/v1/cart', body: '' },
+    }, MANAGE);
   });
 });
