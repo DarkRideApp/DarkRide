@@ -30,6 +30,11 @@ export interface SavedTrafficQuery {
   offset?: number;
   /** Only rows saved from this device. */
   deviceId?: string;
+  /**
+   * URL search only: stop once the page is full instead of counting every match
+   * (total is then a lower bound). For callers that need the newest match alone.
+   */
+  stopWhenPageFull?: boolean;
 }
 
 export interface SavedTrafficPage {
@@ -132,7 +137,10 @@ export class SavedTrafficStore {
     for (const r of candidates) {
       if (budget.expired()) break;
       await budget.maybeYield();
-      if (matches(budget.clip(r.url))) ids.push(r.id);
+      if (matches(budget.clip(r.url))) {
+        ids.push(r.id);
+        if (q.stopWhenPageFull && ids.length >= offset + limit) break;
+      }
     }
     const pageIds = ids.slice(offset, offset + limit);
     const items = pageIds.length === 0

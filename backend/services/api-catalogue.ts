@@ -41,6 +41,22 @@ export function compilePattern(pattern: string, patternType: string): CallerRege
   return compileCallerRegex(`^${escapeRegexLiteral(pattern)}$`, { maxLength: Infinity, maxWidth: Infinity });
 }
 
+/**
+ * A stored pattern with whether it is in use. One that no longer compiles (saved
+ * before a limit tightened) is skipped when grouping: `active: false` and the
+ * reason, so the catalogue can show it and it can be re-added in a form that works.
+ */
+export function withPatternStatus<T extends { pattern: string; patternType: string }>(
+  p: T,
+): T & { active: boolean; inactiveReason?: string } {
+  try {
+    compilePattern(p.pattern, p.patternType);
+    return { ...p, active: true };
+  } catch (err) {
+    return { ...p, active: false, inactiveReason: err instanceof Error ? err.message : String(err) };
+  }
+}
+
 export function refreshPatternCache(db: AppDatabase): void {
   const rows = db.select({
     id: apiEndpointGroupPatterns.id,
@@ -521,7 +537,7 @@ export function listGroups(db: AppDatabase) {
 
   return groupsWithCounts.map(g => ({
     ...g,
-    patterns: patternMap.get(g.id) || [],
+    patterns: (patternMap.get(g.id) || []).map(withPatternStatus),
   }));
 }
 

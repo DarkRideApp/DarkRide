@@ -9,7 +9,7 @@ import { createLoggers } from '../logs';
 import type { TrafficEntryMessage, TrafficRequestStartedMessage, WebSocketFrameMessage, WebSocketConnectionClosedMessage } from '../../shared/types/websocket';
 import type { TrafficHookRegistry } from '../services/traffic-hook-registry';
 import { compileUrlFilter, deriveTrafficColumns } from '../../shared/lib/traffic-classify';
-import { deepFilterConditions, parseDeepFilters, pathExactCondition } from './traffic-filters';
+import { deepFilterConditions, parseDeepFilters } from './traffic-filters';
 import { SearchBudget, searchLimits } from '../services/search-budget';
 import { cachedCallerRegex, callerRegexProblem, compileCallerRegex, CallerRegexError, type CallerRegex } from '../services/caller-regex';
 
@@ -153,6 +153,15 @@ function stripBinaryFields(row: any): any {
 }
 
 // ---- API Registration ----
+
+/**
+ * The path the Traffic tree groups a request under: the URL parser's pathname
+ * (percent-encoded, dot segments resolved, no query or fragment), or the raw
+ * URL when it does not parse. pathExact on the list compares against the same.
+ */
+export function treePathOf(requestUrl: string): string {
+  try { return new URL(requestUrl).pathname || '/'; } catch { return requestUrl; }
+}
 
 export function registerTrafficEndpoints(db: AppDatabase, hookRegistry?: TrafficHookRegistry): void {
   // High-frequency channels — only deliver to clients that explicitly
@@ -355,7 +364,8 @@ export function registerTrafficEndpoints(db: AppDatabase, hookRegistry?: Traffic
     const sortBy = req.query.sortBy as string | undefined;
     const sortDir = (req.query.sortDir as string | undefined) === 'asc' ? 'asc' : 'desc';
     const search = req.query.search as string | undefined;
-    // Literal host and path from the Traffic tree: plain SQL, never a regex scan.
+    // Literal host and path from the Traffic tree. The host is plain SQL; the path is compared
+    // in the light JavaScript pass below, as the same normalised pathname the tree shows.
     const hostExact = typeof req.query.hostExact === 'string' && req.query.hostExact ? req.query.hostExact : undefined;
     const pathExact = typeof req.query.pathExact === 'string' && req.query.pathExact ? req.query.pathExact : undefined;
 
@@ -370,9 +380,6 @@ export function registerTrafficEndpoints(db: AppDatabase, hookRegistry?: Traffic
       conditions.push(hostExact === '(unknown)'
         ? sql`(${capturedTraffic.hostname} IS NULL OR ${capturedTraffic.hostname} = '')`
         : eq(capturedTraffic.hostname, hostExact));
-    }
-    if (pathExact) {
-      conditions.push(pathExactCondition(pathExact));
     }
 
     if (deviceId) {
@@ -441,7 +448,7 @@ export function registerTrafficEndpoints(db: AppDatabase, hookRegistry?: Traffic
     if (pathFilterRegex === false) return;
 
     // When no JS-only filters are needed, use SQL-level sorting & pagination
-    const needsJsFilter = (!!hostname && !hostnameInSql) || !!pathFilter || !!urlMatcher;
+    const needsJsFilter = (!!hostname && !hostnameInSql) || !!pathFilter || !!urlMatcher || !!pathExact;
 
     if (!needsJsFilter) {
       const countQuery = db.select({ count: sql<number>`count(*)` }).from(capturedTraffic);
@@ -500,6 +507,7 @@ export function registerTrafficEndpoints(db: AppDatabase, hookRegistry?: Traffic
     for (const r of rows) {
       if (budget.expired()) break;
       await budget.maybeYield();
+      if (pathExact && treePathOf(r.requestUrl) !== pathExact) continue;
       if (urlMatcher && !urlMatcher(budget.clip(r.requestUrl ?? ''))) continue;
       if (hostnameFilterRegex && !hostnameFilterRegex.test(budget.clip(hostOf(r)))) continue;
       if (pathFilterRegex) {
@@ -603,8 +611,7 @@ export function registerTrafficEndpoints(db: AppDatabase, hookRegistry?: Traffic
     const consider = truncated ? rows.slice(0, PATH_ROW_CAP) : rows;
     const byPath = new Map<string, { path: string; count: number; latestId: number }>();
     for (const r of consider) {
-      let path: string;
-      try { path = new URL(r.requestUrl).pathname || '/'; } catch { path = r.requestUrl; }
+      const path = treePathOf(r.requestUrl);
       const existing = byPath.get(path);
       if (existing) {
         existing.count++;
@@ -777,15 +784,17 @@ export function registerTrafficEndpoints(db: AppDatabase, hookRegistry?: Traffic
     }
 
     if (!match) {
-      const truncated = budget.truncatedReason !== null;
-      // Still a 404 (nothing found), but say the search stopped early, so a match may exist.
-      res.status(404).json({
-        success: false,
-        error: truncated
-          ? `No match found before the search stopped after ${searchLimits.timeBudgetMs} ms. Use a simpler URL pattern.`
-          : 'No matching traffic found',
-        ...budget.report(),
-      });
+      if (budget.truncatedReason !== null) {
+        // Out of time before any match: one may still exist, so not a 404.
+        res.json({
+          success: true,
+          data: null,
+          ...budget.report(),
+          truncatedReason: `No match found before the search stopped after ${searchLimits.timeBudgetMs} ms; one may exist. Use a simpler URL pattern.`,
+        });
+        return;
+      }
+      res.status(404).json({ success: false, error: 'No matching traffic found', ...budget.report() });
       return;
     }
 

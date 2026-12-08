@@ -39,6 +39,9 @@ interface GroupPattern {
   pattern: string;
   patternType: string;
   createdAt: string | null;
+  /** false when the stored pattern no longer compiles and is skipped when grouping. */
+  active?: boolean;
+  inactiveReason?: string;
 }
 
 interface EndpointGroup {
@@ -666,6 +669,15 @@ export function ApiCatalogue() {
                                 <div key={p.id} style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
                                   <span className="badge badge-sm">{p.patternType}</span>
                                   <code style={{ fontSize: 13 }}>{p.pattern}</code>
+                                  {p.active === false && (
+                                    <span
+                                      className="badge badge-sm badge-warning"
+                                      data-testid={`pattern-inactive-${p.id}`}
+                                      title={p.inactiveReason}
+                                    >
+                                      Inactive: {p.inactiveReason}
+                                    </span>
+                                  )}
                                   <button
                                     className="btn btn-sm btn-danger"
                                     onClick={() => setDeletePatternConfirm({ groupId: g.id, patternId: p.id, pattern: p.pattern })}

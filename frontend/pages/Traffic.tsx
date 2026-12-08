@@ -41,6 +41,8 @@ function SavedTrafficTab() {
   // The route returns the newest page only (default 200); total counts every match.
   const [total, setTotal] = useState(0);
   const [loading, setLoading] = useState(true);
+  // The server stopped a costly URL search early: the list holds the newest matches found so far.
+  const [partial, setPartial] = useState(false);
   const [expandedId, setExpandedId] = useState<number | null>(null);
   const [search, setSearch] = useState('');
   const [deleteConfirmId, setDeleteConfirmId] = useState<number | null>(null);
@@ -53,9 +55,11 @@ function SavedTrafficTab() {
       const data: SavedTrafficItem[] = res.body?.data || [];
       setItems(data);
       setTotal(typeof res.body?.total === 'number' ? res.body.total : data.length);
+      setPartial(res.body?.truncated === true);
     } catch {
       setItems([]);
       setTotal(0);
+      setPartial(false);
     } finally {
       setLoading(false);
     }
@@ -111,7 +115,7 @@ function SavedTrafficTab() {
         />
         {total > items.length && (
           <span style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
-            Showing the newest {items.length} of {total}
+            Showing the newest {items.length} of {partial ? `at least ${total}` : total}
           </span>
         )}
         {items.length > 0 && (
@@ -123,6 +127,11 @@ function SavedTrafficTab() {
           </button>
         )}
       </div>
+      {partial && (
+        <div className="traffic-partial-notice" role="status" data-testid="saved-partial-notice" style={{ padding: '6px 0 12px' }}>
+          Partial results: the URL search stopped early, so this shows the newest matches found, and more may exist. Use a simpler pattern to see them all.
+        </div>
+      )}
 
       {items.length === 0 ? (
         <div className="empty-state">

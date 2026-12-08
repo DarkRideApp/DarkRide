@@ -14,6 +14,9 @@
 
 import type { HeldFlow, InterceptArmedConfig, InterceptMatchRule } from '../../shared/types/websocket';
 import { cachedGlob } from './caller-regex';
+import { createLoggers } from '../logs';
+
+const { log } = createLoggers('intercept-hold');
 
 /** Most hold rules one armed config may carry (checked by POST /v1/intercept/armed). */
 export const MAX_HOLD_RULES = 50;
@@ -193,7 +196,9 @@ function ruleMatches(rule: InterceptMatchRule, hostname: string, pathname: strin
 
 /** Does a simple glob (`*` wildcard) match the whole value? Runs on RE2, so matching is linear time. */
 function globMatches(glob: string, value: string): boolean {
-  return cachedGlob(glob)?.test(value) ?? false;
+  // POST /v1/intercept/armed refuses a bad glob, so this only fires for state that
+  // predates a tightened limit; it is logged once, and the rule never matches.
+  return cachedGlob(glob, (g, reason) => log(`Hold rule glob ${JSON.stringify(g)} is inactive: ${reason}`))?.test(value) ?? false;
 }
 
 /**

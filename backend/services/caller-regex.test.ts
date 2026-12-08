@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import { spawnSync } from 'child_process';
 import fs from 'fs';
 import path from 'path';
@@ -10,6 +10,7 @@ import {
   estimatePattern,
   dropCaptureGroups,
   globWidth,
+  globProblem,
   translateUnicodeEscapes,
   cachedGlob,
   CallerRegexError,
@@ -172,7 +173,8 @@ describe('compileGlob', () => {
 const ADVERSARIAL_INPUTS: string[] = (() => {
   const n = 4000;
   const out: string[] = [];
-  for (const c of ['a', 'A', '1', 'x', 'é', '/', '.', ' ']) {
+  // U+212A (Kelvin) and U+017F (long s) fold to k and s.
+  for (const c of ['a', 'A', '1', 'x', 'é', '/', '.', ' ', 'k', '\u212A', 's', '\u017F']) {
     out.push(c.repeat(n), c.repeat(n - 1) + '!', (c.repeat(39) + '!').repeat(n / 40), (c.repeat(199) + '!').repeat(n / 200));
   }
   out.push('ab1!'.repeat(n / 4), 'https://api.example.com/v1/users/123?x=1'.padEnd(n, 'a'));
@@ -216,6 +218,15 @@ describe('cost per input character', () => {
     '(?i)' + 'a'.repeat(990) + '$',
     '(?:a|b)' + 'a'.repeat(990) + '$',
     '(?:(?:(?:a+)+)+)+$',
+    // An empty alternation branch makes a group optional, like X?.
+    '(|.){112}$',
+    '(|.|){111}$',
+    '(?:|.){112}$',
+    '(|.)'.repeat(111) + '$',
+    '(?i)' + '(|k)'.repeat(111) + '$',
+    // A case-folded letter matches 2 or 3 characters (k, K, U+212A).
+    '(?i)' + 'k'.repeat(100) + '$',
+    '(?i)' + 's'.repeat(100) + '$',
   ])('refuses the costly pattern %s', (pattern) => {
     expect(() => compileCallerRegex(pattern)).toThrow(CallerRegexError);
   });
@@ -239,7 +250,11 @@ describe('cost per input character', () => {
     '(?P<identifier>\\d){100}$',
     'a*'.repeat(25) + '$',
     '.*'.repeat(25) + '$',
-    '(?i)' + 'a'.repeat(110) + '$',
+    '(?i)' + 'a'.repeat(56) + '$',
+    '(?i)' + 'k'.repeat(56) + '$',
+    '(?i)' + 's'.repeat(56) + '$',
+    'a'.repeat(110) + '$',
+    '(|.){50}$',
     '(?:\\d{2,3}){20}$',
     '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}',
     '(?i)https?://[a-z0-9.-]+/v[0-9]+/(users|orders)/[^/?#]+(\\?.*)?$',
@@ -257,6 +272,17 @@ describe('cost per input character', () => {
   ])('accepts the glob %s and runs it fast on adversarial input', (glob) => {
     const g = compileGlob(glob);
     expect(worstMicrosPerChar(g.test)).toBeLessThan(LOOSE_MICROS_PER_CHAR);
+  });
+
+  it('cachedGlob reports a refused glob once, and it never matches', () => {
+    const onRefused = vi.fn();
+    const bad = '*q'.repeat(30) + '-once';
+    expect(cachedGlob(bad, onRefused)).toBeNull();
+    expect(cachedGlob(bad, onRefused)).toBeNull();
+    expect(onRefused).toHaveBeenCalledTimes(1);
+    expect(onRefused.mock.calls[0][1]).toMatch(/Glob is too costly/);
+    expect(globProblem(bad)).toMatch(/Glob is too costly/);
+    expect(globProblem('*.example.com')).toBeNull();
   });
 
   it('collapses a run of * in a glob, as fnmatch does', () => {
@@ -294,6 +320,33 @@ describe('estimatePattern', () => {
     const re = compileCallerRegex('^(?P<identifier>\\d){20}$');
     expect(re.test('1'.repeat(20))).toBe(true);
     expect(re.test('1'.repeat(19))).toBe(false);
+  });
+
+  it('counts a group with an empty or zero-width branch like X?', () => {
+    expect(estimatePattern('(|.)').width).toBe(2);
+    expect(estimatePattern('(.|)').width).toBe(2);
+    expect(estimatePattern('(?:a|^)').width).toBe(2);
+    expect(estimatePattern('(|.){112}').width).toBe(224);
+    expect(estimatePattern('|.').width).toBe(2);
+    expect(estimatePattern('(a|b)').width).toBe(2);
+    expect(estimatePattern('(ab|c)').width).toBe(3);
+  });
+
+  it('counts \\pL, without braces, as one atom', () => {
+    expect(estimatePattern('\\pL')).toEqual({ size: 1, width: 1 });
+    expect(estimatePattern('\\pL')).toEqual(estimatePattern('\\p{L}'));
+    expect(estimatePattern('\\PN{50}').width).toBe(50);
+  });
+
+  it('counts a cased letter as 2 when matched case-insensitively, and follows the flag scope', () => {
+    expect(estimatePattern('ab').width).toBe(2);
+    expect(estimatePattern('ab', true).width).toBe(4);
+    expect(estimatePattern('(?i)ab').width).toBe(4);
+    expect(estimatePattern('(?i)12').width).toBe(2);
+    expect(estimatePattern('(?i:a)b').width).toBe(3);
+    expect(estimatePattern('(?i)a(?-i)b').width).toBe(3);
+    expect(estimatePattern('(?i)\\Qab\\E').width).toBe(4);
+    expect(() => compileCallerRegex('k'.repeat(100), { ignoreCase: true })).toThrow(/too costly/);
   });
 
   it('multiplies the width of nested repeats, counting * and + as a bounded factor', () => {

@@ -184,6 +184,21 @@ describe('caller regexes on traffic and catalogue routes run on RE2', () => {
       const row = db.select().from(schema.apiEndpoints).all().find(r => r.hostname === 'good.example.com');
       expect(row?.groupId).toBe(id);
     });
+
+    it('lists a stored pattern that no longer compiles as inactive, with the reason', async () => {
+      const id = await addGroup();
+      // Saved before the width limit: refused now, so skipped when grouping.
+      db.insert(apiEndpointGroupPatterns).values({ groupId: id, pattern: '.{0,1000}', patternType: 'regex', createdAt: new Date() }).run();
+      db.insert(apiEndpointGroupPatterns).values({ groupId: id, pattern: 'good.example.com', patternType: 'exact', createdAt: new Date() }).run();
+      const list = await request(app).get(`/v1/api-catalogue/groups/${id}/patterns`);
+      const byPattern = Object.fromEntries((list.body.data as any[]).map((p) => [p.pattern, p]));
+      expect(byPattern['.{0,1000}'].active).toBe(false);
+      expect(byPattern['.{0,1000}'].inactiveReason).toMatch(/too costly to match/);
+      expect(byPattern['good.example.com'].active).toBe(true);
+      const groups = await request(app).get('/v1/api-catalogue/groups');
+      const g = (groups.body.data as any[]).find((x) => x.id === id);
+      expect(g.patterns.find((p: any) => p.pattern === '.{0,1000}').active).toBe(false);
+    });
   });
 
   describe('traffic filter rules', () => {
@@ -332,7 +347,7 @@ describe('caller regexes on traffic and catalogue routes run on RE2', () => {
         seedTraffic(db, 'https://api.example.com');
       });
 
-      it('match the host and the exact path, as the tree counts them, in SQL with a LIMIT', async () => {
+      it('match the host and the exact path, as the tree counts them, without reading bodies for the table', async () => {
         let res: any;
         const statements = await preparedSql(db, async () => {
           res = await request(app).get('/v1/traffic/list').query({ hostExact: 'api.example.com', pathExact: '/c++/one', limit: 50 });
@@ -346,12 +361,38 @@ describe('caller regexes on traffic and catalogue routes run on RE2', () => {
         expect(res.body.data.total).toBe(3);
         const reads = statements.filter((q) => q.startsWith('select') && q.includes('from "captured_traffic"') && !q.includes('count('));
         expect(reads.length).toBeGreaterThan(0);
-        for (const q of reads) expect(q).toMatch(/\blimit\b/);
+        for (const q of reads) {
+          if (!/\blimit\b/.test(q)) expect(q).not.toMatch(/"response_body"|"request_body"/);
+          // The host narrows the scan in SQL.
+          expect(q).toMatch(/"hostname" = \?|"id" in/);
+        }
       });
 
       it('give "/" for a URL with nothing after the host', async () => {
         const res = await request(app).get('/v1/traffic/list').query({ hostExact: 'api.example.com', pathExact: '/' });
         expect(res.body.data.items.map((r: any) => r.requestUrl)).toEqual(['https://api.example.com']);
+      });
+
+      it('use the pathname the tree shows: encoded, dot segments resolved, no query or fragment', async () => {
+        for (const u of ['https://h.example/a b', 'https://h.example/ä', 'https://h.example/a#frag', 'https://h.example/x/../b', 'https://h.example?next=/a']) {
+          seedTraffic(db, u);
+        }
+        const cases: Array<[string, string[]]> = [
+          ['/a%20b', ['https://h.example/a b']],
+          ['/%C3%A4', ['https://h.example/ä']],
+          ['/a', ['https://h.example/a#frag']],
+          ['/b', ['https://h.example/x/../b']],
+          ['/', ['https://h.example?next=/a']],
+        ];
+        for (const [p, urls] of cases) {
+          const res = await request(app).get('/v1/traffic/list').query({ hostExact: 'h.example', pathExact: p });
+          expect(res.body.data.items.map((r: any) => r.requestUrl), p).toEqual(urls);
+        }
+        const tree = await request(app).get('/v1/traffic/tree').query({ hostname: 'h.example' });
+        for (const p of tree.body.data.paths as Array<{ path: string; count: number }>) {
+          const res = await request(app).get('/v1/traffic/list').query({ hostExact: 'h.example', pathExact: p.path });
+          expect(res.body.data.total, p.path).toBe(p.count);
+        }
       });
 
       it('agree with the tree for every path it lists', async () => {
@@ -417,9 +458,11 @@ describe('caller regexes on traffic and catalogue routes run on RE2', () => {
           t = await timed(() => request(app).get('/v1/traffic/search').query({ url: SLOW }));
         } finally { clearInterval(timer); }
         expect(t.ms).toBeLessThan(1000);
-        expect(t.result.status).toBe(404);
+        // Not a 404: a match may exist past where it stopped.
+        expect(t.result.status).toBe(200);
+        expect(t.result.body.data).toBeNull();
         expect(t.result.body.truncated).toBe(true);
-        expect(t.result.body.error).toMatch(/stopped after 100 ms/);
+        expect(t.result.body.truncatedReason).toMatch(/stopped after 100 ms/);
         expect(stall).toBeLessThan(100);
       }, TIMEOUT);
 
@@ -427,6 +470,8 @@ describe('caller regexes on traffic and catalogue routes run on RE2', () => {
         seedTraffic(db, `https://api.example.com/${'a'.repeat(5000)}END`);
         const res = await request(app).get('/v1/traffic/search').query({ url: 'END$' });
         expect(res.status).toBe(404);
+        expect(res.body.truncated).toBe(false);
+        expect(res.body.clippedInputs).toBe(1);
       });
     });
 

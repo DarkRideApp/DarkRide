@@ -18,7 +18,8 @@ const mockEndpoints = {
 
 const mockGroups = [
   { id: 1, name: 'Auth', description: 'Auth endpoints', createdAt: Date.now(), endpointCount: 1, patterns: [
-    { id: 1, groupId: 1, pattern: '*.auth.com', patternType: 'wildcard', createdAt: null },
+    { id: 1, groupId: 1, pattern: '*.auth.com', patternType: 'wildcard', createdAt: null, active: true },
+    { id: 2, groupId: 1, pattern: '.{0,1000}', patternType: 'regex', createdAt: null, active: false, inactiveReason: 'Regex pattern is too costly to match' },
   ] },
 ];
 
@@ -153,6 +154,15 @@ describe('ApiCatalogue', () => {
     await waitFor(() => {
       expect(screen.getByTestId('group-link-1')).toBeInTheDocument();
     });
+  });
+
+  it('marks a stored pattern that no longer compiles as inactive, with the reason', async () => {
+    renderPage();
+    await waitFor(() => expect(screen.getByTestId('manage-groups-btn')).toBeInTheDocument());
+    fireEvent.click(screen.getByTestId('manage-groups-btn'));
+    fireEvent.click(await screen.findByRole('button', { name: 'Patterns' }));
+    expect(await screen.findByTestId('pattern-inactive-2')).toHaveTextContent(/Inactive: Regex pattern is too costly/);
+    expect(screen.queryByTestId('pattern-inactive-1')).toBeNull();
   });
 
   it('clicking group Filter button in manage view switches to ungrouped view with group filter', async () => {

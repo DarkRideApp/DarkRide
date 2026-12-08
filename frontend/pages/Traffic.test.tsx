@@ -493,7 +493,7 @@ describe('Traffic page — live rows respect filters', () => {
 
 // The saved-traffic route returns the newest page only; the tab must say when there are more.
 describe('Traffic page — Saved tab total', () => {
-  function savedWs(itemCount: number, total: number): MockWs {
+  function savedWs(itemCount: number, total: number, extra: Record<string, unknown> = {}): MockWs {
     const ws = createMockWs();
     const saved = Array.from({ length: itemCount }, (_, i) => ({
       id: i + 1, url: `https://api.example.com/s/${i}`, method: 'GET', requestHeaders: null, requestBody: null,
@@ -502,7 +502,7 @@ describe('Traffic page — Saved tab total', () => {
     const base = ws.sendRestApi.getMockImplementation()!;
     ws.sendRestApi.mockImplementation((method: string, path: string) =>
       method === 'GET' && path.startsWith('/v1/traffic/saved')
-        ? Promise.resolve({ type: 'restapi', id: '2', status: 200, body: { success: true, data: saved, total } })
+        ? Promise.resolve({ type: 'restapi', id: '2', status: 200, body: { success: true, data: saved, total, ...extra } })
         : base(method, path),
     );
     return ws;
@@ -523,10 +523,26 @@ describe('Traffic page — Saved tab total', () => {
     expect(await screen.findByText('Showing the newest 3 of 250')).toBeTruthy();
   });
 
+  it('shows the partial-results note when the server stopped the URL search early', async () => {
+    renderSaved(savedWs(3, 3, { truncated: true, truncatedReason: 'x', totalIsLowerBound: true }));
+    expect(await screen.findByTestId('saved-partial-notice')).toHaveTextContent(/Partial results.*more may exist/);
+  });
+
+  it('shows the note even when the early stop found nothing yet', async () => {
+    renderSaved(savedWs(0, 0, { truncated: true, truncatedReason: 'x', totalIsLowerBound: true }));
+    expect(await screen.findByTestId('saved-partial-notice')).toBeInTheDocument();
+  });
+
+  it('says "at least" when a cut list is also partial', async () => {
+    renderSaved(savedWs(3, 250, { truncated: true, totalIsLowerBound: true }));
+    expect(await screen.findByText('Showing the newest 3 of at least 250')).toBeTruthy();
+  });
+
   it('says nothing extra when every entry is shown', async () => {
     const ws = savedWs(3, 3);
     renderSaved(ws);
     await waitFor(() => expect(ws.sendRestApi).toHaveBeenCalledWith('GET', '/v1/traffic/saved'));
     expect(screen.queryByText(/Showing the newest/)).toBeNull();
+    expect(screen.queryByTestId('saved-partial-notice')).toBeNull();
   });
 });

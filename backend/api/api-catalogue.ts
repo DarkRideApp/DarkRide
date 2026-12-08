@@ -15,6 +15,7 @@ import {
   assignHostnameToGroup,
   listHostnames,
   listGroupPatterns,
+  withPatternStatus,
   addGroupPattern,
   removeGroupPattern,
   applyGroupPatterns,
@@ -248,7 +249,7 @@ export function registerApiCatalogueEndpoints(db: AppDatabase): void {
       res.status(400).json({ success: false, error: 'Invalid group id' });
       return;
     }
-    const patterns = listGroupPatterns(db, id);
+    const patterns = listGroupPatterns(db, id).map(withPatternStatus);
     res.json({ success: true, data: patterns });
   }, { requires: ['core.traffic:read'] });
 

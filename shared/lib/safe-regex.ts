@@ -142,6 +142,15 @@ export function dropCaptureGroups(pattern: string): string {
 
 /** Width units a `*` or `+` multiplies what it repeats by. */
 const UNBOUNDED_REPEAT_WEIGHT = 4;
+/** Width units a cased letter costs when matched case-insensitively. */
+const CASE_FOLDED_LITERAL_WEIGHT = 2;
+/** Whether the flags text of `(?flags)` or `(?flags:` leaves case-insensitive matching on. */
+function caseFlag(flags: string, current: boolean): boolean {
+  const [on, off = ''] = flags.replace(/[:)]$/, '').split('-');
+  if (off.includes('i')) return false;
+  if (on.includes('i')) return true;
+  return current;
+}
 /** Width units an optional position (`?`, or the optional part of `{n,m}`) costs. */
 const OPTIONAL_REPEAT_WEIGHT = 2;
 
@@ -149,7 +158,8 @@ const OPTIONAL_REPEAT_WEIGHT = 2;
  * Most match "width" a pattern may have. RE2 keeps one thread per live match
  * position and advances every thread on every input character, so width bounds
  * the cost per character. One character-matching atom (a literal, `.`, a class,
- * `\d`) is one unit; a counted repeat multiplies it (`\d{50}` is 50), an
+ * `\d`) is one unit, a cased letter matched case-insensitively two (`(?i)s`
+ * also matches U+017F); a counted repeat multiplies it (`\d{50}` is 50), an
  * optional position costs 2 (`.{0,50}` is 100), and `*` or `+` multiplies by 4
  * (`(?:a*){600}` is 2400). Measured on re2js, a width of 112 costs at most about
  * 5 µs per character, worst case, on a 4000-character input.
@@ -170,10 +180,23 @@ const ASSERTION_ESCAPES = new Set(['b', 'B', 'A', 'z', 'Z']);
  * bombs are refused before the slow compile. Group syntax (`?:`, `?P<name>`,
  * `?<name>`, flag groups) is not counted as atoms.
  */
-export function estimatePattern(pattern: string): PatternEstimate {
-  interface Frame { size: number; width: number; lastSize: number; lastWidth: number }
-  const newFrame = (): Frame => ({ size: 0, width: 0, lastSize: 0, lastWidth: 0 });
-  const stack: Frame[] = [newFrame()];
+export function estimatePattern(pattern: string, ignoreCase = false): PatternEstimate {
+  interface Frame {
+    size: number; width: number; lastSize: number; lastWidth: number;
+    /** Width when the current `|` branch began; whether the group has `|`; whether a branch matched nothing. */
+    branchStart: number; alternation: boolean; emptyBranch: boolean;
+    /** Case-insensitive here: a cased letter matches 2 or 3 characters (k, K, U+212A) and costs 2. */
+    ci: boolean;
+  }
+  const newFrame = (ci: boolean): Frame => ({ size: 0, width: 0, lastSize: 0, lastWidth: 0, branchStart: 0, alternation: false, emptyBranch: false, ci });
+  const literalWidth = (c: string): number => (top().ci && c.toLowerCase() !== c.toUpperCase() ? CASE_FOLDED_LITERAL_WEIGHT : 1);
+  // A group with a branch that matches no character (`(|.)`, `(a|^)`) can skip
+  // its other branches, so it counts like `X?`.
+  const groupWidth = (f: Frame): number => {
+    if (f.width - f.branchStart === 0) f.emptyBranch = true;
+    return f.alternation && f.emptyBranch ? Math.max(f.width, 1) * OPTIONAL_REPEAT_WEIGHT : f.width;
+  };
+  const stack: Frame[] = [newFrame(ignoreCase)];
   const top = () => stack[stack.length - 1];
   let quantified = false; // the previous token was a quantifier (so a following ? is lazy)
   const atom = (size: number, width: number) => {
@@ -196,18 +219,22 @@ export function estimatePattern(pattern: string): PatternEstimate {
       const next = pattern[i + 1];
       if (next === 'Q') {
         const end = pattern.indexOf('\\E', i + 2);
-        const lit = end === -1 ? pattern.length - (i + 2) : end - (i + 2);
+        const text = pattern.slice(i + 2, end === -1 ? pattern.length : end);
         i = end === -1 ? pattern.length : end + 2;
-        if (lit > 0) {
+        if (text.length > 0) {
           // A following repeat applies to the last character only, as in RE2.
-          top().size += lit - 1; top().width += lit - 1;
-          atom(1, 1);
+          let w = 0;
+          for (const c of text.slice(0, -1)) w += literalWidth(c);
+          top().size += text.length - 1; top().width += w;
+          atom(1, literalWidth(text.slice(-1)));
         }
         continue;
       }
       if ((next === 'p' || next === 'P' || next === 'x') && pattern[i + 2] === '{') {
         const close = pattern.indexOf('}', i + 3);
         i = close === -1 ? pattern.length : close + 1;
+      } else if (next === 'p' || next === 'P') {
+        i += 3; // \pL: a one-letter class name, one atom
       } else {
         i += 2;
       }
@@ -238,24 +265,29 @@ export function estimatePattern(pattern: string): PatternEstimate {
         if (named) {
           i += 2 + named[0].length;
         } else if (flags && flags[1] === ')') {
-          // (?i) and the like: a flag change, not a group or an atom.
+          // (?i) and the like: a flag change for the rest of this group, not an atom.
+          top().ci = caseFlag(flags[0], top().ci);
           i += 2 + flags[0].length;
           continue;
         } else if (flags) {
-          i += 2 + flags[0].length; // (?:  or (?i:
+          // (?:  or (?i:
+          i += 2 + flags[0].length;
+          stack.push(newFrame(caseFlag(flags[0], top().ci)));
+          quantified = false;
+          continue;
         } else {
           i += 2;
         }
       } else {
         i++;
       }
-      stack.push(newFrame());
+      stack.push(newFrame(top().ci));
       quantified = false;
       continue;
     }
     if (ch === ')') {
-      const inner = stack.length > 1 ? stack.pop()! : newFrame();
-      atom(Math.max(inner.size, 1), inner.width);
+      const inner = stack.length > 1 ? stack.pop()! : newFrame(top().ci);
+      atom(Math.max(inner.size, 1), groupWidth(inner));
       i++;
       continue;
     }
@@ -282,16 +314,25 @@ export function estimatePattern(pattern: string): PatternEstimate {
       i++;
       continue;
     }
-    if (ch === '|' ) { quantified = false; i++; continue; }
+    if (ch === '|') {
+      const f = top();
+      if (f.width - f.branchStart === 0) f.emptyBranch = true;
+      f.alternation = true;
+      f.branchStart = f.width;
+      f.lastSize = 0; f.lastWidth = 0;
+      quantified = false;
+      i++;
+      continue;
+    }
     if (ch === '^' || ch === '$') { atom(1, 0); i++; continue; }
-    atom(1, 1);
+    atom(1, literalWidth(ch));
     i++;
   }
   while (stack.length > 1) {
     const inner = stack.pop()!;
-    atom(Math.max(inner.size, 1), inner.width);
+    atom(Math.max(inner.size, 1), groupWidth(inner));
   }
-  return { size: stack[0].size, width: stack[0].width };
+  return { size: stack[0].size, width: groupWidth(stack[0]) };
 }
 
 /** Lower-bound estimate of the compiled program size (see estimatePattern). */
@@ -329,7 +370,7 @@ export function compileCallerRegex(pattern: string, opts: CallerRegexOptions = {
     );
   }
   const translated = translateUnicodeEscapes(pattern);
-  const estimate = estimatePattern(translated);
+  const estimate = estimatePattern(translated, !!opts.ignoreCase);
   if (estimate.size > MAX_CALLER_REGEX_PROGRAM_SIZE) throw tooBig(estimate.size);
   if (estimate.width > (opts.maxWidth ?? MAX_CALLER_REGEX_WIDTH)) throw tooWide(estimate.width);
 
@@ -460,17 +501,30 @@ const globCache = new Map<string, CallerRegex | null>();
 /**
  * compileGlob with a cache, for matching. A glob that does not compile never
  * matches: configuration routes validate globs with compileGlob first, so this
- * only happens for state set before that check.
+ * only happens for state set before that check (or before a limit tightened).
+ * `onRefused` is called once per such glob, when it is first compiled, so the
+ * caller can log why the rule is inactive.
  */
-export function cachedGlob(glob: string): CallerRegex | null {
+export function cachedGlob(glob: string, onRefused?: (glob: string, reason: string) => void): CallerRegex | null {
   if (globCache.has(glob)) return globCache.get(glob)!;
   let compiled: CallerRegex | null;
   try {
     compiled = compileGlob(glob);
-  } catch {
+  } catch (err) {
     compiled = null;
+    onRefused?.(glob, err instanceof Error ? err.message : String(err));
   }
   if (globCache.size >= CACHE_LIMIT) globCache.clear();
   globCache.set(glob, compiled);
   return compiled;
+}
+
+/** Why a glob cannot be used (it never matches), or null when it compiles. */
+export function globProblem(glob: string): string | null {
+  try {
+    compileGlob(glob);
+    return null;
+  } catch (err) {
+    return err instanceof Error ? err.message : String(err);
+  }
 }

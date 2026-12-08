@@ -118,15 +118,3 @@ export function deepFilterConditions(f: DeepTrafficFilters): SQL[] {
   return conditions;
 }
 
-/**
- * SQL for "the request's path is exactly `path`", the same pathname the
- * /v1/traffic/tree navigator groups by. The path starts at the first `/` after
- * `scheme://host`, and a query string after it is ignored. A URL with nothing
- * after the host has the path `/`.
- */
-export function pathExactCondition(path: string): SQL {
-  const rest = sql`substr(${t.requestUrl}, instr(${t.requestUrl}, '://') + 3)`;
-  const pathAndQuery = sql`(CASE WHEN instr(${rest}, '/') = 0 THEN '/' ELSE substr(${rest}, instr(${rest}, '/')) END)`;
-  const withQuery = `${path}?`;
-  return sql`(${pathAndQuery} = ${path} OR substr(${pathAndQuery}, 1, length(${withQuery})) = ${withQuery})`;
-}

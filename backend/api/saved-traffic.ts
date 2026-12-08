@@ -50,7 +50,8 @@ export function registerSavedTrafficEndpoints(store: SavedTrafficStore, db: AppD
     const q = pageQuery(req.query);
     const page = urlPattern ? await store.searchPage(urlPattern, q) : store.listPage(q);
     const { items, ...meta } = page;
-    if (urlPattern && page.total === 0) {
+    // A search that ran out of time found nothing yet, which is not "no match": 200, flagged.
+    if (urlPattern && page.total === 0 && !page.truncated) {
       res.status(404).json({ success: false, error: 'No matching saved traffic', ...meta });
       return;
     }
@@ -67,14 +68,26 @@ export function registerSavedTrafficEndpoints(store: SavedTrafficStore, db: AppD
       return;
     }
 
-    const page = await store.searchPage(urlPattern, { limit: 1, deviceId: stringParam(req.query.deviceId) });
+    const page = await store.searchPage(urlPattern, {
+      limit: 1,
+      deviceId: stringParam(req.query.deviceId),
+      stopWhenPageFull: true,
+    });
+    const flags = {
+      ...(page.truncated ? { truncated: true, truncatedReason: page.truncatedReason } : {}),
+      ...(page.clippedInputs ? { clippedInputs: page.clippedInputs } : {}),
+    };
     if (page.items.length === 0) {
-      const { items: _none, ...meta } = page;
-      res.status(404).json({ success: false, error: 'No matching saved traffic', ...meta });
+      if (page.truncated) {
+        // Out of time before any match: one may still exist, so not a 404.
+        res.json({ success: true, data: null, ...flags });
+        return;
+      }
+      res.status(404).json({ success: false, error: 'No matching saved traffic', ...flags });
       return;
     }
 
-    res.json({ success: true, data: page.items[0] });
+    res.json({ success: true, data: page.items[0], ...flags });
   }, { requires: ['core.traffic:read'] });
 
   // DELETE /v1/traffic/saved/:id — delete a saved traffic entry
