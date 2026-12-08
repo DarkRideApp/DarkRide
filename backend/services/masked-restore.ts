@@ -1,6 +1,6 @@
 import { MASKED_VALUE } from './secret-masking';
 import { URL_HEADER_NAMES, maskHeaderValue } from './route-tools/specs/header-masking';
-import { maskCapturedUrl, maskSampleBody } from './captured-sample-masking';
+import { maskCapturedUrl, maskPathSegment, maskSampleBody, maskStringValue } from './captured-sample-masking';
 
 /**
  * Putting real values back into a request an agent built from masked output.
@@ -181,24 +181,35 @@ export function restoreUrl(sent: string, original: string): string {
   const oSegs = o.pathname.split('/');
   if (sSegs.length === oSegs.length && countPlaceholders(s.pathname) > 0) {
     s.pathname = sSegs
-      .map((seg, i) => (countPlaceholders(seg) > 0 && oSegs[i].replace(JWT_RUN, MASKED_VALUE) === decode(seg) ? oSegs[i] : seg))
+      .map((seg, i) => {
+        if (countPlaceholders(seg) === 0) return seg;
+        const shown = maskPathSegment(oSegs[i]);
+        return shown === seg || decode(shown) === decode(seg) || oSegs[i].replace(JWT_RUN, MASKED_VALUE) === decode(seg) ? oSegs[i] : seg;
+      })
       .join('/');
   }
 
-  if (countPlaceholders(s.search) > 0) {
-    const origPairs = queryPairs(o.search);
-    const seen = new Map<string, number>();
-    const pairs = queryPairs(s.search).map((p) => {
-      if (p.value === null) return p.raw;
-      const n = seen.get(p.name) ?? 0;
-      seen.set(p.name, n + 1);
-      if (!isPlaceholder(p.value) && decode(p.value) !== MASKED_VALUE) return p.raw;
-      const match = origPairs.filter((q) => q.name === p.name && q.value !== null)[n];
-      return match ? `${p.raw.slice(0, p.raw.indexOf('='))}=${match.value}` : p.raw;
-    });
-    s.search = `?${pairs.join('&')}`;
-  }
+  if (countPlaceholders(s.search) > 0) s.search = restorePairs(s.search, o.search);
+  if (countPlaceholders(s.hash) > 0) s.hash = restorePairs(s.hash, o.hash);
   return s.toString();
+}
+
+/**
+ * A query string (`?a=1&b=2`) or fragment (`#a=1`) with each placeholder value
+ * put back from the original's pair of the same name and occurrence.
+ */
+function restorePairs(sent: string, original: string): string {
+  const origPairs = queryPairs(original);
+  const seen = new Map<string, number>();
+  const pairs = queryPairs(sent).map((p) => {
+    if (p.value === null) return p.raw;
+    const n = seen.get(p.name) ?? 0;
+    seen.set(p.name, n + 1);
+    if (!isPlaceholder(p.value) && decode(p.value) !== MASKED_VALUE) return p.raw;
+    const match = origPairs.filter((q) => q.name === p.name && q.value !== null)[n];
+    return match ? `${p.raw.slice(0, p.raw.indexOf('='))}=${match.value}` : p.raw;
+  });
+  return `${sent[0]}${pairs.join('&')}`;
 }
 
 // ── bodies ───────────────────────────────────────────────────────────────
@@ -208,8 +219,12 @@ interface JsonScan {
   spans: Map<string, [number, number]>;
   /** Length of every array, keyed by its path. */
   arrays: Map<string, number>;
-  /** Every string value equal to the placeholder, in text order, with the paths of the arrays above it. */
-  placeholders: Array<{ key: string; arrayKeys: string[]; start: number; end: number }>;
+  /**
+   * Every string value that is or holds the placeholder, in text order, with
+   * the paths of the arrays above it. `whole` is false for a longer string
+   * with a placeholder inside (a masked URL or nested JSON, say).
+   */
+  placeholders: Array<{ key: string; arrayKeys: string[]; start: number; end: number; whole: boolean }>;
 }
 
 const PLACEHOLDER_TOKEN = JSON.stringify(MASKED_VALUE);
@@ -288,7 +303,9 @@ function scanJson(text: string, recordSpans: boolean): JsonScan {
       const escaped = skipString();
       const token = text.slice(start, i);
       if (token === PLACEHOLDER_TOKEN || (escaped && JSON.parse(token) === MASKED_VALUE)) {
-        scan.placeholders.push({ key, arrayKeys, start, end: i });
+        scan.placeholders.push({ key, arrayKeys, start, end: i, whole: true });
+      } else if (token.includes(MASKED_VALUE)) {
+        scan.placeholders.push({ key, arrayKeys, start, end: i, whole: false });
       }
     } else {
       NUMBER_OR_LITERAL.lastIndex = i;
@@ -321,6 +338,18 @@ function restoreJson(sent: string, original: string): string | null {
     const shifted = p.arrayKeys.some((k) => s.arrays.get(k) !== o.arrays.get(k));
     const span = o.spans.get(p.key);
     if (shifted || !span) continue;
+    if (!p.whole) {
+      // A string with a placeholder inside goes back whole only when it is exactly how the original was shown.
+      let sentValue: unknown;
+      let origValue: unknown;
+      try {
+        sentValue = JSON.parse(sent.slice(p.start, p.end));
+        origValue = JSON.parse(original.slice(span[0], span[1]));
+      } catch {
+        continue;
+      }
+      if (typeof origValue !== 'string' || maskStringValue(origValue) !== sentValue) continue;
+    }
     parts.push(sent.slice(at, p.start), original.slice(span[0], span[1]));
     at = p.end;
   }

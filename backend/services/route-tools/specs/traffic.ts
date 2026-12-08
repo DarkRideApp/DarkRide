@@ -21,9 +21,10 @@ function capValue(value: unknown, max: number): unknown {
   return typeof value === 'string' && value.length > max ? `${value.slice(0, max)}[+${value.length - max} chars]` : value;
 }
 
+/** One header value masked by the shared rules (secret names, URL headers, token-shaped values), then cut. */
 function maskValue(name: string, value: unknown, maxValueChars: number): unknown {
-  if (!isSecretHeader(name)) return capValue(value, maxValueChars);
-  return maskHeaderValue(name, value);
+  const masked = maskHeaderValue(name, value);
+  return isSecretHeader(name) ? masked : capValue(masked, maxValueChars);
 }
 
 /**
@@ -71,6 +72,33 @@ function clampInt(value: unknown, fallback: number, min: number, max: number): n
 /** Captured text with secrets masked, then cut to `max` characters; anything that is not a string is returned as is. */
 function maskCapturedText(value: unknown, max: number): unknown {
   return typeof value === 'string' ? maskSampleBody(value, max) : value;
+}
+
+/** Text that is valid UTF-8 and printable apart from tabs and line breaks. */
+function printableText(bytes: Buffer): string | null {
+  let text: string;
+  try {
+    text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+  } catch {
+    return null;
+  }
+  // eslint-disable-next-line no-control-regex
+  return /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(text) ? null : text;
+}
+
+/**
+ * A binary WebSocket frame as a caller sees it. The capture stores its bytes
+ * as base64, which no field-by-field masker can see into. When the bytes are
+ * plain text (JSON or STOMP sent in a binary frame) they are decoded and
+ * masked like a text payload (payloadEncoding 'text'); anything else
+ * (protobuf, MessagePack) is given only as its size, as binary bodies are.
+ */
+function maskBinaryFrame(frame: Record<string, unknown>, payloadChars: number): Record<string, unknown> {
+  const { payload, ...rest } = frame;
+  const bytes = typeof payload === 'string' ? Buffer.from(payload, 'base64') : null;
+  const text = bytes ? printableText(bytes) : null;
+  if (text !== null) return { ...rest, payload: maskCapturedText(text, payloadChars), payloadEncoding: 'text' };
+  return { ...rest, payload: null, payloadOmitted: `binary payload omitted: ${bytes?.length ?? 0} bytes` };
 }
 
 /** A saved traffic row as a caller sees it: URL, headers and bodies masked, bodies capped. */
@@ -310,7 +338,9 @@ export const TRAFFIC_TOOLS: readonly RouteToolSpec[] = [
       'of the connection from search_traffic (WebSocket connections show responseStatus 101 there). Each frame has ' +
       'id, direction (send = app to server, receive = server to app), opcode, payload, isBinary, payloadSize and ' +
       'timestamp. Page with limit and offset; filter with direction. Secret-named fields and token-shaped values in ' +
-      `payloads are shown as ${MASKED_VALUE}. Payloads are cut to payloadChars each, with ` +
+      `payloads are shown as ${MASKED_VALUE}. A binary frame whose bytes are text is decoded and masked the same way ` +
+      "(payloadEncoding 'text'); any other binary frame gives only its size (payloadOmitted). Payloads are cut to " +
+      'payloadChars each, with ' +
       'a note when cut. Returns { items, total, offset, returned, nextOffset }: nextOffset is null on the last page, ' +
       'and stoppedForSize: true means the page was cut short to stay readable (page on from nextOffset). ' +
       'An id that is not a WebSocket connection, or not found, returns total 0.',
@@ -355,6 +385,7 @@ export const TRAFFIC_TOOLS: readonly RouteToolSpec[] = [
       const wanted = frames.slice(0, limit).map((f) => {
         if (!f || typeof f !== 'object') return f;
         const frame = f as Record<string, unknown>;
+        if (frame.isBinary) return maskBinaryFrame(frame, payloadChars);
         return { ...frame, payload: maskCapturedText(frame.payload, payloadChars) };
       });
       const items = takeWithinBudget(wanted, PAGE_BUDGET_CHARS);

@@ -103,18 +103,22 @@ export function IntegrationsSection() {
     setDocStoreSaving(true);
     setDocStoreSaved(false);
     try {
-      await ws.sendRestApi('PUT', '/v1/settings/document_store_url', { value: docStoreUrl });
+      // The server refuses a masked credential it cannot put back; say so instead of reporting a save.
+      const check = (res: { status?: number; body?: { error?: string } } | undefined) => {
+        if (res && typeof res.status === 'number' && res.status >= 400) throw new Error(res.body?.error || 'save failed');
+      };
+      check(await ws.sendRestApi('PUT', '/v1/settings/document_store_url', { value: docStoreUrl }));
       const headersObj = pairsToObject(docStoreHeaders);
       if (Object.keys(headersObj).length > 0) {
-        await ws.sendRestApi('PUT', '/v1/settings/document_store_headers', { value: JSON.stringify(headersObj) });
+        check(await ws.sendRestApi('PUT', '/v1/settings/document_store_headers', { value: JSON.stringify(headersObj) }));
       } else {
-        await ws.sendRestApi('DELETE', '/v1/settings/document_store_headers');
+        check(await ws.sendRestApi('DELETE', '/v1/settings/document_store_headers'));
       }
       setDocStoreSaved(true);
       setTimeout(() => setDocStoreSaved(false), 3000);
       toast.success('Document store settings saved');
-    } catch {
-      toast.error('Failed to save document store settings');
+    } catch (err) {
+      toast.error(`Failed to save document store settings${err instanceof Error && err.message ? `: ${err.message}` : ''}`);
     } finally {
       setDocStoreSaving(false);
     }

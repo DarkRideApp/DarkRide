@@ -5,10 +5,11 @@ import os from 'os';
 import zlib from 'zlib';
 import Database from 'better-sqlite3';
 import AdmZip from 'adm-zip';
+import { RE2JS } from 're2js';
 import type { AppDatabase } from '../db/index';
 import * as schema from '../db/schema';
 import type { AiToolRegistry, ToolExecContext } from './ai-tools';
-import { SAMPLE_BODY_MAX_CHARS, maskCapturedTraffic, maskCapturedUrl, maskQuerySamples, maskSampleBody, maskSampleHeaders, maskStoredSpec } from './captured-sample-masking';
+import { SAMPLE_BODY_MAX_CHARS, maskCapturedTraffic, maskCapturedUrl, maskUrlPath, maskQuerySamples, maskSampleBody, maskSampleHeaders, maskStoredSpec } from './captured-sample-masking';
 import { currentCaller, mayStartAiRun } from '../auth/request-caller';
 import { hasRewriteUrl, rewriteUrlRefusal } from './intercept-rule-policy';
 import type { ImageToolResult } from './mcp-server';
@@ -141,6 +142,19 @@ async function spawnWaitCollectStop(
  * error at execute() time if their required service handle is missing
  * rather than silently failing.
  */
+/**
+ * A predicate with SQLite LIKE semantics (`%` any run, `_` one character,
+ * ASCII case folded, whole string), for filters that must run on a masked
+ * value in JS rather than on the stored one in SQL. RE2 keeps it linear.
+ */
+function likePredicate(pattern: string): (text: string) => boolean {
+  const lower = (t: string) => t.replace(/[A-Z]/g, (c) => c.toLowerCase());
+  let source = '';
+  for (const ch of lower(pattern)) source += ch === '%' ? '.*' : ch === '_' ? '.' : RE2JS.quote(ch);
+  const re = RE2JS.compile(source, RE2JS.DOTALL);
+  return (text) => re.matcher(lower(text)).matches();
+}
+
 /** What the captured-traffic tools mask, for their descriptions. */
 const TRAFFIC_MASK_NOTE =
   `Captured values that look like credentials (auth, cookie and key headers, secret-named body fields and query ` +
@@ -2747,7 +2761,7 @@ export function registerAllTools(
 
   registry.register({
     name: 'get_setting',
-    description: 'Read the current value of a host setting by key. Returns null if the key has never been set. Sensitive keys (passwords, API keys) are returned masked.',
+    description: 'Read the current value of a host setting by key. Returns null if the key has never been set. Sensitive keys (passwords, API keys, secret plugin settings, the document store headers and URL credentials) are returned masked, as the Settings API returns them.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -2760,16 +2774,15 @@ export function registerAllTools(
     async execute(params: { key: string }) {
       const row = db.select().from(schema.settings).where(eq(schema.settings.key, params.key)).all()[0];
       if (!row) return { key: params.key, value: null };
-      // Mask values that look like secrets — heuristic: keys containing
-      // 'password', 'token', 'api_key', or 'secret' are masked.
-      const isSecret = /password|token|api_key|secret/i.test(params.key);
-      return { key: row.key, value: isSecret ? maskPassword(row.value) : row.value };
+      // The same masking as GET /v1/settings/:key, so the two cannot drift.
+      const { maskSettingValue } = await import('../api/settings');
+      return { key: row.key, value: maskSettingValue(row.key, row.value) };
     },
   });
 
   registry.register({
     name: 'update_setting',
-    description: 'Upsert a host setting. The value is stored as a string — pass JSON-stringified data for structured values. May trigger restart-required for settings that affect server boot.',
+    description: 'Upsert a host setting. The value is stored as a string — pass JSON-stringified data for structured values. Only the keys the Settings API accepts can be written, with the same checks; a masked value sent back (' + MASKED_VALUE + ') keeps the stored one. May trigger restart-required for settings that affect server boot.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -2782,16 +2795,11 @@ export function registerAllTools(
     requiredScope: 'core.settings:write',
     requiresConfirmation: true,
     async execute(params: { key: string; value: string }) {
-      const existing = db.select().from(schema.settings).where(eq(schema.settings.key, params.key)).all()[0];
-      if (existing) {
-        db.update(schema.settings)
-          .set({ value: params.value })
-          .where(eq(schema.settings.key, params.key))
-          .run();
-      } else {
-        db.insert(schema.settings).values({ key: params.key, value: params.value }).run();
-      }
-      return { key: params.key, updated: true };
+      // The same checks as PUT /v1/settings/:key: known keys only, per-key validation, masked values kept.
+      const { writeSetting } = await import('../api/settings');
+      const written = writeSetting(db, params.key, params.value);
+      if (!written.ok) throw new Error(written.error);
+      return { key: params.key, updated: true, ...(written.warning ? { warning: written.warning } : {}) };
     },
   });
 
@@ -2980,7 +2988,7 @@ export function registerAllTools(
       type: 'object',
       properties: {
         groupId: { type: 'number', description: 'Filter by API group ID' },
-        search: { type: 'string', description: 'Search URL pattern using SQL LIKE (e.g. %api%)' },
+        search: { type: 'string', description: 'Search the path pattern using SQL LIKE (e.g. %api%). Token-shaped path segments are shown, and matched, as ' + MASKED_VALUE + '.' },
         method: { type: 'string', description: 'HTTP method filter (e.g. GET, POST)' },
         limit: { type: 'number', description: 'Max results (default 50)' },
       },
@@ -2994,11 +3002,29 @@ export function registerAllTools(
       if (params.groupId != null) {
         conditions.push(eq(schema.apiEndpoints.groupId, params.groupId));
       }
-      if (params.search) {
-        conditions.push(like(schema.apiEndpoints.pathPattern, `%${params.search}%`));
-      }
       if (params.method) {
         conditions.push(eq(schema.apiEndpoints.method, params.method));
+      }
+      const shown = <T extends { pathPattern: string }>(r: T): T => ({ ...r, pathPattern: maskUrlPath(r.pathPattern) as string });
+      if (params.search) {
+        // Matched against the masked path the tool shows, so a search cannot test a guess at a masked segment.
+        const matches = likePredicate(`%${params.search}%`);
+        const all = db
+          .select({
+            id: schema.apiEndpoints.id,
+            method: schema.apiEndpoints.method,
+            hostname: schema.apiEndpoints.hostname,
+            pathPattern: schema.apiEndpoints.pathPattern,
+            requestCount: schema.apiEndpoints.requestCount,
+            groupId: schema.apiEndpoints.groupId,
+            firstSeen: schema.apiEndpoints.firstSeen,
+            lastSeen: schema.apiEndpoints.lastSeen,
+          })
+          .from(schema.apiEndpoints)
+          .where(conditions.length > 0 ? and(...conditions) : undefined)
+          .orderBy(desc(schema.apiEndpoints.lastSeen))
+          .all();
+        return all.map(shown).filter((r) => matches(r.pathPattern)).slice(0, limit);
       }
       let query = db
         .select({
@@ -3019,7 +3045,7 @@ export function registerAllTools(
       } else if (conditions.length > 1) {
         query = query.where(and(...conditions)) as typeof query;
       }
-      return query.all();
+      return query.all().map(shown);
     },
   });
 
@@ -3056,6 +3082,7 @@ export function registerAllTools(
       const row = rows[0];
       return {
         ...row,
+        pathPattern: maskUrlPath(row.pathPattern),
         sampleRequestHeaders: maskSampleHeaders(row.sampleRequestHeaders),
         sampleRequestBody: maskSampleBody(row.sampleRequestBody),
         sampleResponseHeaders: maskSampleHeaders(row.sampleResponseHeaders),
