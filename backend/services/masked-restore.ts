@@ -1,6 +1,6 @@
 import { MASKED_VALUE } from './secret-masking';
 import { URL_HEADER_NAMES, maskHeaderValue } from './route-tools/specs/header-masking';
-import { JWT_RUN, looksLikeToken, maskCapturedUrl, maskPathSegments, maskSampleBody, maskStringValue } from './captured-sample-masking';
+import { looksLikeToken, replaceJwts, maskCapturedUrl, maskPathSegments, maskSampleBody, maskStringValue } from './captured-sample-masking';
 
 /**
  * Putting real values back into a request an agent built from masked output.
@@ -111,11 +111,16 @@ export function restoreHeaderValue(name: string, sent: string, originals: readon
   if (URL_HEADER_NAMES.has(lower)) return restoreUrl(sent, originals[0]);
   if (lower !== 'cookie' && lower !== 'set-cookie') return sent;
   const real = cookieValues(name, originals[0]);
-  // The lookbehind starts a cookie name only after a separator, so a long run with no `=` is scanned once.
-  return sent.replace(/(?<![^;,=\s])([^;,=\s]+)=\*{8}(?=;|,|$)/g, (whole, cookie: string) => {
+  // Split on the separators and read each `name=value` pair whole: only a value that is exactly the
+  // placeholder is put back, from the cookie of that name (`msg=sid=********` gets nothing).
+  return sent.split(/([;,])/).map((piece, i) => {
+    if (i % 2 === 1) return piece;
+    const eq = piece.indexOf('=');
+    if (eq <= 0 || piece.slice(eq + 1).trim() !== MASKED_VALUE) return piece;
+    const cookie = piece.slice(0, eq).trim();
     const v = real.get(cookie);
-    return v === undefined ? whole : `${cookie}=${v}`;
-  });
+    return v === undefined ? piece : `${piece.slice(0, eq)}=${v}`;
+  }).join('');
 }
 
 /** Headers as stored or held (object, [name, value] pairs, or either as JSON text) as a list of pairs. */
@@ -171,14 +176,35 @@ function queryPairs(search: string): Array<{ raw: string; name: string; value: s
   });
 }
 
+export interface UrlRestoreOptions {
+  /**
+   * False when the request being sent uses another method than the one it
+   * was copied from. Then only user info is put back: a GET's query secret
+   * is not carried into a POST to the same path.
+   */
+  sameMethod?: boolean;
+  /**
+   * When true (the default), path, query, bare-token and fragment values are
+   * put back only into the source's own path: the same segments, with a
+   * placeholder only where the source showed one. A secret then cannot be
+   * moved to another endpoint of the same server (one that echoes it back,
+   * say). The settings form passes false: there the user edits their own
+   * stored URL, and the origin and user name checks bound it.
+   */
+  samePathOnly?: boolean;
+}
+
 /**
- * A URL with its placeholders restored from `original`: user info, query and
- * fragment values by name and occurrence, bare query tokens by their index
- * among bare tokens, and path segments by position (see restorePath).
+ * A URL with its placeholders restored from `original`: user info; and, for
+ * the same method and path (see UrlRestoreOptions), path segments by
+ * position, query and fragment values by name and occurrence, and bare query
+ * tokens by their index among bare tokens. Anything not put back keeps its
+ * placeholder, for the caller to refuse.
  */
-export function restoreUrl(sent: string, original: string): string {
+export function restoreUrl(sent: string, original: string, options: UrlRestoreOptions = {}): string {
   if (countPlaceholders(sent) === 0) return sent;
-  if (sent === maskCapturedUrl(original)) return original;
+  const sameMethod = options.sameMethod ?? true;
+  if (sameMethod && sent === maskCapturedUrl(original)) return original;
   let s: URL;
   let o: URL;
   try {
@@ -189,53 +215,38 @@ export function restoreUrl(sent: string, original: string): string {
   }
   if (isPlaceholder(s.username)) s.username = o.username;
   if (isPlaceholder(s.password)) s.password = o.password;
+  if (!sameMethod) return s.toString();
 
-  if (countPlaceholders(s.pathname) > 0) s.pathname = restorePath(s.pathname, o.pathname);
-
+  const path = restorePath(s.pathname, o.pathname);
+  if (path === null && (options.samePathOnly ?? true)) return s.toString();
+  if (path !== null && countPlaceholders(s.pathname) > 0) s.pathname = path;
   if (countPlaceholders(s.search) > 0) s.search = restorePairs(s.search, o.search);
   if (countPlaceholders(s.hash) > 0) s.hash = restorePairs(s.hash, o.hash);
   return s.toString();
 }
 
 /**
- * A path with its placeholder segments put back from `original`. Each original
- * segment is compared as it was shown (masked with its neighbour as context).
- *
- * - Same number of segments: by position, when the sent segment is the
- *   original's display copy.
- * - Different number: the sent path is lined up with the original from the
- *   start and from the end, as far as segments match their display copies.
- *   A placeholder inside one of those runs is put back only when a segment
- *   next to it in the same run is readable (not empty, not masked), so the
- *   value is anchored by real path text. A placeholder between the runs, or
- *   with no readable neighbour, is left for the caller to refuse.
+ * The sent path with its placeholder segments put back from `original`, or
+ * null when it is not the original's path. It is the same path when it has as
+ * many segments, every readable segment equals the original's, and every
+ * placeholder stands where the original showed one (the original is masked
+ * with each segment's neighbour as context, as it was displayed). A path with
+ * segments added, removed or changed gets nothing put back.
  */
-function restorePath(sentPath: string, originalPath: string): string {
+function restorePath(sentPath: string, originalPath: string): string | null {
   const s = sentPath.split('/');
   const o = originalPath.split('/');
+  if (s.length !== o.length) return null;
   const shown = maskPathSegments(o);
   const out = [...s];
-  const matches = (ks: number, ko: number) => s[ks] === shown[ko] || decode(s[ks]) === decode(shown[ko]);
-  const masked = (k: number) => countPlaceholders(s[k]) > 0;
-
-  if (s.length === o.length) {
-    for (let i = 0; i < s.length; i++) {
-      if (masked(i) && (matches(i, i) || o[i].replace(JWT_RUN, MASKED_VALUE) === decode(s[i]))) out[i] = o[i];
+  for (let i = 0; i < s.length; i++) {
+    if (countPlaceholders(s[i]) === 0) {
+      if (s[i] !== o[i] && decode(s[i]) !== decode(o[i])) return null;
+      continue;
     }
-    return out.join('/');
-  }
-
-  const min = Math.min(s.length, o.length);
-  let head = 0;
-  while (head < min && matches(head, head)) head++;
-  let tail = 0;
-  while (tail < min - head && matches(s.length - 1 - tail, o.length - 1 - tail)) tail++;
-  const anchored = (k: number, lo: number, hi: number) =>
-    [k - 1, k + 1].some((n) => n >= lo && n < hi && s[n] !== '' && !masked(n));
-  for (let k = 0; k < head; k++) if (masked(k) && anchored(k, 0, head)) out[k] = o[k];
-  for (let j = 0; j < tail; j++) {
-    const ks = s.length - 1 - j;
-    if (masked(ks) && anchored(ks, s.length - tail, s.length)) out[ks] = o[o.length - 1 - j];
+    const asShown = s[i] === shown[i] || decode(s[i]) === decode(shown[i]) || replaceJwts(o[i], MASKED_VALUE) === decode(s[i]);
+    if (!asShown || countPlaceholders(shown[i]) === 0) return null;
+    out[i] = o[i];
   }
   return out.join('/');
 }

@@ -1,5 +1,5 @@
 import { MASKED_VALUE } from '../../secret-masking';
-import { looksLikeToken, maskCapturedUrl } from '../../captured-sample-masking';
+import { looksLikeToken, maskCapturedUrl, maskTokenRuns } from '../../captured-sample-masking';
 
 /**
  * Header masking for route-tool results (replay, intercept, saved traffic).
@@ -96,9 +96,6 @@ function maskOne(name: string, value: string): string {
   return scheme ? `${scheme[1]} ${MASKED_VALUE}` : MASKED_VALUE;
 }
 
-/** JWTs and bearer/basic credentials inside a longer value. */
-// Starts a JWT only where a word run begins, so a long run of `eyJ` is scanned once.
-const TOKEN_RUN = /(?<![\w-])eyJ[\w-]+\.[\w-]+\.[\w-]*|\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+/gi;
 
 /**
  * A value under a header name that is not on the secret list: masked whole
@@ -129,7 +126,7 @@ function maskByShape(value: string): string {
     const scheme = value.match(AUTH_SCHEME);
     return scheme ? `${scheme[1]} ${MASKED_VALUE}` : MASKED_VALUE;
   }
-  return value.replace(TOKEN_RUN, MASKED_VALUE);
+  return maskTokenRuns(value);
 }
 
 /**
@@ -144,7 +141,12 @@ export function maskHeaderValue(name: string, value: unknown): unknown {
     return value;
   }
   if (!isSecretHeader(name)) {
-    if (isShapeExempt(name)) return value;
+    if (isShapeExempt(name)) {
+      // Trace ids stay readable, but a JWT or bearer credential carried inside one (`baggage: userToken=eyJ...`) does not.
+      if (typeof value === 'string') return maskTokenRuns(value);
+      if (Array.isArray(value)) return value.map((v) => (typeof v === 'string' ? maskTokenRuns(v) : v));
+      return value;
+    }
     if (typeof value === 'string') return maskByShape(value);
     if (Array.isArray(value)) return value.map((v) => (typeof v === 'string' ? maskByShape(v) : v));
     return value;

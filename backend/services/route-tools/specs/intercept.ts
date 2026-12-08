@@ -186,7 +186,9 @@ export function buildResolveBody(args: Record<string, unknown>): Record<string, 
 
   if (typeof raw.url === 'string') {
     if (originChanged && countPlaceholders(raw.url) > 0) refuseCrossOrigin('modified.url');
-    raw.url = restoreUrl(raw.url, held.url);
+    // Path, query and fragment values go back only for the flow's own method and path.
+    const sameMethod = typeof raw.method !== 'string' || raw.method.trim().toUpperCase() === (held.method ?? '').toUpperCase();
+    raw.url = restoreUrl(raw.url, held.url, { sameMethod });
     assertNoNewPlaceholder('modified.url', raw.url, held.url, KEEP_HINT);
   }
 

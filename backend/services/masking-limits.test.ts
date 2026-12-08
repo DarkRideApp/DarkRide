@@ -12,6 +12,7 @@ import { createTestDb } from '../test-utils/create-test-db';
 import { clearEndpoints, getRegisteredEndpoints } from '../api/api-service';
 import { maskSettingValue, registerSettingsEndpoints } from '../api/settings';
 import { buildRequest, runHandler } from './in-process-route';
+import { restoreFromCapture } from '../api/proxied-requests';
 
 /**
  * Limits on the maskers and the restore that undoes them: masking stays
@@ -66,6 +67,8 @@ describe('masking stays linear on hostile input', () => {
     ['bare names with no value', () => maskSampleBody(`${'abc: '.repeat(30_000)}`, 200_000)],
     ['a long run with no =', () => maskSampleBody(`${'a'.repeat(120_000)} x`, 200_000)],
     ['a header of eyJ runs', () => maskHeaderObject({ 'X-Thing': 'eyJ'.repeat(40_000) })],
+    ['an exempt header of eyJ runs', () => maskHeaderObject({ baggage: `eyJa.${'eyJ'.repeat(40_000)}` })],
+    ['eyJ runs split by dots', () => maskSampleBody(`${'eyJ.'.repeat(25_000)} ${'eyJa.eyJ'.repeat(12_000)}`, 200_000)],
     ['a path of eyJ runs', () => maskCapturedUrl(`https://api.example.com/${'eyJ'.repeat(40_000)}.x`)],
     ['a cookie restore over a long name', () => restoreHeaderValue('Cookie', `${'a'.repeat(120_000)} sid=${MASKED_VALUE}`, ['sid=1'])],
   ];
@@ -80,6 +83,26 @@ describe('masking stays linear on hostile input', () => {
     clear(maskSampleBody(`it's 5" tall, "password": "${SECRET}"`), SECRET);
     clear(maskSampleBody(JSON.stringify({ note: `login(password: "${SECRET}") and "token":"${SECRET}"` })), SECRET);
     expect(maskSampleBody('{"name":"ann","list":["a","b"],"count":3')).toBe('{"name":"ann","list":["a","b"],"count":3');
+  });
+
+  it('a JWT is masked whatever comes before it', () => {
+    for (const pre of ['=', ':', '"', ' ', 'x', 'a', '_', '-', '1', '\n', '%3D', '%22', 'Bearer_']) {
+      clear(maskSampleBody(`log line ${pre}${JWT} end`), JWT);
+      clear(maskSampleBody(JSON.stringify({ msg: `line1${pre}${JWT}` })), JWT);
+      clear(maskHeaderObject({ 'X-Foo': `v=1,${pre}${JWT}` }), JWT);
+      clear(maskCapturedUrl(`https://api.example.com/x/${encodeURIComponent(pre)}${JWT}/y`), JWT);
+    }
+    clear(maskSampleBody(`{"msg":"line1\\n${JWT} more`), JWT);
+  });
+
+  it('the part of a long leaf that is shown gets every rule', () => {
+    const filler = 'x '.repeat(40_000);
+    for (const start of ['password=hunter2 ', 'note "password":"hunter2" ']) {
+      const leaf = start + filler;
+      expect(leaf.length).toBeGreaterThan(65_536);
+      clear(maskSampleBody(JSON.stringify({ log: leaf })), 'hunter2');
+      clear(maskQuerySamples('q', [leaf]), 'hunter2');
+    }
   });
 
   it('a leaf over the free-text cap still has JWT and bearer runs masked', () => {
@@ -158,6 +181,10 @@ describe('values a replay needs stay readable', () => {
       'X-Correlation-Id': TOKEN, 'X-Cloud-Trace-Context': `${TOKEN}/1`,
     };
     expect(maskHeaderObject(headers)).toEqual(headers);
+    // A JWT or bearer credential inside an exempt header is still masked.
+    for (const name of ['baggage', 'X-Trace-Id', 'b3', 'X-B3-Anything', 'X-Amzn-RequestId']) {
+      clear(maskHeaderObject({ [name]: `userToken=${JWT},auth=Bearer ${TOKEN}` }), JWT, TOKEN);
+    }
     expect(maskHeaderObject({ 'X-Other': TOKEN })).toEqual({ 'X-Other': MASKED_VALUE });
   });
 
@@ -170,6 +197,15 @@ describe('values a replay needs stay readable', () => {
       'https://git.example.com/repo/commit/0123456789abcdef0123456789abcdef01234567',
     ]) expect(maskCapturedUrl(url)).toBe(url);
     expect(maskCapturedUrl(`https://cdn.example.com/x/${JWT}.js`)).not.toContain(JWT);
+    // Data files, and assets without a hash-shaped name outside a static folder, are not exempt.
+    for (const url of [
+      `https://api.example.com/static/${TOKEN}.json`,
+      `https://api.example.com/api/keys/${TOKEN}.txt`,
+      `https://api.example.com/sso/${TOKEN}.html`,
+      `https://api.example.com/dl/${TOKEN}.png`,
+      'https://api.example.com/dl/0123456789abcdef0123456789abcdef01234567',
+    ]) expect(maskCapturedUrl(url)).toContain(MASKED_VALUE);
+    expect(maskCapturedUrl(`https://cdn.example.com/assets/${TOKEN}.png`)).toBe(`https://cdn.example.com/assets/${TOKEN}.png`);
     expect(maskCapturedUrl('https://app.example.com/reset/0123456789abcdef0123456789abcdef01234567'))
       .toBe(`https://app.example.com/reset/${MASKED_VALUE}`);
   });
@@ -184,14 +220,54 @@ describe('values a replay needs stay readable', () => {
       .toContain(MASKED_VALUE);
   });
 
-  it('a path with segments added or removed is put back on matching neighbours', () => {
-    const original = `https://api.example.com/v1/reset/${TOKEN}/confirm`;
+  it('path, query and fragment values go back only into the same path; other paths are refused', () => {
+    const S20 = 'a1B2c3D4e5F6g7H8i9J0';
+    const attempts: Array<[string, string]> = [
+      [`https://api.example.com/v1/reset/${S20}`, `https://api.example.com/debug/echo/reset/${MASKED_VALUE}`],
+      [`https://api.example.com/v1/users/${TOKEN}/profile`, `https://api.example.com/v1/users/${MASKED_VALUE}/profile/echo`],
+      [`https://api.example.com/v1/files/${TOKEN}/download`, `https://api.example.com/log/${MASKED_VALUE}/download`],
+      [`https://api.example.com/v1/users/${TOKEN}/profile`, `https://api.example.com/log/msg/${MASKED_VALUE}/x`],
+      [`https://api.example.com/cb?${TOKEN}`, `https://api.example.com/api/log?msg=hi&${MASKED_VALUE}`],
+      [`https://api.example.com/cb?token=${TOKEN}`, `https://api.example.com/api/echo?token=${MASKED_VALUE}`],
+      [`https://api.example.com/cb?a=1&${TOKEN}&b=2`, `https://api.example.com/x?${MASKED_VALUE}`],
+      [`https://api.example.com/v1/users/${TOKEN}`, `https://api.example.com/v1/users/?q=${MASKED_VALUE}`],
+      [`https://api.example.com/reset/${S20}`, `https://api.example.com/reset/${MASKED_VALUE}/reset/${MASKED_VALUE}`],
+      [`https://api.example.com/v1/${TOKEN}/`, `https://api.example.com/echo/${MASKED_VALUE}/`],
+      [`https://api.example.com/a/b/${TOKEN}/c`, `https://api.example.com/zzz/${MASKED_VALUE}/c`],
+      [`https://api.example.com/a/b/c/${TOKEN}/d`, `https://api.example.com/${MASKED_VALUE}/d`],
+      [`https://api.example.com/v1/reset/${TOKEN}/confirm`, `https://api.example.com/v2/api/reset/${MASKED_VALUE}/confirm`],
+      // A placeholder only where the source showed one.
+      [`https://api.example.com/v1/users/${TOKEN}`, `https://api.example.com/v1/${MASKED_VALUE}/${MASKED_VALUE}`],
+    ];
+    for (const [original, sent] of attempts) {
+      expect(sameOrigin(sent, original)).toBe(true);
+      const out = restoreUrl(sent, original);
+      expect(out).toContain(MASKED_VALUE);
+      clear(out, TOKEN, S20);
+    }
+    // A URL header is bound the same way.
+    clear(restoreHeaderValue('Referer', `https://api.example.com/echo/${MASKED_VALUE}/c`, [`https://api.example.com/a/b/${TOKEN}/c`]), TOKEN);
+    // The same path, edited elsewhere, still gets its values back.
+    const original = `https://api.example.com/v1/reset/${TOKEN}/confirm?token=${SECRET}&lang=en`;
     const shown = maskCapturedUrl(original) as string;
-    expect(restoreUrl(shown.replace('/v1/', '/v2/api/'), original)).toBe(`https://api.example.com/v2/api/reset/${TOKEN}/confirm`);
-    expect(restoreUrl(shown.replace('/confirm', '/confirm/now'), original)).toBe(`${original}/now`);
-    // No readable neighbour lined up with the original: left masked, so the caller refuses it.
-    expect(restoreUrl(`https://api.example.com/other/path/${MASKED_VALUE}`, `https://api.example.com/x/${TOKEN}`)).toContain(MASKED_VALUE);
-    expect(restoreUrl(`https://api.example.com/v2/${MASKED_VALUE}/x/y`, original)).toContain(MASKED_VALUE);
+    expect(restoreUrl(shown.replace('lang=en', 'lang=fr'), original)).toBe(original.replace('lang=en', 'lang=fr'));
+  });
+
+  it('path, query and fragment values are not put back for another method', () => {
+    const original = `https://api.example.com/v1/reset/${TOKEN}?token=${SECRET}`;
+    const shown = maskCapturedUrl(original) as string;
+    expect(restoreUrl(shown, original, { sameMethod: false })).toContain(MASKED_VALUE);
+    expect(restoreUrl(shown, original, { sameMethod: true })).toBe(original);
+    // User info is a credential for the host, like a header: kept for the same origin.
+    expect(restoreUrl(`https://u:${MASKED_VALUE}@api.example.com/x`, `https://u:${SECRET}@api.example.com/y`, { sameMethod: false }))
+      .toBe(`https://u:${SECRET}@api.example.com/x`);
+  });
+
+  it('a cookie value is put back only into the cookie of the same name', () => {
+    expect(restoreHeaderValue('Cookie', `x=1; sid=${MASKED_VALUE}`, ['sid=fake-cookie-1'])).toBe('x=1; sid=fake-cookie-1');
+    expect(restoreHeaderValue('Cookie', `msg=sid=${MASKED_VALUE}`, ['sid=fake-cookie-1'])).toBe(`msg=sid=${MASKED_VALUE}`);
+    expect(restoreHeaderValue('Set-Cookie', `sid=${MASKED_VALUE}; Path=/`, ['sid=fake-cookie-1; Path=/; HttpOnly']))
+      .toBe('sid=fake-cookie-1; Path=/');
   });
 
   it('every new URL shape round-trips, as shown and edited', () => {
@@ -205,6 +281,38 @@ describe('values a replay needs stay readable', () => {
       expect(restoreUrl(shown, url)).toBe(url);
       expect(restoreUrl(shown.replace('lang=en', 'lang=fr'), url)).toBe(url.replace('lang=en', 'lang=fr'));
     }
+  });
+});
+
+describe('replay from a captured request is bound to its method and path', () => {
+  let db: ReturnType<typeof createTestDb>;
+  let id: number;
+  const original = `https://api.example.com/v1/reset/${TOKEN}?token=${SECRET}`;
+  beforeEach(() => {
+    db = createTestDb();
+    id = Number(db.insert(schema.capturedTraffic).values({
+      requestMethod: 'GET', requestUrl: original, requestHeaders: JSON.stringify({ Authorization: `Bearer ${TOKEN}` }),
+      responseStatus: 200, type: 'http', capturedAt: new Date(),
+    }).run().lastInsertRowid);
+  });
+  const shown = () => maskCapturedUrl(original) as string;
+
+  it('the same method and path get the values back', () => {
+    const out = restoreFromCapture(db as any, { fromTrafficId: id, method: 'GET', url: shown() });
+    expect(out).toMatchObject({ ok: true, body: { url: original } });
+  });
+
+  it('another method, or another path on the same server, is refused', () => {
+    expect(restoreFromCapture(db as any, { fromTrafficId: id, method: 'POST', url: shown() })).toMatchObject({ ok: false, status: 400 });
+    const echo = shown().replace('/v1/reset/', '/debug/echo/');
+    expect(restoreFromCapture(db as any, { fromTrafficId: id, method: 'GET', url: echo })).toMatchObject({ ok: false, status: 400 });
+  });
+
+  it('headers still go back for another path on the same server (replaying with auth)', () => {
+    const out = restoreFromCapture(db as any, {
+      fromTrafficId: id, method: 'GET', url: 'https://api.example.com/v1/me', headers: { Authorization: `Bearer ${MASKED_VALUE}` },
+    });
+    expect(out).toMatchObject({ ok: true, body: { headers: { Authorization: `Bearer ${TOKEN}` } } });
   });
 });
 

@@ -157,7 +157,7 @@ export function prepareSettingWrite(key: string, rawValue: unknown, stored: stri
       return refused;
     }
     if (!sameOrigin(value, stored) || sentUrl.username !== storedUrl.username) return refused;
-    const restored = restoreUrl(value, stored);
+    const restored = restoreUrl(value, stored, { samePathOnly: false });
     if (restored.includes(MASKED_VALUE) || restored.includes(encodeURIComponent(MASKED_VALUE))) return refused;
     value = restored;
   }

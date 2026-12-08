@@ -131,15 +131,56 @@ export function maskJsonValue(value: unknown, secret = false, depth = 0): unknow
   return out;
 }
 
-/**
- * A JWT inside longer text. The lookbehind starts a match only where a run of
- * word characters begins, so a long run of `eyJ` with no dots is scanned once,
- * not once per position.
- */
-export const JWT_RUN = /(?<![\w-])eyJ[\w-]+\.[\w-]+\.[\w-]*/g;
+/** A character of a JWT segment: letters, digits, `_` and `-`. */
+function isJwtChar(c: number): boolean {
+  return (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95 || c === 45;
+}
 
-/** Token-shaped runs inside free text (JWTs, bearer/basic credentials). */
-export const TOKEN_IN_TEXT = /(?<![\w-])eyJ[\w-]+\.[\w-]+\.[\w-]*|\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+/gi;
+/** End of the run of JWT characters starting at `i`. */
+function jwtRunEnd(text: string, i: number): number {
+  while (i < text.length && isJwtChar(text.charCodeAt(i))) i++;
+  return i;
+}
+
+/**
+ * Every JWT inside `text` (`eyJ` + segment + `.` + segment + `.` + optional
+ * segment, wherever it starts, after a newline, `%3D`, `_` or a letter too)
+ * replaced with `replacement`. A hand scan rather than a pattern: when a
+ * candidate fails, every later `eyJ` inside the same run would fail at the
+ * same place, so scanning resumes past the run. Linear in the length of the
+ * text.
+ */
+export function replaceJwts(text: string, replacement: string): string {
+  let i = text.indexOf('eyJ');
+  if (i < 0) return text;
+  const parts: string[] = [];
+  let at = 0;
+  while (i >= 0) {
+    const first = jwtRunEnd(text, i + 3);
+    let end = -1;
+    if (first > i + 3 && text.charCodeAt(first) === 46) {
+      const second = jwtRunEnd(text, first + 1);
+      if (second > first + 1 && text.charCodeAt(second) === 46) end = jwtRunEnd(text, second + 1);
+    }
+    if (end < 0) {
+      i = text.indexOf('eyJ', Math.max(first, i + 1));
+      continue;
+    }
+    parts.push(text.slice(at, i), replacement);
+    at = end;
+    i = text.indexOf('eyJ', end);
+  }
+  parts.push(text.slice(at));
+  return parts.join('');
+}
+
+/** A bearer or basic credential inside text. */
+const BEARER_IN_TEXT = /\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+/gi;
+
+/** Token-shaped runs inside free text (bearer/basic credentials, then JWTs) replaced with the placeholder. */
+export function maskTokenRuns(text: string): string {
+  return replaceJwts(text.replace(BEARER_IN_TEXT, MASKED_VALUE), MASKED_VALUE);
+}
 
 /** `name=value` inside free text. */
 // The lookbehind starts a name only at the start of a run, so a long run with no `=` is scanned once, not once per character.
@@ -252,7 +293,7 @@ function maskJsonPairsInText(text: string): string {
  * Every pass is linear in the length of the text.
  */
 function maskText(text: string): string {
-  return maskJsonPairsInText(text.replace(TOKEN_IN_TEXT, MASKED_VALUE))
+  return maskJsonPairsInText(maskTokenRuns(text))
     .replace(BARE_NAME_PAIR_IN_TEXT, (all, name: string, sep: string, value: string, close: string) =>
       SECRET_KEY.test(name) || looksLikeToken(value) ? `${name}${sep}"${MASKED_VALUE}${close}` : all)
     .replace(FORM_PAIR_IN_TEXT, (all, name: string, value: string) =>
@@ -260,15 +301,18 @@ function maskText(text: string): string {
 }
 
 /**
- * Longest string value given every free-text rule. A longer one (a captured
- * log, a large blob) has only JWT and bearer runs masked, so one value cannot
- * hold the masker up.
+ * How much of a string value gets every free-text rule. Past this point (in
+ * a captured log or a large blob, far beyond anything a tool shows) only JWT
+ * and bearer runs are masked. Every pass is linear, so this bounds work, not
+ * correctness for what is shown.
  */
 export const FREE_TEXT_MAX_CHARS = 65_536;
 
-/** maskText, or only the token pass for text over FREE_TEXT_MAX_CHARS. */
+/** maskText on the first FREE_TEXT_MAX_CHARS characters; the token pass on all of it. */
 function maskFreeText(text: string): string {
-  return text.length > FREE_TEXT_MAX_CHARS ? text.replace(TOKEN_IN_TEXT, MASKED_VALUE) : maskText(text);
+  if (text.length <= FREE_TEXT_MAX_CHARS) return maskText(text);
+  const tokens = maskTokenRuns(text);
+  return maskText(tokens.slice(0, FREE_TEXT_MAX_CHARS)) + tokens.slice(FREE_TEXT_MAX_CHARS);
 }
 
 /** A multipart/form-data body: starts with a `--boundary` line. */
@@ -475,28 +519,46 @@ function looksLikeShortToken(value: string): boolean {
 }
 
 /**
- * A file name, not a secret: a segment ending in a static asset extension
- * (`main.3f9a1c0b7e2d4a6f8b1c3d5e7f9a0b2c.js`), or a 40-character git commit
- * hash. Content hashes in build output look like tokens but replay needs them.
+ * A build asset, not a secret: a static file whose name carries a content
+ * hash (`main.3f9a1c0b7e2d.js`, `index-Bx9fK2mQ7vL3.css`, with `.map` after
+ * it too), or any such file directly under a static-looking folder (`/static/`,
+ * `/assets/`, `/_next/`...). Build hashes look like tokens but replay needs
+ * them. Data files (`.json`, `.html`, `.txt`) are not exempt.
  */
-const ASSET_FILE_NAME =
-  /\.(?:m?js|cjs|css|map|png|jpe?g|gif|webp|avif|svg|ico|woff2?|ttf|otf|eot|wasm|json|html?|txt|xml|webmanifest)$/i;
+const ASSET_EXTENSION = /^(?:m?js|css|map|woff2?|ttf|otf|png|jpe?g|gif|webp|avif|svg|ico)$/i;
+const STATIC_FOLDER = /^(?:static|assets?|dist|build|_next|_nuxt|chunks|js|css|img|images|fonts|media|public)$/i;
+const HASH_PART = /^[A-Za-z0-9_-]{8,}$/;
+
+function isBuildAsset(name: string, folder: string): boolean {
+  const dots = name.split('.');
+  if (dots.length > 2 && /^map$/i.test(dots[dots.length - 1])) dots.pop();
+  if (dots.length < 2 || !ASSET_EXTENSION.test(dots[dots.length - 1])) return false;
+  if (STATIC_FOLDER.test(folder)) return true;
+  const stem = dots.slice(0, -1);
+  if (stem.length >= 2) return stem[0] !== '' && HASH_PART.test(stem[stem.length - 1]);
+  const dash = stem[0].lastIndexOf('-');
+  return dash > 0 && HASH_PART.test(stem[0].slice(dash + 1));
+}
+
+/** A 40-character git commit hash under a commit, tree or blob path. */
 const GIT_SHA = /^[0-9a-f]{40}$/i;
+const GIT_FOLDER = /^(?:commits?|tree|blob|raw|blame|sha|rev|revisions?)$/i;
 
 /**
  * One path segment with secrets masked: a token-shaped segment (a reset or
  * magic-link token, a JWT, a long key) becomes the placeholder, and so does
  * the value of a secret-named matrix parameter (`;jsessionid=...`). After a
  * segment named for a secret (`previous`), a random-looking segment of 20 or
- * more characters is masked too. UUIDs, numbers, words, asset file names and
- * commit hashes stay readable, except after a secret-named segment; JWTs are
- * masked wherever they are.
+ * more characters is masked too. UUIDs, numbers, words, build assets and
+ * commit hashes under a commit path stay readable, except after a
+ * secret-named segment; JWTs are masked wherever they are.
  */
 export function maskPathSegment(segment: string, previous = ''): string {
   const parts = segment.split(';');
   const head = decodeLoose(parts[0]);
   const afterSecretName = previous !== '' && SECRET_PATH_NAME.test(decodeLoose(previous));
-  const fileName = ASSET_FILE_NAME.test(head) || GIT_SHA.test(head);
+  const folder = decodeLoose(previous);
+  const fileName = isBuildAsset(head, folder) || (GIT_SHA.test(head) && GIT_FOLDER.test(folder));
   const secretHead =
     (afterSecretName && (looksLikeToken(head) || looksLikeShortToken(head) || GIT_SHA.test(head))) ||
     (!fileName && looksLikeToken(head));
@@ -507,7 +569,7 @@ export function maskPathSegment(segment: string, previous = ''): string {
     const value = decodeLoose(p.slice(eq + 1));
     return isSecretParamName(name) || SESSION_PARAM.test(name) || looksLikeToken(value) ? `${p.slice(0, eq)}=${MASKED_VALUE}` : p;
   });
-  return [secretHead ? MASKED_VALUE : parts[0], ...params].join(';').replace(JWT_RUN, MASKED_VALUE);
+  return replaceJwts([secretHead ? MASKED_VALUE : parts[0], ...params].join(';'), MASKED_VALUE);
 }
 
 /** Path segments (a path split on `/`) each masked, with the segment before it as context. */
@@ -540,7 +602,7 @@ export function maskUrlString(url: string, keepUsername: boolean): string | null
   if (path !== u.pathname) u.pathname = path;
   if (u.search) u.search = `?${maskParamPairs(u.search.slice(1))}`;
   if (u.hash && u.hash.length > 1) u.hash = `#${maskParamPairs(u.hash.slice(1))}`;
-  const out = u.toString().replace(JWT_RUN, MASKED_VALUE);
+  const out = replaceJwts(u.toString(), MASKED_VALUE);
   return out.split(encodeURIComponent(MASKED_VALUE)).join(MASKED_VALUE);
 }
 
