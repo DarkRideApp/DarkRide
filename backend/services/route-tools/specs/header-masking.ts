@@ -22,8 +22,11 @@ const SECRET_HEADER_NAMES = new Set([
 /** Names that carry a secret by convention (tokens, sessions, signatures, keys, attestation). */
 const SECRET_HEADER_PATTERN = /auth|token|secret|passw|api[-_]?key|session|signature|credential|cookie|appcheck/i;
 
-/** Challenges name a scheme, not a secret; leave them readable. */
-const NOT_SECRET_HEADER_NAMES = new Set(['www-authenticate', 'proxy-authenticate']);
+/**
+ * Names that match the pattern but never carry a secret: challenges name a
+ * scheme, and the CORS credentials flag is only ever `true`.
+ */
+const NOT_SECRET_HEADER_NAMES = new Set(['www-authenticate', 'proxy-authenticate', 'access-control-allow-credentials']);
 
 /**
  * Headers whose value is a URL. They are not secret, but a URL can carry one,
