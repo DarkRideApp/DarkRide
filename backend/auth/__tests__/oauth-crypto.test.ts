@@ -44,6 +44,9 @@ describe('oauth-crypto', () => {
       expect(matchesRedirectUri(['http://127.0.0.1:0/cb'], 'http://127.0.0.1:55555/cb')).toBe(true);
       expect(matchesRedirectUri(['http://localhost/cb'], 'http://localhost:12345/cb')).toBe(true);
     });
+    it('IPv6 loopback: any port is allowed if host+path match', () => {
+      expect(matchesRedirectUri(['http://[::1]:1234/cb'], 'http://[::1]:5678/cb')).toBe(true);
+    });
     it('loopback: path mismatch fails', () => {
       expect(matchesRedirectUri(['http://127.0.0.1/cb'], 'http://127.0.0.1:1234/other')).toBe(false);
     });
