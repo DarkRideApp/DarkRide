@@ -11,6 +11,13 @@ vi.mock('fs/promises', async (importOriginal) => {
   return { ...actual, writeFile: vi.fn().mockResolvedValue(undefined) };
 });
 
+// httpGet/httpPost check the target host before fetching; answer "public" here without a DNS lookup.
+// The real check is covered in guarded-fetch.test.ts.
+vi.mock('../utils/private-host', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../utils/private-host')>()),
+  isPrivateHost: vi.fn(async () => false),
+}));
+
 // Mock global fetch
 const mockFetch = vi.fn();
 vi.stubGlobal('fetch', mockFetch);

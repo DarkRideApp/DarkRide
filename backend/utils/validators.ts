@@ -39,7 +39,7 @@ function ipv6Bytes(ip: string): number[] | null {
 /**
  * `[::1]` -> `::1`, and an IPv6 address that carries an IPv4 one -> that IPv4
  * address: IPv4-mapped (`::ffff:127.0.0.1`, `::ffff:7f00:1`), IPv4-compatible
- * (`::127.0.0.1`) and NAT64 (`64:ff9b::7f00:1`).
+ * (`::127.0.0.1`), IPv4-translated (`::ffff:0:127.0.0.1`) and NAT64 (`64:ff9b::7f00:1`).
  */
 export function normaliseIp(raw: string): string {
   const ip = raw.trim().toLowerCase().replace(/^\[/, '').replace(/\]$/, '');
@@ -48,6 +48,7 @@ export function normaliseIp(raw: string): string {
   const zero = (from: number, to: number) => b.slice(from, to).every((x) => x === 0);
   const v4 = b.slice(12).join('.');
   if (zero(0, 10) && b[10] === 255 && b[11] === 255) return v4; // ::ffff:0:0/96
+  if (zero(0, 8) && b[8] === 255 && b[9] === 255 && zero(10, 12)) return v4; // ::ffff:0:0:0/96 (IPv4-translated)
   if (zero(0, 12) && !zero(12, 15)) return v4; // ::a.b.c.d (but not :: or ::1)
   if (b[0] === 0 && b[1] === 0x64 && b[2] === 0xff && b[3] === 0x9b && zero(4, 12)) return v4; // 64:ff9b::/96
   return ip;
@@ -62,6 +63,8 @@ const NOT_PUBLIC = (() => {
   ] as const) list.addSubnet(net, prefix, 'ipv4');
   for (const [net, prefix] of [
     ['::', 128], ['::1', 128], ['fc00::', 7], ['fe80::', 10], ['fec0::', 10], ['ff00::', 8],
+    // Local-use NAT64 (RFC 8215) translates to whatever the local network chooses; documentation (RFC 3849).
+    ['64:ff9b:1::', 48], ['2001:db8::', 32],
   ] as const) list.addSubnet(net, prefix, 'ipv6');
   return list;
 })();
@@ -75,5 +78,10 @@ export function isPrivateIp(raw: string): boolean {
   const ip = normaliseIp(raw);
   const family = isIP(ip);
   if (family === 0) return false;
+  if (family === 6) {
+    // 6to4 (2002::/16) carries an IPv4 address in bytes 2-5; a relay may deliver it there.
+    const b = ipv6Bytes(ip);
+    if (b && b[0] === 0x20 && b[1] === 0x02 && NOT_PUBLIC.check(b.slice(2, 6).join('.'), 'ipv4')) return true;
+  }
   return NOT_PUBLIC.check(ip, family === 4 ? 'ipv4' : 'ipv6');
 }

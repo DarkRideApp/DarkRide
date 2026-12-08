@@ -23,11 +23,17 @@ const HTTP_PROXY_SCRIPT = `declare const http: any;
 export default async function() {
   await http.setProxy('none');
 }`;
+// Outbound HTTP needs no scope, but it is refused for private and loopback addresses, and the
+// test server is on loopback. So each call should get past the scope check and stop at the
+// address check. The script reports both outcomes in one error so the test can read them.
+const PRIVATE_ADDRESS_REFUSAL = 'Requests to private/internal network addresses are not allowed';
 const OUTBOUND_SCRIPT = `declare const http: any;
 export default async function(device: any) {
-  const a = await http.get('${API_BASE}/v1/auth/me');
-  const b = await device.httpGet('${API_BASE}/v1/auth/me');
-  if (a.status !== 200 || b.status !== 200) throw new Error('outbound request failed');
+  const outcomes: string[] = [];
+  for (const call of [() => http.get('${API_BASE}/v1/auth/me'), () => device.httpGet('${API_BASE}/v1/auth/me')]) {
+    try { await call(); outcomes.push('reached'); } catch (e: any) { outcomes.push(String(e?.message ?? e)); }
+  }
+  throw new Error('outcomes: ' + outcomes.join(' || '));
 }`;
 
 async function createScript(s: Session, name: string, code: string, ids: number[]): Promise<number> {
@@ -106,11 +112,14 @@ test.describe('Script access to credentials and proxies', () => {
         expect((await runScript(writer, adminHttp)).success).toBe(true);
       });
 
-      await test.step('outbound HTTP stays open to a script the writer saved', async () => {
+      await test.step('outbound HTTP needs no scope, and still never reaches a loopback address', async () => {
         const id = await createScript(writer, 'e2e writer outbound', OUTBOUND_SCRIPT, ids);
         const run = await runScript(writer, id);
-        expect(run.error).toBeUndefined();
-        expect(run.success).toBe(true);
+        expect(run.success).toBe(false);
+        expect(run.error).not.toContain('Insufficient scope');
+        const outcomes = (run.error ?? '').replace(/^[\s\S]*outcomes: /, '').split(' || ');
+        expect(outcomes).toHaveLength(2);
+        for (const outcome of outcomes) expect(outcome).toContain(PRIVATE_ADDRESS_REFUSAL);
       });
     } finally {
       for (const id of ids) await send(admin, 'delete', `/v1/automation/delete/${id}`);
