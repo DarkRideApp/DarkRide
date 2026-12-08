@@ -119,9 +119,18 @@ export const WS_MAX_LIMIT = 200;
 export const WS_DEFAULT_PAYLOAD_CHARS = 1000;
 export const WS_MAX_PAYLOAD_CHARS = 4000;
 
+/**
+ * Sent with every saved-traffic lookup: the url filter runs on the masked
+ * URL, the one these tools show, so a filter cannot test a guess at a masked
+ * value. Applied after the caller's inputs, so they cannot change it.
+ */
+const MATCH_MASKED = { match: 'masked' } as const;
+
 const SAVED_URL_CAVEAT =
   'The url filter is tried as a regular expression first and falls back to a plain substring only when it is not ' +
-  'a valid regex, so escape regex characters such as ? and . or pass a short distinctive fragment such as a path.';
+  'a valid regex, so escape regex characters such as ? and . or pass a short distinctive fragment such as a path. ' +
+  `It matches the URL as shown, with secret values already ${MASKED_VALUE}, so a masked value cannot be searched for. ` +
+  'On a very large saved-traffic list the match covers the newest entries only (list_saved_traffic then answers scanTruncated: true).';
 
 export const TRAFFIC_TOOLS: readonly RouteToolSpec[] = [
   {
@@ -189,6 +198,8 @@ export const TRAFFIC_TOOLS: readonly RouteToolSpec[] = [
     query: ['url', 'deviceId', 'offset'],
     // The route pages too; ask it for no more than the tool will show.
     queryFrom: (args) => ({ limit: String(clampInt(args.limit, SAVED_LIST_DEFAULT_LIMIT, 1, SAVED_LIST_MAX_LIMIT)) }),
+    // The tool shows masked URLs, so the url filter matches the masked URL too.
+    fixedQuery: MATCH_MASKED,
     mutates: false,
     shape: (data, args, body) => {
       const rows = Array.isArray(data) ? data : [];
@@ -207,6 +218,7 @@ export const TRAFFIC_TOOLS: readonly RouteToolSpec[] = [
         returned: items.length,
         nextOffset: next < total ? next : null,
         ...(items.length < wanted.length ? { stoppedForSize: true } : {}),
+        ...(meta.scanTruncated ? { scanTruncated: true } : {}),
       };
     },
   },
@@ -235,6 +247,7 @@ export const TRAFFIC_TOOLS: readonly RouteToolSpec[] = [
       required: ['url'],
     },
     query: ['url'],
+    fixedQuery: MATCH_MASKED,
     mutates: false,
     shape: (data) => formatSavedEntry(data, SAVED_LATEST_BODY_CHARS, SAVED_LATEST_HEADER_VALUE_CHARS),
   },
