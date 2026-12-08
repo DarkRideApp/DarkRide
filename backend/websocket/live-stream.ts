@@ -1,5 +1,5 @@
-import { exec, execFile, spawn, ChildProcess } from 'child_process';
-import { promisify } from 'util';
+import { spawn, ChildProcess } from 'child_process';
+import { adb, adbGlobal, adbShell, isDeviceSerial, shQuote, toInt } from '../services/adb-exec';
 import { statSync } from 'fs';
 import { randomUUID } from 'crypto';
 import { createConnection, createServer, Socket } from 'net';
@@ -19,8 +19,6 @@ import { ControlChannel, type HeldPointers, type InputStateReason } from './h264
 import { validateInputEvent, MAX_EVENTS_PER_MESSAGE } from './h264/input-events';
 import { GestureTracker, type LiveGesture } from '../services/ios/live-gesture';
 
-const execAsync = promisify(exec);
-const execFileAsync = promisify(execFile);
 
 const { log, error } = createLoggers('live-stream');
 
@@ -35,10 +33,10 @@ async function killDeviceProcess(deviceId: string, name: string, timeoutMs = 300
   // Also try with su for processes started as root (e.g. minitouch via su -c
   // on rooted devices) — the shell user can't signal root-owned processes.
   await Promise.all([
-    execAsync(`adb -s ${deviceId} shell pkill -9 -f ${name}`, { timeout: 3000 }).catch(() => {}),
-    execAsync(`adb -s ${deviceId} shell killall -9 ${name}`, { timeout: 3000 }).catch(() => {}),
-    execAsync(`adb -s ${deviceId} shell su -c 'pkill -9 -f ${name}'`, { timeout: 3000 }).catch(() => {}),
-    execAsync(`adb -s ${deviceId} shell su -c 'killall -9 ${name}'`, { timeout: 3000 }).catch(() => {}),
+    adbShell(deviceId, `pkill -9 -f ${name}`, { timeout: 3000 }).catch(() => {}),
+    adbShell(deviceId, `killall -9 ${name}`, { timeout: 3000 }).catch(() => {}),
+    adbShell(deviceId, `su -c 'pkill -9 -f ${name}'`, { timeout: 3000 }).catch(() => {}),
+    adbShell(deviceId, `su -c 'killall -9 ${name}'`, { timeout: 3000 }).catch(() => {}),
   ]);
 
   // Poll until process is gone. `pidof` is the most portable check
@@ -46,11 +44,11 @@ async function killDeviceProcess(deviceId: string, name: string, timeoutMs = 300
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     try {
-      const { stdout } = await execAsync(`adb -s ${deviceId} shell pidof ${name}`, { timeout: 2000 });
+      const { stdout } = await adbShell(deviceId, `pidof ${name}`, { timeout: 2000 });
       const pid = stdout.trim();
       if (!pid) break;
       // Still alive — try root kill by PID as last resort
-      await execAsync(`adb -s ${deviceId} shell su -c 'kill -9 ${pid}'`, { timeout: 2000 }).catch(() => {});
+      await adbShell(deviceId, `su -c 'kill -9 ${pid}'`, { timeout: 2000 }).catch(() => {});
     } catch {
       // pidof returns exit code 1 when no processes match — process is gone
       break;
@@ -67,8 +65,8 @@ async function killDeviceProcess(deviceId: string, name: string, timeoutMs = 300
 async function pushIfNeeded(deviceId: string, localPath: string, remotePath: string): Promise<boolean> {
   try {
     const localSize = statSync(localPath).size;
-    const { stdout } = await execAsync(
-      `adb -s ${deviceId} shell stat -c %s ${remotePath}`,
+    const { stdout } = await adbShell(
+      deviceId, `stat -c %s ${remotePath}`,
       { timeout: 3000 },
     );
     const remoteSize = parseInt(stdout.trim(), 10);
@@ -79,7 +77,7 @@ async function pushIfNeeded(deviceId: string, localPath: string, remotePath: str
   } catch {
     // File doesn't exist on device or stat failed — push needed
   }
-  await execAsync(`adb -s ${deviceId} push "${localPath}" ${remotePath}`);
+  await adb(deviceId, ['push', localPath, remotePath]);
   return true;
 }
 
@@ -362,8 +360,8 @@ function endAdbGesture(g: AdbGesture, x: number, y: number): void {
     const throwMs = 50; // short = fast = Android reads it as a flick
     const endX = Math.round(upX + vx * 0.10);
     const endY = Math.round(upY + vy * 0.10);
-    execAsync(
-      `adb -s ${g.deviceId} shell input swipe ${Math.round(upX)} ${Math.round(upY)} ${endX} ${endY} ${throwMs}`,
+    adbShell(
+      g.deviceId, `input swipe ${toInt(upX, -100_000, 100_000, 0)} ${toInt(upY, -100_000, 100_000, 0)} ${toInt(endX, -100_000, 100_000, 0)} ${toInt(endY, -100_000, 100_000, 0)} ${throwMs}`,
       { timeout: 5000 },
     ).catch((err: any) => error(`ADB fling swipe failed for ${g.deviceId}: ${err.message}`));
   }
@@ -684,9 +682,9 @@ async function getDeviceProperties(deviceId: string): Promise<DeviceProperties> 
   if (cached) return cached;
 
   const [archResult, apiResult, screenResult] = await Promise.all([
-    execAsync(`adb -s ${deviceId} shell getprop ro.product.cpu.abi`),
-    execAsync(`adb -s ${deviceId} shell getprop ro.build.version.sdk`),
-    execAsync(`adb -s ${deviceId} shell wm size`),
+    adbShell(deviceId, `getprop ro.product.cpu.abi`),
+    adbShell(deviceId, `getprop ro.build.version.sdk`),
+    adbShell(deviceId, `wm size`),
   ]);
 
   const arch = archResult.stdout.trim();
@@ -732,9 +730,9 @@ function clearDeviceStreamCache(deviceId: string): void {
   const ports = allocatedPorts.get(deviceId);
   if (ports) {
     // Clean up any lingering ADB forwards
-    if (ports.minicap) execAsync(`adb -s ${deviceId} forward --remove tcp:${ports.minicap}`).catch(() => {});
-    if (ports.minitouch) execAsync(`adb -s ${deviceId} forward --remove tcp:${ports.minitouch}`).catch(() => {});
-    if (ports.scrcpy) execAsync(`adb -s ${deviceId} forward --remove tcp:${ports.scrcpy}`).catch(() => {});
+    if (ports.minicap) adb(deviceId, ['forward', '--remove', `tcp:${ports.minicap}`]).catch(() => {});
+    if (ports.minitouch) adb(deviceId, ['forward', '--remove', `tcp:${ports.minitouch}`]).catch(() => {});
+    if (ports.scrcpy) adb(deviceId, ['forward', '--remove', `tcp:${ports.scrcpy}`]).catch(() => {});
     allocatedPorts.delete(deviceId);
   }
   previouslyStreamed.delete(deviceId);
@@ -759,7 +757,7 @@ async function startMinitouch(deviceId: string, stream: DeviceStream, props: Dev
     if (!props.binariesPushed) {
       const pushed = await pushIfNeeded(deviceId, minitouchPath, '/data/local/tmp/minitouch');
       if (pushed) {
-        await execAsync(`adb -s ${deviceId} shell chmod 755 /data/local/tmp/minitouch`);
+        await adbShell(deviceId, `chmod 755 /data/local/tmp/minitouch`);
       }
     }
 
@@ -794,9 +792,9 @@ async function startMinitouch(deviceId: string, stream: DeviceStream, props: Dev
     // Re-establish forward — remove stale entry then create fresh
     const { port: minitouchPort } = await getOrAllocatePort(deviceId, 'minitouch');
     // Remove both by port and by abstract name (either could be stale)
-    await execAsync(`adb -s ${deviceId} forward --remove tcp:${minitouchPort}`).catch(() => {});
-    await execAsync(`adb forward --remove tcp:${minitouchPort}`).catch(() => {});
-    await execAsync(`adb -s ${deviceId} forward tcp:${minitouchPort} localabstract:minitouch`);
+    await adb(deviceId, ['forward', '--remove', `tcp:${minitouchPort}`]).catch(() => {});
+    await adbGlobal(['forward', '--remove', `tcp:${minitouchPort}`]).catch(() => {});
+    await adb(deviceId, ['forward', `tcp:${minitouchPort}`, 'localabstract:minitouch']);
 
     stream.minitouchProcess = minitouchProcess;
     stream.minitouchPort = minitouchPort;
@@ -853,7 +851,7 @@ async function tryStartMinicap(deviceId: string, stream: DeviceStream, props: De
         pushIfNeeded(deviceId, minicapPaths.sharedLib, '/data/local/tmp/minicap.so'),
       ]);
       if (pushedBin) {
-        await execAsync(`adb -s ${deviceId} shell chmod 755 /data/local/tmp/minicap`);
+        await adbShell(deviceId, `chmod 755 /data/local/tmp/minicap`);
       }
     }
 
@@ -894,7 +892,7 @@ async function tryStartMinicap(deviceId: string, stream: DeviceStream, props: De
 
     const { port: minicapPort, isNew: needsForward } = await getOrAllocatePort(deviceId, 'minicap');
     if (needsForward) {
-      await execAsync(`adb -s ${deviceId} forward tcp:${minicapPort} localabstract:minicap`);
+      await adb(deviceId, ['forward', `tcp:${minicapPort}`, 'localabstract:minicap']);
     }
 
     stream.minicapProcess = minicapProcess;
@@ -945,8 +943,8 @@ function broadcastFrame(stream: DeviceStream, jpegData: Buffer): void {
  * polling fallback loop, where 2fps × per-device cost is hot.
  */
 async function captureFrameViaAdb(deviceId: string): Promise<Buffer> {
-  const { stdout } = await execAsync(
-    `adb -s ${deviceId} exec-out screencap -p`,
+  const { stdout } = await adb(
+    deviceId, ['exec-out', 'screencap', '-p'],
     { encoding: 'buffer' as any, maxBuffer: 50 * 1024 * 1024, timeout: 5000 },
   );
   return stdout as unknown as Buffer;
@@ -1391,9 +1389,9 @@ async function tryStartScrcpy(deviceId: string, stream: DeviceStream, props: Dev
 
     // Set up port forward — remove stale entries then create fresh
     const { port: scrcpyPort } = await getOrAllocatePort(deviceId, 'scrcpy');
-    await execAsync(`adb -s ${deviceId} forward --remove tcp:${scrcpyPort}`).catch(() => {});
-    await execAsync(`adb forward --remove tcp:${scrcpyPort}`).catch(() => {});
-    await execAsync(`adb -s ${deviceId} forward tcp:${scrcpyPort} localabstract:scrcpy`);
+    await adb(deviceId, ['forward', '--remove', `tcp:${scrcpyPort}`]).catch(() => {});
+    await adbGlobal(['forward', '--remove', `tcp:${scrcpyPort}`]).catch(() => {});
+    await adb(deviceId, ['forward', `tcp:${scrcpyPort}`, 'localabstract:scrcpy']);
 
     // Start scrcpy-server on device
     const bitrate = bitrateForTier(stream.bitrateState.tier);
@@ -1703,7 +1701,7 @@ async function startDeviceStream(deviceId: string, deviceManager: DeviceManager)
   // Wake the screen (but don't unlock — KEYCODE_MENU and wm dismiss-keyguard
   // cause display reconfigurations that kill scrcpy after ~2 seconds)
   try {
-    await execAsync(`adb -s ${deviceId} shell input keyevent KEYCODE_WAKEUP`, { timeout: 3000 });
+    await adbShell(deviceId, `input keyevent KEYCODE_WAKEUP`, { timeout: 3000 });
   } catch {
     // Device may not be connected yet — continue anyway
   }
@@ -1950,15 +1948,15 @@ function stopStream(deviceId: string, reason: StreamStopReason = 'stopped'): voi
   // Kill device-side processes explicitly — on Windows the adb shell
   // child may not propagate SIGHUP, leaving orphans holding the socket.
   // Try both shell user and root (su) kills for processes started via su -c.
-  execAsync(`adb -s ${deviceId} shell pkill -9 -f minitouch`, { timeout: 3000 }).catch(() => {});
-  execAsync(`adb -s ${deviceId} shell pkill -9 -f minicap`, { timeout: 3000 }).catch(() => {});
-  execAsync(`adb -s ${deviceId} shell su -c 'pkill -9 -f minitouch'`, { timeout: 3000 }).catch(() => {});
-  execAsync(`adb -s ${deviceId} shell su -c 'pkill -9 -f minicap'`, { timeout: 3000 }).catch(() => {});
+  adbShell(deviceId, `pkill -9 -f minitouch`, { timeout: 3000 }).catch(() => {});
+  adbShell(deviceId, `pkill -9 -f minicap`, { timeout: 3000 }).catch(() => {});
+  adbShell(deviceId, `su -c 'pkill -9 -f minitouch'`, { timeout: 3000 }).catch(() => {});
+  adbShell(deviceId, `su -c 'pkill -9 -f minicap'`, { timeout: 3000 }).catch(() => {});
 
   const killScrcpy = () => {
     scrcpyProcess?.kill();
-    execAsync(`adb -s ${deviceId} shell pkill -9 -f scrcpy`, { timeout: 3000 }).catch(() => {});
-    execAsync(`adb -s ${deviceId} shell su -c 'pkill -9 -f scrcpy'`, { timeout: 3000 }).catch(() => {});
+    adbShell(deviceId, `pkill -9 -f scrcpy`, { timeout: 3000 }).catch(() => {});
+    adbShell(deviceId, `su -c 'pkill -9 -f scrcpy'`, { timeout: 3000 }).catch(() => {});
   };
   if (controlSocket && lifted) {
     let done = false;
@@ -2609,8 +2607,13 @@ export function registerLiveStreamEndpoints(deviceManager: DeviceManager, iosDev
       return;
     }
 
+    if (!isDeviceSerial(deviceId)) {
+      socket.send(JSON.stringify({ type: 'error', error: 'Invalid device id' }));
+      return;
+    }
     deviceManager.recordInteraction(deviceId);
-    const duration = durationMs ?? 300;
+    // Every value below reaches the device shell: integers only.
+    const duration = toInt(durationMs, 1, 60_000, 300);
 
     // iOS: route swipe through WDA; refused until WebDriverAgent is up (see device-touch).
     if (isIosDevice(deviceId)) {
@@ -2642,8 +2645,8 @@ export function registerLiveStreamEndpoints(deviceManager: DeviceManager, iosDev
     } else {
       // ADB swipe fallback
       try {
-        await execAsync(
-          `adb -s ${deviceId} shell input swipe ${Math.round(startX)} ${Math.round(startY)} ${Math.round(endX)} ${Math.round(endY)} ${duration}`,
+        await adbShell(
+          deviceId, `input swipe ${toInt(startX, -100_000, 100_000, 0)} ${toInt(startY, -100_000, 100_000, 0)} ${toInt(endX, -100_000, 100_000, 0)} ${toInt(endY, -100_000, 100_000, 0)} ${duration}`,
           { timeout: 10000 },
         );
       } catch (err: any) {
@@ -2704,14 +2707,14 @@ export function registerLiveStreamEndpoints(deviceManager: DeviceManager, iosDev
       return;
     }
 
-    const keycode = NAV_KEYCODES[button];
+    const keycode = Object.hasOwn(NAV_KEYCODES, button) ? NAV_KEYCODES[button] : undefined;
     if (!keycode) {
       socket.send(JSON.stringify({ type: 'error', error: `Unknown nav button: ${button}` }));
       return;
     }
 
     try {
-      await execAsync(`adb -s ${deviceId} shell input keyevent ${keycode}`, { timeout: 5000 });
+      await adbShell(deviceId, `input keyevent ${keycode}`, { timeout: 5000 });
       socket.send(JSON.stringify({ type: 'device-nav-done', deviceId, button }));
     } catch (err: any) {
       error(`Nav button ${button} failed for ${deviceId}: ${err.message}`);
@@ -2753,12 +2756,12 @@ export function registerLiveStreamEndpoints(deviceManager: DeviceManager, iosDev
     }
 
     try {
-      const keycode = KEY_MAP[key];
+      const keycode = typeof key === 'string' && Object.hasOwn(KEY_MAP, key) ? KEY_MAP[key] : undefined;
       if (keycode) {
-        await execAsync(`adb -s ${deviceId} shell input keyevent ${keycode}`, { timeout: 5000 });
+        await adbShell(deviceId, `input keyevent ${keycode}`, { timeout: 5000 });
       } else if (key.length === 1) {
-        // Single character — use adb input text (execFile avoids shell parsing)
-        await execFileAsync('adb', ['-s', deviceId, 'shell', 'input', 'text', key], { timeout: 5000 });
+        // Single character. adb joins its arguments into one device shell line, so quote it for that shell.
+        await adbShell(deviceId, `input text ${shQuote(key)}`, { timeout: 5000 });
       } else {
         // Unknown special key — ignore
         return;
@@ -2774,14 +2777,14 @@ export function registerLiveStreamEndpoints(deviceManager: DeviceManager, iosDev
   (async () => {
     try {
       // Remove all ADB forwards in our port range — they persist across restarts
-      const { stdout: fwdList } = await execAsync('adb forward --list', { timeout: 5000 }).catch(() => ({ stdout: '' }));
+      const { stdout: fwdList } = await adbGlobal(['forward', '--list'], { timeout: 5000 }).catch(() => ({ stdout: '' }));
       let removed = 0;
       for (const line of fwdList.split('\n')) {
         const match = line.match(/tcp:(\d+)/);
         if (match) {
           const port = parseInt(match[1], 10);
           if (port >= STREAM_PORT_START && port <= STREAM_PORT_END) {
-            await execAsync(`adb forward --remove tcp:${port}`).catch(() => {});
+            await adbGlobal(['forward', '--remove', `tcp:${port}`]).catch(() => {});
             removed++;
           }
         }
@@ -2791,7 +2794,7 @@ export function registerLiveStreamEndpoints(deviceManager: DeviceManager, iosDev
       }
 
       // Mark devices for stale process cleanup on first stream start
-      const { stdout } = await execAsync('adb devices', { timeout: 5000 });
+      const { stdout } = await adbGlobal(['devices'], { timeout: 5000 });
       const lines = stdout.split('\n').filter(l => l.includes('\tdevice'));
       for (const line of lines) {
         const id = line.split('\t')[0];

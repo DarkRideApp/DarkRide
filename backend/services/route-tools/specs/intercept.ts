@@ -4,6 +4,7 @@ import { clampInt, maskHeaders } from './replay';
 import { MASKED_VALUE } from '../../secret-masking';
 import { maskCapturedUrl, maskSampleBody } from '../../captured-sample-masking';
 import { isSecretHeader, maskHeaderValue } from './header-masking';
+import { agentPathGlobRefusal } from '../../intercept-rule-policy';
 import {
   assertNoNewPlaceholder,
   countPlaceholders,
@@ -277,7 +278,7 @@ const RULE_SCHEMA = {
   description: 'One match rule; every field set must match (AND). Globs use * as the wildcard.',
   properties: {
     hostname: { type: 'string', description: 'Host glob, e.g. "api.example.com" or "*.example.com".' },
-    path: { type: 'string', description: 'Path glob, e.g. "/v1/orders/*".' },
+    path: { type: 'string', description: 'Path glob, e.g. "/v1/orders/*". * may stand only for a whole segment; ? and [ are refused.' },
     method: { type: 'string', description: 'HTTP method, e.g. "POST".' },
   },
 };
@@ -420,7 +421,21 @@ export const INTERCEPT_TOOLS: readonly RouteToolSpec[] = [
       },
       required: ['enabled'],
     },
-    body: ['enabled', 'rules', 'phases'],
+    // Agents may only use whole-segment wildcards in a path: a held flow shows the glob matched.
+    bodyFrom: (args) => {
+      const rules = Array.isArray(args.rules) ? args.rules : [];
+      rules.forEach((rule, i) => {
+        const r = rule && typeof rule === 'object' ? (rule as Record<string, unknown>) : {};
+        const refusal = agentPathGlobRefusal(r.path, `rules[${i}].path`);
+        if (refusal) throw new Error(refusal);
+        if (r.hostname !== undefined && r.hostname !== null && typeof r.hostname !== 'string') {
+          throw new Error(`rules[${i}].hostname must be a string`);
+        }
+      });
+      const body: Record<string, unknown> = {};
+      for (const k of ['enabled', 'rules', 'phases']) if (args[k] !== undefined) body[k] = args[k];
+      return body;
+    },
     mutates: true,
   },
 ];
