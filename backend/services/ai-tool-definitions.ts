@@ -32,6 +32,7 @@ import { lookupVersionMeta, analysisDir as getAnalysisDir, analysisDbPath, resol
 import { getNote, setNote, patchNoteSection } from './apk-notes';
 import type { SourceRegistry } from './apk-sources/registry';
 import type { RemoteApkSource } from './apk-sources/types';
+import { maskStoredLogs, withMaskedLogs } from './execution-log-masking';
 
 /**
  * Services available to AI tool implementations. Tools that need to mutate
@@ -193,7 +194,7 @@ export function registerAllTools(
         .where(eq(schema.automationSessions.id, params.sessionId))
         .all();
       if (rows.length === 0) return { error: 'Session not found' };
-      return rows[0];
+      return withMaskedLogs(rows[0]);
     },
   });
 
@@ -294,7 +295,7 @@ export function registerAllTools(
         .where(eq(schema.automationSessions.id, params.sessionId))
         .all();
       if (rows.length === 0) return { error: 'Session not found' };
-      const raw = rows[0].logs;
+      const raw = maskStoredLogs(rows[0].logs);
       if (!raw) return [];
       try {
         return JSON.parse(raw);

@@ -17,6 +17,22 @@ declare global {
   }
 }
 
+const ANONYMOUS = Symbol.for('darkride.anonymousAllowlisted');
+
+/** Record that the auth middleware let this request through an allow-listed path with no caller. */
+function markAnonymous(req: Request): void {
+  (req as any)[ANONYMOUS] = true;
+}
+
+/**
+ * True when the auth middleware passed this request anonymously because its
+ * path is allow-listed. A route that names a scope must then refuse it: the
+ * allow-list opens a path, never a scope.
+ */
+export function isAnonymousAllowlisted(req: Request): boolean {
+  return (req as any)[ANONYMOUS] === true;
+}
+
 export function createAuthMiddleware(
   db: BetterSQLite3Database<any>,
   allowlist: Array<string | RegExp>,
@@ -69,7 +85,7 @@ export function createAuthMiddleware(
     const bearer = authenticateBearer(db, req.headers.authorization);
     if (bearer) {
       if (!bearer.ok) {
-        if (isAllowlisted) { next(); return; }
+        if (isAllowlisted) { markAnonymous(req); next(); return; }
         res.status(401).json({ success: false, error: bearer.error });
         return;
       }
@@ -114,6 +130,7 @@ export function createAuthMiddleware(
 
     // No valid auth — reject unless allowlisted
     if (isAllowlisted) {
+      markAnonymous(req);
       next();
       return;
     }

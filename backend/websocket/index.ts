@@ -13,6 +13,7 @@ import { cleanupSocket } from './ai-chat-handlers';
 import { authenticateBearer, BEARER_BROADCAST_ALLOW, isBearerVia, mayReachUnscoped, UNSCOPED_DENIED_REPLY, type AuthUser } from '../auth/bearer';
 import { wsActionAccessAllowed } from '../api/endpoint-scope-policy';
 import { runWithCaller } from '../auth/request-caller';
+import { isDeviceSerial } from '../services/adb-exec';
 
 const { log, error } = createLoggers('websocket');
 
@@ -319,6 +320,13 @@ export function setupWebSocket(
           socket,
           (socket as any).authUser,
         );
+        return;
+      }
+
+      // A device id reaches adb and device shells: refuse any that is not a plain serial or UDID.
+      const wsDeviceId = message.deviceId;
+      if (wsDeviceId !== undefined && wsDeviceId !== null && wsDeviceId !== '' && !isDeviceSerial(wsDeviceId)) {
+        socket.send(JSON.stringify({ type: 'error', error: 'Invalid device id' }));
         return;
       }
 
