@@ -5,6 +5,7 @@ import { stat } from 'fs/promises';
 import { join, resolve } from 'path';
 import { getDataRoot } from '../config/paths';
 import { registerEndpoint } from './api-service';
+import { withMaskedLogs } from '../services/execution-log-masking';
 import { scopeMatches } from '../auth/scope-matcher';
 import { automations, automationAuthors, automationSessions, screenshots, capturedTraffic, websocketMessages, apiEndpointSessions } from '../db/schema';
 import { claimAutomation, claimUnclaimed, listUnclaimed } from '../services/automation-authors';
@@ -645,7 +646,7 @@ export function registerAutomationEndpoints(
     }
 
     const results = query.all();
-    res.json({ success: true, data: { items: results, total, managedTotal, limit: limit || results.length, offset } });
+    res.json({ success: true, data: { items: results.map(withMaskedLogs), total, managedTotal, limit: limit || results.length, offset } });
   }, { requires: ['core.automations:read'] });
 
   // GET /v1/automation/sessions/:id — session history for a specific automation
@@ -684,7 +685,7 @@ export function registerAutomationEndpoints(
       results = results.filter((s) => s.startedAt && s.startedAt <= end);
     }
 
-    res.json({ success: true, data: results });
+    res.json({ success: true, data: results.map(withMaskedLogs) });
   }, { requires: ['core.automations:read'] });
 
   // GET /v1/automation/session/:sessionId — full session detail
@@ -724,13 +725,16 @@ export function registerAutomationEndpoints(
       .where(eq(websocketMessages.sessionId, sessionId))
       .all();
 
+    // Captured traffic and frames hold the app's real values: they need core.traffic:read, as the MCP tools do.
+    const mayReadTraffic = !!req.authUser && scopeMatches(req.authUser.effectiveScopes, 'core.traffic:read');
     res.json({
       success: true,
       data: {
-        session,
+        session: withMaskedLogs(session),
         screenshots: sessionScreenshots,
-        traffic: sessionTraffic,
-        wsMessages,
+        traffic: mayReadTraffic ? sessionTraffic : [],
+        wsMessages: mayReadTraffic ? wsMessages : [],
+        ...(mayReadTraffic ? {} : { trafficHidden: true }),
       },
     });
   }, { requires: ['core.automations:read'] });
@@ -870,7 +874,7 @@ export function registerAutomationEndpoints(
     if (!found) {
       res.status(404).json({ success: false, error: 'Session not found' });
     }
-  }, { requires: ['core.automations:read'] });
+  }, { requires: ['core.automations:read', 'core.traffic:read'] });
 
   // GET /v1/automation/session/:sessionId/export/zip
   registerEndpoint('GET', '/v1/automation/session/:sessionId/export/zip', async (req, res) => {
@@ -884,7 +888,7 @@ export function registerAutomationEndpoints(
     if (!found) {
       res.status(404).json({ success: false, error: 'Session not found' });
     }
-  }, { requires: ['core.automations:read'] });
+  }, { requires: ['core.automations:read', 'core.traffic:read'] });
 
   // POST /v1/automation/session/import/har — import session from HAR JSON
   registerEndpoint('POST', '/v1/automation/session/import/har', (req, res) => {

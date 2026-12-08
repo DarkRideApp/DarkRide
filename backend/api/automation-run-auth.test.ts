@@ -130,3 +130,42 @@ describe('an allow-listed path never opens a scoped route', () => {
     expect((await request(fresh).get('/v1/auth/scoped-probe').set('Cookie', session(['core.admin:*']))).status).toBe(200);
   });
 });
+
+describe('session routes and captured traffic', () => {
+  function sessionWithTraffic() {
+    const a = automation();
+    const s = db.insert(schema.automationSessions).values({
+      automationId: a.id, deviceId: 'emulator-5554', status: 'success', triggerType: 'manual', startedAt: new Date(),
+      logs: JSON.stringify([{ method: 'getCredentials', params: {}, result: { username: 'a', password: 's3cret-old-log' }, durationMs: 1 }]),
+    }).returning().get();
+    db.insert(schema.capturedTraffic).values({
+      sessionId: s.id, deviceId: 'emulator-5554', requestMethod: 'GET', requestUrl: 'https://api.example/me',
+      requestHeaders: JSON.stringify({ Authorization: 'Bearer real-traffic-token' }), capturedAt: new Date(),
+    }).run();
+    return s.id;
+  }
+
+  it('shows traffic only to core.traffic:read, and masks logs written before masking existed', async () => {
+    const id = sessionWithTraffic();
+    const reader = await request(app).get(`/v1/automation/session/${id}`).set('Cookie', session(['core.automations:read']));
+    expect(reader.status).toBe(200);
+    expect(reader.body.data.traffic).toEqual([]);
+    expect(reader.body.data.trafficHidden).toBe(true);
+    expect(JSON.stringify(reader.body)).not.toContain('real-traffic-token');
+    expect(JSON.stringify(reader.body)).not.toContain('s3cret-old-log');
+    const list = await request(app).get('/v1/automation/sessions').set('Cookie', session(['core.automations:read']));
+    expect(JSON.stringify(list.body)).not.toContain('s3cret-old-log');
+
+    const both = await request(app).get(`/v1/automation/session/${id}`).set('Cookie', session(['core.automations:read', 'core.traffic:read']));
+    expect(both.body.data.traffic).toHaveLength(1);
+  });
+
+  it('exports HAR and zip only for core.traffic:read', async () => {
+    const id = sessionWithTraffic();
+    const reader = session(['core.automations:read']);
+    expect((await request(app).get(`/v1/automation/session/${id}/export/har`).set('Cookie', reader)).status).toBe(403);
+    expect((await request(app).get(`/v1/automation/session/${id}/export/zip`).set('Cookie', reader)).status).toBe(403);
+    const both = session(['core.automations:read', 'core.traffic:read']);
+    expect((await request(app).get(`/v1/automation/session/${id}/export/har`).set('Cookie', both)).status).toBe(200);
+  });
+});
