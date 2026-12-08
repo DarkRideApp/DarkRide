@@ -8,6 +8,19 @@ import { useSortableTable } from '@darkrideapp/plugin-sdk/react';
 import { SortableHeader } from '@darkrideapp/plugin-sdk/react';
 import { useAuthOptional } from '@darkrideapp/plugin-sdk/react';
 import { AccessDenied } from '../components/auth/AccessDenied';
+import { formatBytes } from '../utils/format';
+
+/** Decoded size of a base64 string. */
+function base64Bytes(b64: string): number {
+  const pad = b64.endsWith('==') ? 2 : b64.endsWith('=') ? 1 : 0;
+  return Math.max(0, Math.floor((b64.length * 3) / 4) - pad);
+}
+
+/** "First 1.0 MB of 4.8 MB kept in history", using the server's per-entry limit when it sent one. */
+function keptNote(kept: number | null, total: number | null | undefined): string {
+  const of = total != null ? ` of ${formatBytes(total)}` : '';
+  return kept ? `First ${formatBytes(kept)}${of} kept in history.` : `Only the first part${of} kept in history.`;
+}
 
 interface ActiveRequest {
   id: string;
@@ -66,6 +79,7 @@ export function ProxiedRequests() {
   const [history, setHistory] = useState<HistoryEntry[]>([]);
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [stats, setStats] = useState({ queued: 0, active: 0, completed: 0, failed: 0 });
+  const [historyBodyMax, setHistoryBodyMax] = useState<number | null>(null);
   const [, setTick] = useState(0);
   const timerRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
@@ -93,6 +107,7 @@ export function ProxiedRequests() {
       const data = res.body?.data;
       if (data) {
         setStats(s => ({ ...s, queued: data.queueLength || 0, active: data.activeCount || 0 }));
+        if (typeof data.historyBodyMaxBytes === 'number') setHistoryBodyMax(data.historyBodyMaxBytes);
       }
     }).catch(() => {});
   }, [ws, ws.connected]);
@@ -311,7 +326,7 @@ export function ProxiedRequests() {
                             <h4>Request Body</h4>
                             {e.bodyTruncated && (
                               <p style={{ fontSize: 12, color: 'var(--text-muted)' }} data-testid={`body-truncated-${e.id}`}>
-                                First 1 MB of {e.bodyBytes} bytes kept in history.
+                                {keptNote(historyBodyMax, e.bodyBytes)}
                               </p>
                             )}
                             <pre>{e.bodyTruncated ? e.body : tryPrettyJson(e.body)}</pre>
@@ -328,7 +343,7 @@ export function ProxiedRequests() {
                             <h4>Response Body</h4>
                             {e.responseBodyTruncated && (
                               <p style={{ fontSize: 12, color: 'var(--text-muted)' }} data-testid={`response-truncated-${e.id}`}>
-                                First 1 MB of {e.responseBodyBytes} bytes kept in history.
+                                {keptNote(historyBodyMax, e.responseBodyBytes)}
                               </p>
                             )}
                             <pre>{e.responseBodyTruncated ? e.responseBody : tryPrettyJson(e.responseBody)}</pre>
@@ -336,7 +351,7 @@ export function ProxiedRequests() {
                         ) : e.responseBodyBase64 ? (
                           <>
                             <h4>Response Body</h4>
-                            <pre>(binary, {e.responseBodyBytes ?? Math.ceil((e.responseBodyBase64.length * 3) / 4)} bytes base64{e.responseBodyTruncated ? ', first 1 MB kept in history' : ''})</pre>
+                            <pre>(binary, {e.responseBodyBytes ?? base64Bytes(e.responseBodyBase64)} bytes{e.responseBodyTruncated ? `. ${keptNote(historyBodyMax, null)}` : ''})</pre>
                           </>
                         ) : null}
                       </div>

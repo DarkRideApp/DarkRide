@@ -63,7 +63,7 @@ const mockHistory = [
   },
 ];
 
-const mockStatus = { queueLength: 0, activeCount: 0, maxConcurrency: 5 };
+const mockStatus = { queueLength: 0, activeCount: 0, maxConcurrency: 5, historyBodyMaxBytes: 1024 * 1024 };
 
 function createMockWs(historyData = mockHistory, statusData = mockStatus): WebSocketContextValue {
   return {
@@ -181,7 +181,7 @@ describe('ProxiedRequests', () => {
     await waitFor(() => {
       const detail = screen.getByTestId('detail-req_3');
       expect(detail.textContent).toContain('binary');
-      expect(detail.textContent).toContain('bytes base64');
+      expect(detail.textContent).toContain('(binary, 8 bytes)');
     });
   });
 
@@ -200,8 +200,8 @@ describe('ProxiedRequests', () => {
     await waitFor(() => screen.getByTestId('row-req_big'));
     fireEvent.click(screen.getByTestId('row-req_big'));
     await waitFor(() => {
-      expect(screen.getByTestId('body-truncated-req_big').textContent).toContain('5000000 bytes');
-      expect(screen.getByTestId('response-truncated-req_big').textContent).toContain('40000000 bytes');
+      expect(screen.getByTestId('body-truncated-req_big').textContent).toBe('First 1.0 MB of 4.8 MB kept in history.');
+      expect(screen.getByTestId('response-truncated-req_big').textContent).toBe('First 1.0 MB of 38.1 MB kept in history.');
       expect(screen.getByTestId('detail-req_big').textContent).toContain('{"partial');
     });
   });
@@ -214,7 +214,17 @@ describe('ProxiedRequests', () => {
     await waitFor(() => {
       const detail = screen.getByTestId('detail-req_bin');
       expect(detail.textContent).toContain('3000000 bytes');
-      expect(detail.textContent).toContain('first 1 MB kept in history');
+      expect(detail.textContent).toContain('First 1.0 MB kept in history');
+    });
+  });
+
+  it('falls back to plain words when the server sends no history limit', async () => {
+    const big = { ...mockHistory[0], id: 'req_nolimit', responseBody: '{"p', responseBodyTruncated: true, responseBodyBytes: 2 * 1024 * 1024 };
+    renderPage(createMockWs([big] as any, { queueLength: 0, activeCount: 0, maxConcurrency: 5 } as any));
+    await waitFor(() => screen.getByTestId('row-req_nolimit'));
+    fireEvent.click(screen.getByTestId('row-req_nolimit'));
+    await waitFor(() => {
+      expect(screen.getByTestId('response-truncated-req_nolimit').textContent).toBe('Only the first part of 2.0 MB kept in history.');
     });
   });
 

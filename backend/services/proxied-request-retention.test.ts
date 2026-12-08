@@ -29,6 +29,16 @@ function bodyFor(kind: string, n: number, tag: string): { type: string; data: Bu
 beforeAll(async () => {
   server = http.createServer((req, res) => {
     const u = new URL(req.url!, 'http://127.0.0.1');
+    if (u.pathname === '/hang') return; // never answers; the request times out
+    if (u.pathname === '/bintext') {
+      // Binary bytes labelled as text: decoded as UTF-8 they become a two-byte string full of U+FFFD.
+      const n = Number(u.searchParams.get('n'));
+      const b = Buffer.alloc(n);
+      for (let i = 0; i < n; i++) b[i] = 0x80 + (i % 0x40);
+      res.writeHead(200, { 'Content-Type': 'text/plain' });
+      res.end(b);
+      return;
+    }
     if (u.pathname === '/bomb') {
       // 64 MB of zeros gzipped to well under the wire cap.
       const gz = zlib.gzipSync(Buffer.alloc(64 * 1024 * 1024));
@@ -62,22 +72,23 @@ function bytes(s: string | null | undefined): number {
 function heldBytes(service: ProxiedRequestService, jobIds: string[]): number {
   const seen = new Set<string>();
   let n = 0;
-  const add = (s: string | null | undefined, key: string) => {
+  // Heap: 2 bytes per UTF-16 unit for text, 1 per character for (ASCII) base64.
+  const add = (s: string | null | undefined, key: string, perChar: number) => {
     if (!s) return;
     if (seen.has(key + '|' + s.length)) return;
     seen.add(key + '|' + s.length);
-    n += bytes(s);
+    n += s.length * perChar;
   };
   for (const h of service.getHistory()) {
-    add(h.body, `req:${h.id}`);
-    add(h.responseBody, `res:${h.id}`);
-    add(h.responseBodyBase64, `res:${h.id}`);
+    add(h.body, `req:${h.id}`, 2);
+    add(h.responseBody, `res:${h.id}`, 2);
+    add(h.responseBodyBase64, `res:${h.id}`, 1);
   }
   for (const id of jobIds) {
     const j = service.getJob(id);
     if (j?.result) {
-      add(j.result.body, `res:job:${id}`);
-      add(j.result.bodyBase64, `res:job:${id}`);
+      add(j.result.body, `res:job:${id}`, 2);
+      add(j.result.bodyBase64, `res:job:${id}`, 1);
     }
   }
   return n;
@@ -189,13 +200,16 @@ describe('ProxiedRequestService retained memory', () => {
     for (const h of history) expect(h.responseBodyTruncated).toBe(true);
   });
 
-  it('counts bytes, not string length', async () => {
-    // 3-byte characters: length is a third of the byte size.
-    for (let i = 0; i < 20; i++) await send(`/utf8?n=200000&tag=u${i}`);
+  it('counts heap at 2 bytes per text character, never less', async () => {
+    // '€' is 3 UTF-8 bytes but one UTF-16 unit; ASCII is 1 UTF-8 byte but V8 may still hold 2.
+    for (let i = 0; i < 5; i++) await send(`/utf8?n=60000&tag=u${i}`);
+    for (let i = 0; i < 5; i++) await send(`/text?n=40000&tag=a${i}`);
+    const held = heldBytes(service, []);
+    expect(service.getStatus().retainedBytes).toBeGreaterThanOrEqual(held);
     expect(service.getStatus().retainedBytes).toBeLessThanOrEqual(BUDGET);
-    expect(heldBytes(service, [])).toBeLessThanOrEqual(BUDGET);
-    // ENTRY_CAP bytes of '€' is a third as many characters; a length-based count would keep three times as many.
-    expect(service.getHistory().length).toBeLessThanOrEqual(Math.ceil(BUDGET / ENTRY_CAP));
+    const ascii = service.getHistory().find((h) => h.url.includes('tag=a4'))!;
+    // 40000 ASCII bytes count as 80000, not 40000.
+    expect(service.getStatus().retainedBytes).toBeGreaterThanOrEqual(ascii.responseBody!.length * 2);
   });
 
   it('keeps async results whole until they are evicted, then answers expired', async () => {
@@ -233,8 +247,54 @@ describe('ProxiedRequestService retained memory', () => {
     // The same string, not a copy.
     expect(h.responseBody).toBe(j.result!.body);
     const retained = service.getStatus().retainedBytes;
-    expect(retained).toBeGreaterThanOrEqual(40000);
-    expect(retained).toBeLessThan(40000 + 4000);
+    // 40000 characters at 2 bytes each, once; two copies would be 160000.
+    expect(retained).toBeGreaterThanOrEqual(80000);
+    expect(retained).toBeLessThan(80000 + 4000);
+  });
+
+  it('keeps an async result bigger than the whole budget as metadata only, without wiping history', async () => {
+    for (let i = 0; i < 3; i++) await send(`/text?n=20000&tag=k${i}`);
+    const before = service.getHistory().map((h) => h.id);
+    const job = sendAsync('/bintext?n=400000');
+    await waitForJobs(service, [job.id]);
+
+    const history = service.getHistory();
+    // The earlier entries are all still there.
+    for (const id of before) expect(history.some((h) => h.id === id)).toBe(true);
+    const [big] = history;
+    expect(big.url).toContain('/bintext');
+    expect(big.responseBody).toBeNull();
+    expect(big.responseBodyTruncated).toBe(true);
+    expect(big.responseBodyBytes).toBe(400000 * 3); // every byte decodes to U+FFFD, 3 bytes in UTF-8
+    const j = service.getJob(job.id)!;
+    expect(j.status).toBe('expired');
+    expect(j.result).toBeNull();
+    expect(j.error).toMatch(/larger than the memory budget/);
+    expect(service.getStatus().retainedBytes).toBeLessThanOrEqual(BUDGET);
+  });
+
+  it('refuses to queue past its request limit, by count and by body bytes', async () => {
+    const tight = new ProxiedRequestService(createTestDb() as any, {
+      maxConcurrency: 1,
+      isPrivateHost: async () => false,
+      connectLookup: null,
+      maxQueuedRequests: 2,
+      queueBodyBudgetBytes: 2000,
+    });
+    const hang = (body?: string) =>
+      ({ url: `http://127.0.0.1:${port}/hang`, method: 'POST', body, timeout: 1000, proxy: { type: 'direct' } }) as any;
+    try {
+      tight.submitRequest(hang(), true); // runs
+      tight.submitRequest(hang('x'.repeat(600)), true); // waits: 1200 of 2000
+      expect(() => tight.submitRequest(hang('y'.repeat(600)), true)).toThrow(/queue is full.*bodies/i);
+      await expect(tight.submitRequest(hang('y'.repeat(600)), false)).rejects.toMatchObject({ status: 429 });
+      tight.submitRequest(hang('z'), true); // waits: 2 queued
+      expect(() => tight.submitRequest(hang(), true)).toThrow(/queue is full \(2 waiting, limit 2\)/i);
+      expect(tight.queueRoomError([hang()])).toMatch(/full/);
+      expect(tight.getStatus().queuedBodyBytes).toBe(1202);
+    } finally {
+      tight.stop();
+    }
   });
 
   it('keeps a failed job\'s reason when the budget drops it', async () => {
@@ -248,6 +308,19 @@ describe('ProxiedRequestService retained memory', () => {
     expect(j.error).not.toMatch(/expired/i);
   });
 
+  it('keeps a failed job\'s reason past its time limit', async () => {
+    const failed = service.submitRequest({ url: 'http://127.0.0.1:1/nothing', proxy: { type: 'direct' }, timeout: 1000 } as any, true) as ProxiedJob;
+    await waitForJobs(service, [failed.id]);
+    const reason = service.getJob(failed.id)!.error;
+    service.getJob(failed.id)!.completedAt = new Date(Date.now() - 11 * 60 * 1000).toISOString();
+    (service as any).cleanupJobs();
+    expect(service.getJob(failed.id)!.status).toBe('failed');
+    expect(service.getJob(failed.id)!.error).toBe(reason);
+    service.getJob(failed.id)!.completedAt = new Date(Date.now() - 61 * 60 * 1000).toISOString();
+    (service as any).cleanupJobs();
+    expect(service.getJob(failed.id)).toBeNull();
+  });
+
   it('turns a job past its time limit into an expired answer and frees its bytes', async () => {
     const job = sendAsync('/text?n=150000&tag=old');
     await waitForJobs(service, [job.id]);
@@ -255,7 +328,12 @@ describe('ProxiedRequestService retained memory', () => {
     const before = service.getStatus().retainedBytes;
     expect(before).toBeGreaterThan(150000);
 
-    service.getJob(job.id)!.createdAt = new Date(Date.now() - 11 * 60 * 1000).toISOString();
+    // Queued long ago but finished just now: still kept, the time runs from completion.
+    service.getJob(job.id)!.createdAt = new Date(Date.now() - 20 * 60 * 1000).toISOString();
+    (service as any).cleanupJobs();
+    expect(service.getJob(job.id)!.status).toBe('completed');
+
+    service.getJob(job.id)!.completedAt = new Date(Date.now() - 11 * 60 * 1000).toISOString();
     (service as any).cleanupJobs();
 
     const j = service.getJob(job.id)!;
@@ -269,7 +347,7 @@ describe('ProxiedRequestService retained memory', () => {
     expect(service.getHistory()[0].responseBodyBytes).toBe(150000);
 
     // The tombstone itself goes after an hour; then the id is unknown.
-    j.createdAt = new Date(Date.now() - 61 * 60 * 1000).toISOString();
+    j.completedAt = new Date(Date.now() - 61 * 60 * 1000).toISOString();
     (service as any).cleanupJobs();
     expect(service.getJob(job.id)).toBeNull();
   });
@@ -287,9 +365,42 @@ describe('ProxiedRequestService retained memory defaults', () => {
   it('uses a total budget that holds one maximum binary response', async () => {
     const mod = await import('./proxied-request-service');
     // 50 MB of binary is about 67 MB of base64.
-    expect(mod.RETAINED_BODY_BUDGET_BYTES).toBeGreaterThanOrEqual(Math.ceil((50 * 1024 * 1024 * 4) / 3) + 1024 * 1024);
+    // 50 MB of text counts as up to 100 MB of heap; 50 MB of binary is ~67 MB of base64.
+    expect(mod.MAX_RESPONSE_HEAP_BYTES).toBe(100 * 1024 * 1024);
+    expect(mod.RETAINED_BODY_BUDGET_BYTES).toBeGreaterThanOrEqual(mod.MAX_RESPONSE_HEAP_BYTES + 4 * 1024 * 1024);
+    expect(mod.SYNC_BATCH_INFLIGHT_BUDGET_BYTES / mod.MAX_RESPONSE_HEAP_BYTES).toBeGreaterThanOrEqual(1);
     expect(mod.HISTORY_BODY_MAX_BYTES).toBe(1024 * 1024);
     const s = new ProxiedRequestService(createTestDb() as any);
     expect(s.getStatus().retainedBudgetBytes).toBe(mod.RETAINED_BODY_BUDGET_BYTES);
   });
+});
+
+describe('ProxiedRequestService retained memory with the default budget', () => {
+  it('a 50 MB binary body labelled text/plain does not wipe the history', async () => {
+    const mod = await import('./proxied-request-service');
+    const service = new ProxiedRequestService(createTestDb() as any, {
+      maxConcurrency: 1,
+      isPrivateHost: async () => false,
+      connectLookup: null,
+    });
+    try {
+      const small: string[] = [];
+      for (let i = 0; i < 5; i++) {
+        await service.submitRequest({ url: `http://127.0.0.1:${port}/text?n=1000&tag=d${i}`, proxy: { type: 'direct' } } as any, false);
+      }
+      for (const h of service.getHistory()) small.push(h.id);
+
+      const job = service.submitRequest({ url: `http://127.0.0.1:${port}/bintext?n=${50 * 1024 * 1024 - 1}`, proxy: { type: 'direct' } } as any, true) as ProxiedJob;
+      await waitForJobs(service, [job.id]);
+
+      const history = service.getHistory();
+      for (const id of small) expect(history.some((h) => h.id === id)).toBe(true);
+      expect(service.getStatus().retainedBytes).toBeLessThanOrEqual(mod.RETAINED_BODY_BUDGET_BYTES);
+      // 50M U+FFFD characters are 100 MB of heap: under the budget, so the caller can still fetch it.
+      expect(service.getJob(job.id)!.status).toBe('completed');
+      expect(service.getJob(job.id)!.result!.body!.length).toBe(50 * 1024 * 1024 - 1);
+    } finally {
+      service.stop();
+    }
+  }, 30000);
 });

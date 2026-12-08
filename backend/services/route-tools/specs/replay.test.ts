@@ -51,6 +51,10 @@ class FakeService {
     }
     return Promise.resolve(this.response);
   }
+  // The route's memory limits, as the real service exposes them.
+  syncBatchBodyBudgetBytes = 128 * 1024 * 1024;
+  syncBatchMaxConcurrency = 5;
+  queueRoomError(_requests: unknown[]): string | null { return null; }
   getJob(id: string) { return this.jobs.get(id) ?? null; }
   getStatus() { return { queueLength: 2, activeCount: 1, maxConcurrency: 5 }; }
   getHistory(limit?: number) { return limit ? this.history.slice(0, limit) : this.history; }

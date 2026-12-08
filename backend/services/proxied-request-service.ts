@@ -54,6 +54,22 @@ const MAX_RESPONSE_SIZE = 50 * 1024 * 1024; // 50MB, on the wire and after decom
 export const RETAINED_BODY_BUDGET_BYTES = 128 * 1024 * 1024;
 export const HISTORY_BODY_MAX_BYTES = 1024 * 1024;
 export const SYNC_BATCH_BODY_BUDGET_BYTES = 128 * 1024 * 1024;
+/**
+ * Heap one finished response can take, as counted here: 50 MB of text is at
+ * most 50M UTF-16 units (2 bytes each), and 50 MB of binary is ~67 MB of base64.
+ */
+export const MAX_RESPONSE_HEAP_BYTES = 2 * MAX_RESPONSE_SIZE;
+/**
+ * Responses a synchronous batch may have in flight at once, as heap. The batch's
+ * concurrency is capped at SYNC_BATCH_INFLIGHT_BUDGET_BYTES / MAX_RESPONSE_HEAP_BYTES (5).
+ */
+export const SYNC_BATCH_INFLIGHT_BUDGET_BYTES = 512 * 1024 * 1024;
+/** Most requests waiting in the queue, across all callers. */
+export const MAX_QUEUED_REQUESTS = 1000;
+/** Most request-body heap the waiting requests may hold together. */
+export const QUEUE_BODY_BUDGET_BYTES = 256 * 1024 * 1024;
+/** History keeps at most this much of a URL when a whole entry is over the budget. */
+const CLIPPED_URL_CHARS = 2048;
 const MAX_HISTORY = 200;
 /** A finished job keeps its result this long (from creation). */
 const COMPLETED_JOB_TTL_MS = 10 * 60 * 1000;
@@ -64,6 +80,17 @@ const EXPIRED_JOB_TTL_MS = 60 * 60 * 1000;
 
 export const JOB_EXPIRED_MESSAGE =
   'Result expired: finished results are kept for about 10 minutes and within a memory budget, oldest dropped first. Send the request again.';
+export const JOB_TOO_LARGE_MESSAGE =
+  'Result not kept: this response alone is larger than the memory budget for finished results. Send it without async to get the body.';
+
+/** The queue is full (by count or by request-body bytes). Routes answer it with 429. */
+export class ProxiedQueueFullError extends Error {
+  readonly status = 429;
+  constructor(message: string) {
+    super(message);
+    this.name = 'ProxiedQueueFullError';
+  }
+}
 
 /**
  * Read-only view of active capture egress. CaptureSessionManager implements
@@ -132,14 +159,23 @@ interface RetainedRecord {
   bytes: number;
 }
 
-function strBytes(s: string | null | undefined): number {
-  return s ? Buffer.byteLength(s, 'utf8') : 0;
+/**
+ * Upper bound on the V8 heap a string takes: 2 bytes per UTF-16 unit. A string
+ * of only Latin-1 characters takes half that, so this never undercounts.
+ */
+export function heapBytes(s: string | null | undefined): number {
+  return s ? s.length * 2 : 0;
+}
+
+/** Base64 is ASCII, so V8 stores it one byte per character. */
+function base64HeapBytes(s: string | null | undefined): number {
+  return s ? s.length : 0;
 }
 
 function headerBytes(h: Record<string, string> | null | undefined): number {
   if (!h) return 0;
   let n = 0;
-  for (const [k, v] of Object.entries(h)) n += strBytes(k) + strBytes(v);
+  for (const [k, v] of Object.entries(h)) n += heapBytes(k) + heapBytes(v);
   return n;
 }
 
@@ -201,6 +237,10 @@ export interface ProxiedRequestServiceOptions {
   historyBodyMaxBytes?: number;
   /** Most response-body bytes one synchronous batch returns. Default SYNC_BATCH_BODY_BUDGET_BYTES. */
   syncBatchBodyBudgetBytes?: number;
+  /** Most requests waiting in the queue. Default MAX_QUEUED_REQUESTS. */
+  maxQueuedRequests?: number;
+  /** Most request-body heap the waiting requests hold. Default QUEUE_BODY_BUDGET_BYTES. */
+  queueBodyBudgetBytes?: number;
 }
 
 /** Whether `location` (resolved against `base`) has the same origin as `base`; null when it does not parse. */
@@ -229,6 +269,11 @@ export class ProxiedRequestService {
   private readonly retainedBudget: number;
   private readonly historyBodyMax: number;
   readonly syncBatchBodyBudgetBytes: number;
+  /** Highest concurrency a synchronous batch may use, from SYNC_BATCH_INFLIGHT_BUDGET_BYTES. */
+  readonly syncBatchMaxConcurrency = Math.max(1, Math.floor(SYNC_BATCH_INFLIGHT_BUDGET_BYTES / MAX_RESPONSE_HEAP_BYTES));
+  private readonly maxQueued: number;
+  private readonly queueBodyBudget: number;
+  private queuedBodyBytes = 0;
 
   private proxyPool = new Map<string, PoolEntry>();
   private poolSweepInterval: ReturnType<typeof setInterval> | null = null;
@@ -251,11 +296,39 @@ export class ProxiedRequestService {
     this.retainedBudget = options?.retainedBodyBudgetBytes ?? RETAINED_BODY_BUDGET_BYTES;
     this.historyBodyMax = options?.historyBodyMaxBytes ?? HISTORY_BODY_MAX_BYTES;
     this.syncBatchBodyBudgetBytes = options?.syncBatchBodyBudgetBytes ?? SYNC_BATCH_BODY_BUDGET_BYTES;
+    this.maxQueued = options?.maxQueuedRequests ?? MAX_QUEUED_REQUESTS;
+    this.queueBodyBudget = options?.queueBodyBudgetBytes ?? QUEUE_BODY_BUDGET_BYTES;
+  }
+
+  /**
+   * Why `requests` would not fit in the queue now, or null when they would.
+   * Routes check a whole batch with this before submitting any of it.
+   */
+  queueRoomError(requests: Array<Pick<ProxiedHttpRequest, 'body'>>): string | null {
+    if (this.queue.length + requests.length > this.maxQueued) {
+      return `Request queue is full (${this.queue.length} waiting, limit ${this.maxQueued}). Try again later.`;
+    }
+    let bytes = 0;
+    for (const r of requests) bytes += heapBytes(r.body);
+    if (this.queuedBodyBytes + bytes > this.queueBodyBudget) {
+      const mb = (n: number) => `${Math.round(n / (1024 * 1024))} MB`;
+      return `Request queue is full: waiting request bodies would pass ${mb(this.queueBodyBudget)}. Try again later or send smaller bodies.`;
+    }
+    return null;
+  }
+
+  private enqueue(item: QueueItem): void {
+    const full = this.queueRoomError([item.request]);
+    if (full) throw new ProxiedQueueFullError(full);
+    this.queuedBodyBytes += heapBytes(item.request.body);
+    this.queue.push(item);
   }
 
   start(): void {
     this.cleanupInterval = setInterval(() => this.cleanupJobs(), 60_000);
+    this.cleanupInterval.unref?.();
     this.poolSweepInterval = setInterval(() => this.sweepPool(), this.POOL_SWEEP_MS);
+    this.poolSweepInterval.unref?.();
     log('Proxied request service started');
   }
 
@@ -274,7 +347,16 @@ export class ProxiedRequestService {
     log('Proxied request service stopped');
   }
 
+  /**
+   * Queue a request. Throws ProxiedQueueFullError (async) or rejects with it
+   * (sync) when the queue has no room.
+   */
   submitRequest(req: ProxiedHttpRequest, async?: boolean): Promise<ProxiedHttpResponse> | ProxiedJob {
+    const room = this.queueRoomError([req]);
+    if (room) {
+      if (async) throw new ProxiedQueueFullError(room);
+      return Promise.reject(new ProxiedQueueFullError(room));
+    }
     const trackingId = this.nextTrackingId();
     const now = new Date().toISOString();
 
@@ -289,16 +371,18 @@ export class ProxiedRequestService {
     });
 
     if (async) {
-      const job = this.createJob();
       // executeItem records the outcome on the job itself, in the same step that
       // counts it against the memory budget.
-      this.queue.push({ request: req, jobId: job.id, trackingId, resolve: () => {}, reject: () => {} });
+      const item: QueueItem = { request: req, jobId: null, trackingId, resolve: () => {}, reject: () => {} };
+      this.enqueue(item);
+      const job = this.createJob();
+      item.jobId = job.id;
       this.processQueue();
       return job;
     }
 
     return new Promise<ProxiedHttpResponse>((resolve, reject) => {
-      this.queue.push({ request: req, jobId: null, trackingId, resolve, reject });
+      this.enqueue({ request: req, jobId: null, trackingId, resolve, reject });
       this.processQueue();
     });
   }
@@ -313,6 +397,9 @@ export class ProxiedRequestService {
     maxConcurrency: number;
     retainedBytes: number;
     retainedBudgetBytes: number;
+    historyBodyMaxBytes: number;
+    queuedBodyBytes: number;
+    maxQueuedRequests: number;
   } {
     return {
       queueLength: this.queue.length,
@@ -320,6 +407,9 @@ export class ProxiedRequestService {
       maxConcurrency: this.maxConcurrency,
       retainedBytes: this.retainedBytes,
       retainedBudgetBytes: this.retainedBudget,
+      historyBodyMaxBytes: this.historyBodyMax,
+      queuedBodyBytes: this.queuedBodyBytes,
+      maxQueuedRequests: this.maxQueued,
     };
   }
 
@@ -386,16 +476,16 @@ export class ProxiedRequestService {
     const r = job?.result ?? null;
     let n = 0;
     if (h) {
-      n += strBytes(h.url) + strBytes(h.method) + headerBytes(h.headers) + strBytes(h.body) + strBytes(h.proxyLabel);
-      n += headerBytes(h.responseHeaders) + strBytes(h.responseBody) + strBytes(h.responseBodyBase64) + strBytes(h.error);
+      n += heapBytes(h.url) + heapBytes(h.method) + headerBytes(h.headers) + heapBytes(h.body) + heapBytes(h.proxyLabel);
+      n += headerBytes(h.responseHeaders) + heapBytes(h.responseBody) + base64HeapBytes(h.responseBodyBase64) + heapBytes(h.error);
     }
     if (r) {
-      n += strBytes(r.url) + strBytes(r.proxyUsed);
+      n += heapBytes(r.url) + heapBytes(r.proxyUsed);
       if (!h || r.headers !== h.responseHeaders) n += headerBytes(r.headers);
-      if (!h || r.body !== h.responseBody) n += strBytes(r.body);
-      if (!h || (r.bodyBase64 ?? null) !== h.responseBodyBase64) n += strBytes(r.bodyBase64);
+      if (!h || r.body !== h.responseBody) n += heapBytes(r.body);
+      if (!h || (r.bodyBase64 ?? null) !== h.responseBodyBase64) n += base64HeapBytes(r.bodyBase64);
     }
-    if (job?.error) n += strBytes(job.error);
+    if (job?.error) n += heapBytes(job.error);
     return n;
   }
 
@@ -404,6 +494,12 @@ export class ProxiedRequestService {
     this.history.push(entry);
     const rec: RetainedRecord = { history: entry, jobId, bytes: 0 };
     rec.bytes = this.recordBytes(rec);
+    if (rec.bytes > this.retainedBudget) {
+      // One request bigger than the whole budget must not push everything else out:
+      // keep only what it was, not its bodies or headers.
+      this.clipRecord(rec);
+      rec.bytes = this.recordBytes(rec);
+    }
     this.retained.set(entry.id, rec);
     if (jobId) this.retainedKeyByJob.set(jobId, entry.id);
     this.retainedBytes += rec.bytes;
@@ -420,6 +516,35 @@ export class ProxiedRequestService {
     for (const [key, r] of this.retained) {
       if (this.retainedBytes <= this.retainedBudget) break;
       this.evict(key, r);
+    }
+  }
+
+  /** Reduce an oversized record to metadata: bodies and headers dropped, URL clipped, flags set. */
+  private clipRecord(rec: RetainedRecord): void {
+    const h = rec.history;
+    if (h) {
+      const i = this.history.indexOf(h);
+      const clipped: ProxiedRequestHistoryEntry = {
+        ...h,
+        url: h.url.length > CLIPPED_URL_CHARS ? Buffer.from(h.url.slice(0, CLIPPED_URL_CHARS)).toString() : h.url,
+        headers: null,
+        body: null,
+        responseHeaders: null,
+        responseBody: null,
+        responseBodyBase64: null,
+        bodyTruncated: h.bodyBytes != null,
+        responseBodyTruncated: h.responseBodyBytes != null,
+      };
+      if (i >= 0) this.history[i] = clipped;
+      rec.history = clipped;
+    }
+    if (rec.jobId) {
+      const job = this.jobs.get(rec.jobId);
+      if (job && job.status === 'completed') {
+        job.status = 'expired';
+        job.result = null;
+        job.error = JOB_TOO_LARGE_MESSAGE;
+      }
     }
   }
 
@@ -911,6 +1036,7 @@ export class ProxiedRequestService {
 
     while (this.queue.length > 0 && this.activeCount < this.maxConcurrency) {
       const item = this.queue.shift()!;
+      this.queuedBodyBytes -= heapBytes(item.request.body);
       this.activeCount++;
 
       if (item.jobId) {
@@ -990,16 +1116,19 @@ export class ProxiedRequestService {
   private cleanupJobs(): void {
     const now = Date.now();
     for (const [id, job] of this.jobs) {
-      const age = now - new Date(job.createdAt).getTime();
-      if (job.status === 'expired') {
-        if (age > EXPIRED_JOB_TTL_MS) this.jobs.delete(id);
-      } else if (job.status === 'completed' || job.status === 'failed') {
-        if (age > COMPLETED_JOB_TTL_MS) {
+      // A finished job's life runs from when it finished, not from when it was queued.
+      const finishedAge = job.completedAt ? now - new Date(job.completedAt).getTime() : null;
+      if (job.status === 'expired' || job.status === 'failed') {
+        // A failed job keeps its own reason; it holds no body, so only its record is released.
+        if (job.status === 'failed' && finishedAge !== null && finishedAge > COMPLETED_JOB_TTL_MS) this.releaseJob(id);
+        if ((finishedAge ?? now - new Date(job.createdAt).getTime()) > EXPIRED_JOB_TTL_MS) this.jobs.delete(id);
+      } else if (job.status === 'completed') {
+        if (finishedAge !== null && finishedAge > COMPLETED_JOB_TTL_MS) {
           // Keep a small tombstone so a late poll is told the result expired, not that the job never existed.
           this.expireJob(job);
           this.releaseJob(id);
         }
-      } else if (age > UNFINISHED_JOB_TTL_MS) {
+      } else if (now - new Date(job.createdAt).getTime() > UNFINISHED_JOB_TTL_MS) {
         this.jobs.delete(id);
       }
     }

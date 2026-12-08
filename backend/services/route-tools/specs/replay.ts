@@ -342,7 +342,8 @@ export const REPLAY_TOOLS: readonly RouteToolSpec[] = [
       'All items are validated first; one bad item refuses the whole batch, naming its index. ' +
       'Default async=true: returns {jobs:[{index, jobId}]} at once; poll each with get_proxied_request_job. ' +
       'Finished results share a memory budget and the oldest expire first, so poll large responses promptly. ' +
-      'With async=false it waits and returns {results:[{index, result | error}]}, running `concurrency` at a time; ' +
+      'With async=false it waits and returns {results:[{index, result | error}]}, running `concurrency` at a time (at most 5); ' +
+      'once its response bodies pass 128 MB it stops and the rest come back as errors. A full queue answers 429. ' +
       'response headers, url and body are masked as in send_proxied_request and each body capped at maxBodyChars. ' +
       BUILD_FROM_CAPTURE,
     method: 'POST',
@@ -364,7 +365,7 @@ export const REPLAY_TOOLS: readonly RouteToolSpec[] = [
           type: 'integer',
           minimum: 1,
           maximum: 20,
-          description: 'Requests in flight at once when async=false. Default 5.',
+          description: 'Requests in flight at once when async=false. Default 5, which is also the most it runs at once; a higher value is treated as 5.',
         },
         maxBodyChars: {
           type: 'integer',
