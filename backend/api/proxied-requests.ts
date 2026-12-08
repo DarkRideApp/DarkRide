@@ -41,14 +41,14 @@ export function restoreFromCapture(
     return { ok: false, status: 400, error: 'give fromTrafficId or fromSavedTrafficId, not both' };
   }
 
-  let row: { url: string; headers: string | null; body: string | null } | undefined;
+  let row: { url: string; method: string; headers: string | null; body: string | null } | undefined;
   let source: string;
   if (fromTrafficId !== undefined) {
     const id = sourceId(fromTrafficId, 'fromTrafficId');
     if (typeof id === 'string') return { ok: false, status: 400, error: id };
     source = `captured request ${id}`;
     row = db
-      .select({ url: schema.capturedTraffic.requestUrl, headers: schema.capturedTraffic.requestHeaders, body: schema.capturedTraffic.requestBody })
+      .select({ url: schema.capturedTraffic.requestUrl, method: schema.capturedTraffic.requestMethod, headers: schema.capturedTraffic.requestHeaders, body: schema.capturedTraffic.requestBody })
       .from(schema.capturedTraffic)
       .where(eq(schema.capturedTraffic.id, id))
       .get();
@@ -57,7 +57,7 @@ export function restoreFromCapture(
     if (typeof id === 'string') return { ok: false, status: 400, error: id };
     source = `saved request ${id}`;
     row = db
-      .select({ url: schema.savedTraffic.url, headers: schema.savedTraffic.requestHeaders, body: schema.savedTraffic.requestBody })
+      .select({ url: schema.savedTraffic.url, method: schema.savedTraffic.method, headers: schema.savedTraffic.requestHeaders, body: schema.savedTraffic.requestBody })
       .from(schema.savedTraffic)
       .where(eq(schema.savedTraffic.id, id))
       .get();
@@ -69,12 +69,15 @@ export function restoreFromCapture(
   const placeholders = [rest.url, rest.body, ...headerValues].reduce((n: number, v) => n + countPlaceholders(v), 0);
   try {
     if (placeholders > 0) assertSameOrigin(rest.url, row.url, `This request (from ${source})`);
+    const method = typeof rest.method === 'string' && rest.method.trim() ? rest.method.trim().toUpperCase() : 'GET';
+    const urlOptions = { sameMethod: method === row.method.toUpperCase() };
     if (typeof rest.url === 'string') {
-      rest.url = restoreUrl(rest.url, row.url);
+      // Path, query and fragment values go back only for the source's own method and path.
+      rest.url = restoreUrl(rest.url, row.url, urlOptions);
       assertNoNewPlaceholder('url', rest.url, row.url, hint);
     }
     if (rest.headers && typeof rest.headers === 'object' && !Array.isArray(rest.headers)) {
-      rest.headers = restoreHeaders(rest.headers, row.headers, hint);
+      rest.headers = restoreHeaders(rest.headers, row.headers, hint, urlOptions);
     }
     if (typeof rest.body === 'string') {
       rest.body = restoreBody(rest.body, row.body);

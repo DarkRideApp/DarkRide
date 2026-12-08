@@ -401,42 +401,86 @@ describe('createAuthMiddleware', () => {
     expect(next).not.toHaveBeenCalled();
   });
 
-  it('loopback-only path passes when req.ip is 127.0.0.1', () => {
-    const mw = createAuthMiddleware(db, [], ['/v1/traffic/ingest']);
-    const req = mockReqWithPath('/v1/traffic/ingest', { ip: '127.0.0.1' } as any);
+  // Capture-addon callback paths: loopback socket AND the bridge secret.
+  const BRIDGE = 'b'.repeat(64);
+  const bridgeReq = (path: string, remoteAddress: string, headers: Record<string, unknown> = {}, ip?: string) =>
+    mockReqWithPath(path, { ip: ip ?? remoteAddress, socket: { remoteAddress }, headers } as any);
+  const run = (mw: ReturnType<typeof createAuthMiddleware>, req: Request) => {
     const res = mockRes();
     const next = vi.fn();
     mw(req, res as any, next);
+    return { res: res as any, next };
+  };
+
+  it('bridge path passes over IPv4 loopback with the right token', () => {
+    const mw = createAuthMiddleware(db, [], ['/v1/traffic/ingest'], BRIDGE);
+    const req = bridgeReq('/v1/traffic/ingest', '127.0.0.1', { 'x-darkride-bridge-token': BRIDGE });
+    const { next } = run(mw, req);
     expect(next).toHaveBeenCalled();
     expect((req as any).authUser).toBeUndefined();
   });
 
-  it('loopback-only path passes for IPv6 loopback', () => {
-    const mw = createAuthMiddleware(db, [], ['/v1/traffic/ingest']);
-    const req = mockReqWithPath('/v1/traffic/ingest', { ip: '::ffff:127.0.0.1' } as any);
-    const res = mockRes();
-    const next = vi.fn();
-    mw(req, res as any, next);
-    expect(next).toHaveBeenCalled();
+  it('bridge path passes over IPv6 loopback with the right token', () => {
+    const mw = createAuthMiddleware(db, [], ['/v1/traffic/ingest'], BRIDGE);
+    for (const addr of ['::1', '::ffff:127.0.0.1']) {
+      const { next } = run(mw, bridgeReq('/v1/traffic/ingest', addr, { 'x-darkride-bridge-token': BRIDGE }));
+      expect(next).toHaveBeenCalled();
+    }
   });
 
-  it('loopback-only path falls through to auth when req.ip is not loopback', () => {
-    const mw = createAuthMiddleware(db, [], ['/v1/traffic/ingest']);
-    const req = mockReqWithPath('/v1/traffic/ingest', { ip: '203.0.113.5' } as any);
-    const res = mockRes();
-    const next = vi.fn();
-    mw(req, res as any, next);
-    expect((res as any).statusCode).toBe(401);
+  it('bridge path refuses loopback without a token (401)', () => {
+    const mw = createAuthMiddleware(db, [], ['/v1/traffic/ingest'], BRIDGE);
+    const { res, next } = run(mw, bridgeReq('/v1/traffic/ingest', '127.0.0.1'));
+    expect(res.statusCode).toBe(401);
     expect(next).not.toHaveBeenCalled();
   });
 
-  it('loopback-only prefix matches child paths', () => {
-    const mw = createAuthMiddleware(db, [], ['/v1/traffic']);
-    const req = mockReqWithPath('/v1/traffic/ws-start', { ip: '127.0.0.1' } as any);
-    const res = mockRes();
-    const next = vi.fn();
-    mw(req, res as any, next);
+  it('bridge path refuses loopback with a wrong, empty or repeated token (401)', () => {
+    const mw = createAuthMiddleware(db, [], ['/v1/traffic/ingest'], BRIDGE);
+    for (const tok of ['c'.repeat(64), BRIDGE.slice(1), BRIDGE + 'b', '', [BRIDGE, BRIDGE], [BRIDGE]]) {
+      const { res, next } = run(mw, bridgeReq('/v1/traffic/ingest', '127.0.0.1', { 'x-darkride-bridge-token': tok }));
+      expect(res.statusCode).toBe(401);
+      expect(next).not.toHaveBeenCalled();
+    }
+  });
+
+  it('bridge path refuses the right token from a non-loopback socket, whatever req.ip says (401)', () => {
+    const mw = createAuthMiddleware(db, [], ['/v1/traffic/ingest'], BRIDGE);
+    // req.ip forged to loopback (X-Forwarded-For under trust proxy); the socket is remote.
+    const req = bridgeReq('/v1/traffic/ingest', '203.0.113.5', { 'x-darkride-bridge-token': BRIDGE }, '127.0.0.1');
+    const { res, next } = run(mw, req);
+    expect(res.statusCode).toBe(401);
+    expect(next).not.toHaveBeenCalled();
+  });
+
+  it('bridge path never opens when no token is configured (fails closed)', () => {
+    for (const configured of [undefined, '']) {
+      const mw = createAuthMiddleware(db, [], ['/v1/traffic/ingest'], configured);
+      for (const tok of [undefined, '']) {
+        const headers = tok === undefined ? {} : { 'x-darkride-bridge-token': tok };
+        const { res, next } = run(mw, bridgeReq('/v1/traffic/ingest', '127.0.0.1', headers));
+        expect(res.statusCode).toBe(401);
+        expect(next).not.toHaveBeenCalled();
+      }
+    }
+  });
+
+  it('bridge path without the token still accepts a signed-in user (normal auth)', () => {
+    const mw = createAuthMiddleware(db, [], ['/v1/traffic/ingest'], BRIDGE);
+    const req = mockReqWithPath('/v1/traffic/ingest', {
+      ip: '203.0.113.5', socket: { remoteAddress: '203.0.113.5' }, cookies: { darkride_sid: sessionId },
+    } as any);
+    const { next } = run(mw, req);
     expect(next).toHaveBeenCalled();
+    expect((req as any).authUser?.userId).toBe(userId);
+  });
+
+  it('bridge prefix matches child paths', () => {
+    const mw = createAuthMiddleware(db, [], ['/v1/traffic'], BRIDGE);
+    const ok = run(mw, bridgeReq('/v1/traffic/ws-start', '127.0.0.1', { 'x-darkride-bridge-token': BRIDGE }));
+    expect(ok.next).toHaveBeenCalled();
+    const refused = run(mw, bridgeReq('/v1/traffic/ws-start', '127.0.0.1'));
+    expect(refused.res.statusCode).toBe(401);
   });
 
   it('valid API key populates req.authUser', () => {

@@ -94,6 +94,8 @@ export class ServerMitmproxyPool {
    * mitmdump arguments for one instance. Server-side instance: no WireGuard, no
    * webhook, no intercept config. Just a forward proxy whose `tls_start_server`
    * hook applies the selected fingerprint to outbound TLS.
+   * It makes no callbacks, so it is deliberately not given the bridge secret
+   * (bridge-token.ts) that capture instances get.
    *
    * mitm_private_guard.py comes first: it resolves each upstream name once,
    * refuses private and internal addresses and pins the connection to the
