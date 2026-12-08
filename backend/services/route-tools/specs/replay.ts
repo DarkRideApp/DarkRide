@@ -211,7 +211,8 @@ function shapeHistoryEntry(e: unknown, maxBody: number): unknown {
   if (reqBody.totalChars !== undefined) out.bodyTotalChars = reqBody.totalChars;
   if (resBody.totalChars !== undefined) out.responseBodyTotalChars = resBody.totalChars;
   const bytes = base64Bytes(responseBodyBase64);
-  if (bytes !== undefined) out.responseBodyBinaryBytes = bytes;
+  // A truncated history entry keeps only a prefix; report the full size it recorded.
+  if (bytes !== undefined) out.responseBodyBinaryBytes = typeof h.responseBodyBytes === 'number' ? h.responseBodyBytes : bytes;
   return out;
 }
 
@@ -340,6 +341,7 @@ export const REPLAY_TOOLS: readonly RouteToolSpec[] = [
       'send_proxied_request (url, method, headers, body, timeout, followRedirects, maxRedirects, proxy, tlsProfile). ' +
       'All items are validated first; one bad item refuses the whole batch, naming its index. ' +
       'Default async=true: returns {jobs:[{index, jobId}]} at once; poll each with get_proxied_request_job. ' +
+      'Finished results share a memory budget and the oldest expire first, so poll large responses promptly. ' +
       'With async=false it waits and returns {results:[{index, result | error}]}, running `concurrency` at a time; ' +
       'response headers, url and body are masked as in send_proxied_request and each body capped at maxBodyChars. ' +
       BUILD_FROM_CAPTURE,
@@ -402,9 +404,10 @@ export const REPLAY_TOOLS: readonly RouteToolSpec[] = [
     name: 'get_proxied_request_job',
     description:
       'Read an async replay job by id (from send_proxied_request, or a jobId from send_proxied_request_batch, with async=true). ' +
-      'Returns {id, status: pending|running|completed|failed, createdAt, completedAt, result, error}; result is the ' +
+      'Returns {id, status: pending|running|completed|failed|expired, createdAt, completedAt, result, error}; result is the ' +
       'response (status, headers, body or bodyBinaryBytes for a binary body, url, timingMs, proxyUsed) once completed, with secrets in headers, ' +
-      'url and body masked and the body capped at maxBodyChars. Jobs are kept in memory for about 10 minutes after they finish.',
+      'url and body masked and the body capped at maxBodyChars. A finished result is kept in memory for about 10 minutes and within ' +
+      'a memory budget shared with the history (oldest dropped first); after that the job reads status expired with no result, so send it again.',
     method: 'GET',
     route: '/v1/proxied-request/job/:id',
     requiredScope: 'core.traffic:read',
@@ -429,7 +432,8 @@ export const REPLAY_TOOLS: readonly RouteToolSpec[] = [
   {
     name: 'list_proxied_request_history',
     description:
-      'List recent replayed requests, newest first (kept in memory, last 200, cleared on restart). Each entry has the ' +
+      'List recent replayed requests, newest first (kept in memory, last 200 within a memory budget, cleared on restart). ' +
+      'Each stored body keeps at most its first 1 MB: bodyTruncated/responseBodyTruncated mark a cut one, bodyBytes/responseBodyBytes give the full size. Each entry has the ' +
       'request (url, method, headers, body, proxyType, proxyLabel) and the outcome (status completed|failed, ' +
       'responseStatus, responseHeaders, responseBody or responseBodyBinaryBytes for a binary body, timingMs, error). Secret header values ' +
       '(Authorization, Cookie, Set-Cookie, tokens, API keys) are masked with cookie names kept, as are secret query ' +

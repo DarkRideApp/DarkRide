@@ -185,6 +185,39 @@ describe('ProxiedRequests', () => {
     });
   });
 
+  it('says when history kept only the first part of a body', async () => {
+    const big = {
+      ...mockHistory[0],
+      id: 'req_big',
+      body: 'q'.repeat(20),
+      bodyTruncated: true,
+      bodyBytes: 5_000_000,
+      responseBody: '{"partial',
+      responseBodyTruncated: true,
+      responseBodyBytes: 40_000_000,
+    };
+    renderPage(createMockWs([big] as any));
+    await waitFor(() => screen.getByTestId('row-req_big'));
+    fireEvent.click(screen.getByTestId('row-req_big'));
+    await waitFor(() => {
+      expect(screen.getByTestId('body-truncated-req_big').textContent).toContain('5000000 bytes');
+      expect(screen.getByTestId('response-truncated-req_big').textContent).toContain('40000000 bytes');
+      expect(screen.getByTestId('detail-req_big').textContent).toContain('{"partial');
+    });
+  });
+
+  it('shows the full size of a cut binary body', async () => {
+    const bin = { ...mockHistory[2], id: 'req_bin', responseBodyTruncated: true, responseBodyBytes: 3_000_000 };
+    renderPage(createMockWs([bin] as any));
+    await waitFor(() => screen.getByTestId('row-req_bin'));
+    fireEvent.click(screen.getByTestId('row-req_bin'));
+    await waitFor(() => {
+      const detail = screen.getByTestId('detail-req_bin');
+      expect(detail.textContent).toContain('3000000 bytes');
+      expect(detail.textContent).toContain('first 1 MB kept in history');
+    });
+  });
+
   it('subscribes to WebSocket events', async () => {
     const ws = renderPage();
     await waitFor(() => {

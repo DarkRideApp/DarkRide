@@ -32,6 +32,10 @@ interface HistoryEntry {
   responseHeaders: Record<string, string> | null;
   responseBody: string | null;
   responseBodyBase64: string | null;
+  bodyTruncated?: boolean;
+  bodyBytes?: number | null;
+  responseBodyTruncated?: boolean;
+  responseBodyBytes?: number | null;
   timingMs: number | null;
   error: string | null;
   createdAt: string;
@@ -305,7 +309,12 @@ export function ProxiedRequests() {
                         {e.body && (
                           <>
                             <h4>Request Body</h4>
-                            <pre>{tryPrettyJson(e.body)}</pre>
+                            {e.bodyTruncated && (
+                              <p style={{ fontSize: 12, color: 'var(--text-muted)' }} data-testid={`body-truncated-${e.id}`}>
+                                First 1 MB of {e.bodyBytes} bytes kept in history.
+                              </p>
+                            )}
+                            <pre>{e.bodyTruncated ? e.body : tryPrettyJson(e.body)}</pre>
                           </>
                         )}
                         {e.responseHeaders && (
@@ -317,12 +326,17 @@ export function ProxiedRequests() {
                         {e.responseBody != null ? (
                           <>
                             <h4>Response Body</h4>
-                            <pre>{tryPrettyJson(e.responseBody)}</pre>
+                            {e.responseBodyTruncated && (
+                              <p style={{ fontSize: 12, color: 'var(--text-muted)' }} data-testid={`response-truncated-${e.id}`}>
+                                First 1 MB of {e.responseBodyBytes} bytes kept in history.
+                              </p>
+                            )}
+                            <pre>{e.responseBodyTruncated ? e.responseBody : tryPrettyJson(e.responseBody)}</pre>
                           </>
                         ) : e.responseBodyBase64 ? (
                           <>
                             <h4>Response Body</h4>
-                            <pre>(binary, {Math.ceil((e.responseBodyBase64.length * 3) / 4)} bytes base64)</pre>
+                            <pre>(binary, {e.responseBodyBytes ?? Math.ceil((e.responseBodyBase64.length * 3) / 4)} bytes base64{e.responseBodyTruncated ? ', first 1 MB kept in history' : ''})</pre>
                           </>
                         ) : null}
                       </div>

@@ -297,6 +297,13 @@ All need `core.traffic:manage`. No route returns the private key: each certifica
 
 `timeout` is per hop, in ms, from 1000 to 60000 (default 30000). `maxRedirects` is from 0 to 10 (default 5). A value outside those bounds is refused with a 400, for each item of a batch too.
 
+**Memory limits.** A response body is capped at 50 MB, on the wire and after gzip, deflate or brotli decompression; a larger one fails with `Response too large`. What the service keeps after a request finishes is bounded:
+
+- **History** (`GET /v1/proxied-request/history`, last 200) stores at most the first 1 MB of each request and response body. A cut body has `bodyTruncated` or `responseBodyTruncated` set, and `bodyBytes` / `responseBodyBytes` give the full size (decoded bytes for a binary body). The send itself, or its job, still returns the whole response.
+- **Async jobs** keep their full result for about 10 minutes after they are created.
+- History and finished job results share one budget of 128 MB, counted in bytes. When a new result would pass it, the oldest finished requests are dropped first: the history entry goes, and the job answers `status: "expired"` with `result: null` and an `error` that says so. An expired job is answered that way for an hour, then `404 Job not found`. Poll async jobs promptly when their responses are large. `GET /v1/proxied-request/status` shows `retainedBytes` and `retainedBudgetBytes`.
+- A synchronous batch returns at most 128 MB of response bodies in total; each later item gets an `error` instead of a `result` (the request was still sent and is in the history). Send large responses in smaller batches.
+
 A redirect to another origin (scheme, host or port) is followed without the request's credential headers: Authorization, Proxy-Authorization, Cookie, API key and token headers are sent only to the origin they were given for, and an explicit `Host` header is not carried over. A 307 or 308 to another origin would re-send the body, so it is not followed when the request has a body: the redirect itself is returned.
 
 Through an http or https proxy (stored or inline), an `https` target always goes through a CONNECT tunnel, so the proxy sees only TLS; only a plain `http` target is sent to the proxy as an absolute-form request. TLS always names the URL's host (no SNI for an IP address), whatever a `Host` header says.

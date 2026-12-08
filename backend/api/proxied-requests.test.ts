@@ -366,6 +366,41 @@ describe('Proxied Request API Endpoints', () => {
     });
   });
 
+  describe('POST /v1/proxied-request/batch body budget', () => {
+    it('stops returning bodies once a sync batch passes its budget, and says why', async () => {
+      const small = new ProxiedRequestService(db as any, {
+        maxConcurrency: 5,
+        connectLookup: null,
+        syncBatchBodyBudgetBytes: 50_000,
+      });
+      const smallApp = createApp(db, small);
+      const big = 'z'.repeat(20_000);
+      const res = await request(smallApp)
+        .post('/v1/proxied-request/batch')
+        .send({
+          concurrency: 1,
+          requests: Array.from({ length: 4 }, (_, i) => ({
+            url: `http://127.0.0.1:${echoPort}/echo?i=${i}`,
+            method: 'POST',
+            body: big,
+            proxy: { type: 'direct' },
+          })),
+        });
+      small.stop();
+
+      expect(res.status).toBe(200);
+      const results = res.body.data.results;
+      expect(results).toHaveLength(4);
+      // Each echo is a little over 20 KB, so two fit in 50 KB and the rest are refused.
+      expect(results[0].result.body).toContain(big);
+      expect(results[1].result.body).toContain(big);
+      for (const r of results.slice(2)) {
+        expect(r.result).toBeUndefined();
+        expect(r.error).toMatch(/passed 50000 bytes/);
+      }
+    });
+  });
+
   describe('GET /v1/proxied-request/status', () => {
     it('should return service status', async () => {
       const res = await request(app).get('/v1/proxied-request/status');

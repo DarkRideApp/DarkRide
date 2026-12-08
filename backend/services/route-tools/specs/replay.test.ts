@@ -229,6 +229,21 @@ describe('list_proxied_request_history', () => {
   });
 });
 
+describe('list_proxied_request_history with a cut binary body', () => {
+  it('reports the full recorded size, not the size of the kept prefix', async () => {
+    svc.history = [{
+      id: 'req_bin', url: TARGET, method: 'GET', headers: null, body: null, proxyType: 'direct', proxyLabel: 'Direct',
+      status: 'completed', responseStatus: 200, responseHeaders: {}, responseBody: null,
+      responseBodyBase64: 'AAAA', responseBodyTruncated: true, responseBodyBytes: 5_000_000,
+      timingMs: 1, error: null, createdAt: 'a', completedAt: 'b',
+    }];
+    const [e] = await runRouteTool(tool('list_proxied_request_history'), {}, READ) as any[];
+    expect(e.responseBodyBinaryBytes).toBe(5_000_000);
+    expect(e.responseBodyTruncated).toBe(true);
+    expect(e).not.toHaveProperty('responseBodyBase64');
+  });
+});
+
 describe('get_proxied_request_queue_status', () => {
   it('returns the queue counters', async () => {
     expect(await runRouteTool(tool('get_proxied_request_queue_status'), {}, READ)).toEqual({ queueLength: 2, activeCount: 1, maxConcurrency: 5 });

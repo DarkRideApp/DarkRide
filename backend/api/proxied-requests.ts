@@ -218,6 +218,16 @@ function validateProxiedRequest(body: any): { valid: true; request: ProxiedHttpR
   };
 }
 
+function responseBodyBytes(r: { body?: string | null; bodyBase64?: string | null } | null | undefined): number {
+  if (!r) return 0;
+  return (r.body ? Buffer.byteLength(r.body, 'utf8') : 0) + (r.bodyBase64 ? r.bodyBase64.length : 0);
+}
+
+function batchBodyBudgetError(budget: number): string {
+  const size = budget >= 1024 * 1024 ? `${Math.round(budget / (1024 * 1024))} MB` : `${budget} bytes`;
+  return `Response not returned: this batch's response bodies passed ${size}. It is in the history (body capped); send large requests in smaller batches.`;
+}
+
 export function registerProxiedRequestEndpoints(
   db: AppDatabase,
   service: ProxiedRequestService,
@@ -326,6 +336,10 @@ export function registerProxiedRequestEndpoints(
     const batchConcurrency = Math.min(Math.max(concurrency ?? 5, 1), 20);
     const results: Array<{ index: number; result?: any; error?: string }> = [];
 
+    // The whole answer is held in memory until it is sent, so its bodies share one budget.
+    const bodyBudget = service.syncBatchBodyBudgetBytes;
+    let bodyBytes = 0;
+
     // Process in chunks of batchConcurrency
     for (let i = 0; i < validated.length; i += batchConcurrency) {
       const chunk = validated.slice(i, i + batchConcurrency);
@@ -336,6 +350,12 @@ export function registerProxiedRequestEndpoints(
       for (let j = 0; j < chunkResults.length; j++) {
         const cr = chunkResults[j];
         if (cr.status === 'fulfilled') {
+          const size = responseBodyBytes(cr.value);
+          if (bodyBytes + size > bodyBudget) {
+            results.push({ index: i + j, error: batchBodyBudgetError(bodyBudget) });
+            continue;
+          }
+          bodyBytes += size;
           results.push({ index: i + j, result: cr.value });
         } else {
           results.push({ index: i + j, error: cr.reason.message });
