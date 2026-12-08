@@ -77,4 +77,12 @@ describe('isPrivateIp', () => {
   it('blocks zero address', () => {
     expect(isPrivateIp('0.0.0.0')).toBe(true);
   });
+  it.each(['64:ff9b:1::7f00:1', '64:ff9b:1:ffff::1', '2001:db8::1', '2001:db8:ffff::5', '2002:7f00:1::', '2002:a00:5::1', '2002:a9fe:a9fe::', '::ffff:0:127.0.0.1', '::ffff:0:a00:5'])(
+    'treats %s (local NAT64, documentation, 6to4 of a private address, IPv4-translated) as private',
+    (ip) => expect(isPrivateIp(ip)).toBe(true),
+  );
+  it.each(['2002:808:808::1', '::ffff:0:808:808', '2001:db9::1', '64:ff9b:2::1'])(
+    'treats %s as public',
+    (ip) => expect(isPrivateIp(ip)).toBe(false),
+  );
 });
