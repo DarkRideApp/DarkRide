@@ -364,7 +364,9 @@ export type TlsProfileName = 'chrome' | 'okhttp' | 'default';
 export type ProxySource =
   | { type: 'proxyId'; proxyId: number }
   | { type: 'nordvpn'; country: string }
-  | { type: 'inline'; url: string }
+  // `guarded` is set by the server, never by the caller: the proxy's own
+  // address must then be public (token and agent callers).
+  | { type: 'inline'; url: string; guarded?: boolean }
   | { type: 'direct' }
   // Replay through a capturing device's egress: the server replicates that
   // session's proxy (NordVPN country / direct) AND its TLS cipher profile, so

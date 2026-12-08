@@ -1,5 +1,6 @@
 import { eq } from 'drizzle-orm';
 import { registerEndpoint } from './api-service';
+import { rewriteUrlRefusal } from '../services/intercept-rule-policy';
 import { interceptRules } from '../db/schema';
 import type { AppDatabase } from '../db/index';
 import { syncInterceptConfig } from '../services/intercept-config-writer';
@@ -67,6 +68,11 @@ export function registerInterceptRuleEndpoints(
       actionsStr = '[]';
     } else {
       res.status(400).json({ success: false, error: 'actions must be a valid JSON array' });
+      return;
+    }
+    const rewriteRefusal = rewriteUrlRefusal(actionsStr, (req as any).authUser);
+    if (rewriteRefusal) {
+      res.status(403).json({ success: false, error: rewriteRefusal });
       return;
     }
 
@@ -169,6 +175,15 @@ export function registerInterceptRuleEndpoints(
     if (priority !== undefined) updateSet.priority = priority;
     if (enabled !== undefined) updateSet.enabled = enabled;
 
+    const caller = (req as any).authUser;
+    const storedRewrite = rewriteUrlRefusal(
+      db.select().from(interceptRules).where(eq(interceptRules.id, Number(req.params.id))).all()[0]?.actions, caller,
+    );
+    const rewriteRefusal = (actions !== undefined ? rewriteUrlRefusal(actions, caller) : null) ?? storedRewrite;
+    if (rewriteRefusal) {
+      res.status(403).json({ success: false, error: rewriteRefusal });
+      return;
+    }
     if (actions !== undefined) {
       if (typeof actions === 'string') {
         try {
@@ -244,6 +259,12 @@ export function registerInterceptRuleEndpoints(
       return;
     }
 
+    const toggleRefusal = rewriteUrlRefusal(existing.actions, (req as any).authUser);
+    if (toggleRefusal) {
+      res.status(403).json({ success: false, error: toggleRefusal });
+      return;
+    }
+
     db.update(interceptRules)
       .set({ enabled: !existing.enabled, updatedAt: new Date() })
       .where(eq(interceptRules.id, id))
@@ -291,6 +312,14 @@ export function registerInterceptRuleEndpoints(
     if (!Array.isArray(importedRules)) {
       res.status(400).json({ success: false, error: 'rules must be an array' });
       return;
+    }
+
+    for (const rule of importedRules) {
+      const rewriteRefusal = rewriteUrlRefusal(rule?.actions, (req as any).authUser);
+      if (rewriteRefusal) {
+        res.status(403).json({ success: false, error: `${rule?.name ?? 'A rule'}: ${rewriteRefusal}` });
+        return;
+      }
     }
 
     // If replace mode, delete all existing rules first

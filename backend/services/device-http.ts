@@ -10,6 +10,7 @@ import type { TrafficHookRegistry } from './traffic-hook-registry';
 import type { AppDatabase } from '../db';
 import { interceptRules, clientCerts } from '../db/schema';
 import { syncInterceptConfig } from './intercept-config-writer';
+import { rewriteUrlRefusal } from './intercept-rule-policy';
 
 export class DeviceHTTPImpl implements DeviceHTTP {
   private hookIds: string[] = [];
@@ -61,6 +62,9 @@ export class DeviceHTTPImpl implements DeviceHTTP {
     if (!this.db) {
       throw new Error('intercept() requires a database connection (HTTPS capture must be active)');
     }
+    // Scripts run unattended and can be written over MCP: no person stands behind a rewrite here.
+    const rewriteRefusal = rewriteUrlRefusal(options.actions, undefined);
+    if (rewriteRefusal) throw new Error(rewriteRefusal);
 
     const result = this.db.insert(interceptRules).values({
       name: `Script: ${options.hostname}${options.path || ''}`,

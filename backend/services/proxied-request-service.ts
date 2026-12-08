@@ -21,6 +21,7 @@ import { getTlsProfile, tlsProfileToNodeOptions } from '../../shared/lib/tls-pro
 import { broadcastToAll } from '../websocket/index';
 import { createLoggers } from '../logs';
 import { guardedLookup, isPrivateHost } from '../utils/private-host';
+import * as net from 'net';
 import type { LookupFunction } from 'net';
 import { effectiveProxiedRequestLimits } from './proxied-request-limits';
 
@@ -39,7 +40,13 @@ export interface EgressResolver {
 }
 
 interface ResolvedProxy {
+  /** Agent for plain-http targets (absolute-form requests to the proxy). */
   agent: http.Agent | undefined;
+  /**
+   * Agent for https targets. An http(s) proxy must tunnel these with CONNECT,
+   * so the proxy only ever sees TLS. Unset means `agent` serves both (SOCKS, direct).
+   */
+  tlsAgent?: http.Agent;
   proxyUrl: string;
   /**
    * TLS cipher profile to pose as, when the source implies one (captureSession
@@ -99,6 +106,15 @@ export interface ProxiedRequestServiceOptions {
    * server by name pass `null` to use Node's own lookup.
    */
   connectLookup?: LookupFunction | null;
+}
+
+/** Whether `location` (resolved against `base`) has the same origin as `base`; null when it does not parse. */
+function sameOriginOrNull(location: string, base: string): boolean | null {
+  try {
+    return new URL(location, base).origin === new URL(base).origin;
+  } catch {
+    return null;
+  }
 }
 
 export class ProxiedRequestService {
@@ -260,7 +276,7 @@ export class ProxiedRequestService {
         // The label goes out in responses and broadcasts, so it never carries a user name or password.
         const displayUrl = parsed.username || parsed.password ? `${parsed.protocol}//${parsed.host}` : row.url;
 
-        return this.getOrCreateAgent(cacheKey, () => this.buildAgent(cacheKey), displayUrl);
+        return this.proxyAgents(cacheKey, displayUrl);
       }
       case 'nordvpn': {
         const usernameRow = this.db
@@ -290,7 +306,7 @@ export class ProxiedRequestService {
         // The label goes out in responses and broadcasts, so it never carries a user name or password.
         const displayUrl = withoutCredentials(source.url);
 
-        return this.getOrCreateAgent(cacheKey, () => this.buildAgent(cacheKey), displayUrl);
+        return this.proxyAgents(cacheKey, displayUrl, source.guarded === true);
       }
       case 'direct':
         return { agent: undefined, proxyUrl: 'direct' };
@@ -368,8 +384,16 @@ export class ProxiedRequestService {
         tlsProfile,
       );
 
+      // A 307/308 re-sends the body. Never carry a body (it may hold put-back values) to another
+      // origin: answer with the redirect itself instead of following it.
+      const carriesBodyAcross =
+        (result.statusCode === 307 || result.statusCode === 308) &&
+        currentBody != null && currentBody.length > 0 &&
+        typeof result.headers.location === 'string' &&
+        sameOriginOrNull(result.headers.location, currentUrl) === false;
       if (
         followRedirects &&
+        !carriesBodyAcross &&
         result.statusCode &&
         [301, 302, 303, 307, 308].includes(result.statusCode) &&
         result.headers.location
@@ -383,7 +407,12 @@ export class ProxiedRequestService {
         const previousOrigin = new URL(currentUrl).origin;
         currentUrl = new URL(location, currentUrl).toString();
         // Like curl and browsers: credentials go only to the origin they were sent to, never on to another one.
-        if (new URL(currentUrl).origin !== previousOrigin) currentHeaders = withoutSecretHeaders(currentHeaders);
+        // A Host header named the old site; the new one gets its own.
+        if (new URL(currentUrl).origin !== previousOrigin) {
+          currentHeaders = Object.fromEntries(
+            Object.entries(withoutSecretHeaders(currentHeaders)).filter(([k]) => !/^(host|:authority)$/i.test(k)),
+          );
+        }
         // The route checks only the first URL; a public URL must not be able to redirect us inward.
         if (await this.isPrivateHost(new URL(currentUrl).hostname)) {
           throw new Error('Redirect to a private/internal network address is not allowed');
@@ -445,18 +474,36 @@ export class ProxiedRequestService {
     }
   }
 
-  private buildAgent(fullUrl: string): http.Agent {
-    const parsed = new URL(fullUrl);
-
-    if (parsed.protocol === 'socks5:' || parsed.protocol === 'socks5h:' || parsed.protocol === 'socks4:') {
-      return new SocksProxyAgent(fullUrl, { keepAlive: true });
+  /**
+   * Agents for one proxy URL. The agent class follows the TARGET's scheme, not
+   * the proxy's: an https target always goes through a CONNECT tunnel, so TLS
+   * runs end to end and the proxy never sees the request, whatever the proxy
+   * URL's scheme. Only plain-http targets are sent to the proxy in absolute form.
+   */
+  private proxyAgents(proxyUrl: string, displayUrl: string, guarded = false): ResolvedProxy {
+    const protocol = new URL(proxyUrl).protocol;
+    // A guarded proxy is connected through the same checked lookup as a direct
+    // request, so its name cannot be rebound to a private address after the route's check.
+    const lookup = guarded ? (this.connectLookup ?? guardedLookup) : undefined;
+    if (protocol === 'socks5:' || protocol === 'socks5h:' || protocol === 'socks4:') {
+      const key = guarded ? `${proxyUrl} guarded` : proxyUrl;
+      // `socks` spreads socketOptions into net.connect for the proxy itself.
+      const socksOpts = lookup ? { keepAlive: true, socketOptions: { lookup } as any } : { keepAlive: true };
+      return this.getOrCreateAgent(key, () => new SocksProxyAgent(proxyUrl, socksOpts), displayUrl);
     }
-
-    if (parsed.protocol === 'https:') {
-      return new HttpsProxyAgent(fullUrl, { keepAlive: true }) as unknown as http.Agent;
-    }
-
-    return new HttpProxyAgent(fullUrl, { keepAlive: true }) as unknown as http.Agent;
+    const opts = lookup ? { keepAlive: true, lookup } : { keepAlive: true };
+    const suffix = guarded ? ' guarded' : '';
+    const plain = this.getOrCreateAgent(
+      `${proxyUrl} http${suffix}`,
+      () => new HttpProxyAgent(proxyUrl, opts) as unknown as http.Agent,
+      displayUrl,
+    );
+    const tunnel = this.getOrCreateAgent(
+      `${proxyUrl} connect${suffix}`,
+      () => new HttpsProxyAgent(proxyUrl, opts) as unknown as http.Agent,
+      displayUrl,
+    );
+    return { agent: plain.agent, tlsAgent: tunnel.agent, proxyUrl: displayUrl };
   }
 
   private getOrCreateAgent(cacheKey: string, factory: () => http.Agent, displayUrl: string): ResolvedProxy {
@@ -532,19 +579,26 @@ export class ProxiedRequestService {
       reqHeaders['content-length'] = Buffer.byteLength(body).toString();
     }
 
+    const agent = isHttps ? (proxy.tlsAgent ?? proxy.agent) : proxy.agent;
     const options: http.RequestOptions = {
       hostname: parsed.hostname,
       port: parsed.port || (isHttps ? 443 : 80),
       path: parsed.pathname + parsed.search,
       method,
       headers: reqHeaders,
-      agent: proxy.agent,
+      agent,
     };
     // Direct connections resolve the name here, so pin them to a checked address.
     // Through a proxy the proxy resolves the name, and this lookup is never called.
-    if (!proxy.agent && this.connectLookup) options.lookup = this.connectLookup;
+    if (!agent && this.connectLookup) options.lookup = this.connectLookup;
 
     if (isHttps && parsed.hostname) {
+      // TLS names the URL's host. Left unset, Node takes the name from a Host
+      // header, so a caller's Host could pick (and verify) another site's
+      // certificate on the same address. An IP host sends no SNI.
+      const tlsHost = parsed.hostname.replace(/^\[|\]$/g, '');
+      (options as https.RequestOptions).servername = net.isIP(tlsHost) ? '' : tlsHost;
+
       const clientCert = this.findClientCertForHostname(parsed.hostname);
       if (clientCert) {
         (options as any).cert = clientCert.certPem;

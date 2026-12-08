@@ -70,6 +70,73 @@ function asStringRecord(v: unknown, label: string): Record<string, string> {
 const KEEP_HINT = 'Send it back unchanged to keep the original, or omit it.';
 
 /**
+ * The capture addon reparses `modified.url` with Python's urllib, which reads
+ * some strings WHATWG accepts as another host (`https://a.example\@b.example/`
+ * is a.example to WHATWG, b.example to urllib). The URL is sent on byte for
+ * byte (a signed URL must stay exact), so refuse any whose host both parsers
+ * might not agree on: a backslash, whitespace or control character, user info,
+ * or an authority that is not exactly the host WHATWG reads.
+ */
+export function assertUnambiguousUrl(url: string, heldUrl?: string): void {
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    throw new Error('modified.url is not a valid absolute URL');
+  }
+  if (/[\\\s\u0000-\u001f\u007f]/.test(url)) {
+    throw new Error('modified.url must not contain a backslash, whitespace or control characters');
+  }
+  const m = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\/([^/?#]*)/.exec(url);
+  const authority = m ? m[1] : null;
+  if (authority === null || authority.includes('@')) {
+    throw new Error('modified.url must be scheme://host[:port]/path, with no user name or password');
+  }
+  const defaultPort = parsed.protocol === 'https:' ? '443' : parsed.protocol === 'http:' ? '80' : '';
+  const expected = [parsed.host.toLowerCase(), defaultPort ? `${parsed.hostname.toLowerCase()}:${defaultPort}` : null];
+  // The held flow's own authority, sent back as it was, is the host the addon already dialled.
+  const heldAuthority = typeof heldUrl === 'string' ? /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\/([^/?#]*)/.exec(heldUrl)?.[1] : undefined;
+  if (!expected.includes(authority.toLowerCase()) && authority !== heldAuthority) {
+    throw new Error(`modified.url names its host as "${authority}", which reads as ${parsed.host}; write the host plainly`);
+  }
+}
+
+/** The value of the last header named `name` (any case) in a record, or undefined. */
+function headerValue(headers: unknown, name: string): string | undefined {
+  if (!headers || typeof headers !== 'object' || Array.isArray(headers)) return undefined;
+  let found: string | undefined;
+  for (const [k, v] of Object.entries(headers as Record<string, unknown>)) {
+    if (k.toLowerCase() === name && v !== undefined && v !== null) found = String(v);
+  }
+  return found;
+}
+
+/**
+ * True when the forward would send a Host header naming another site than the
+ * URL it goes to. A shared server or CDN answers for the Host it is given, so
+ * that is a change of site even with the URL's origin unchanged. The held
+ * flow's own Host, sent back unchanged to its own origin, is never a change.
+ */
+export function hostHeaderRetargets(
+  url: string,
+  heldUrl: string,
+  heldHeaders: unknown,
+  modifiedHeaders: unknown,
+  setHeaders: unknown,
+): boolean {
+  const sent = headerValue(setHeaders, 'host') ?? headerValue(modifiedHeaders, 'host');
+  if (sent === undefined) return false;
+  const heldHost = headerPairs(heldHeaders).filter(([k]) => k.toLowerCase() === 'host').map(([, v]) => v);
+  if (heldHost.includes(sent) && originOf(url) === originOf(heldUrl)) return false;
+  try {
+    const target = new URL(url);
+    return new URL(`${target.protocol}//${sent.trim()}`).host !== target.host;
+  } catch {
+    return true;
+  }
+}
+
+/**
  * Build the resolve body. Every placeholder the agent left in place is put
  * back from the held flow: in `modified.headers` (which replaces the flow's
  * whole header set), `modified.url` and `modified.body`. setHeaders and
@@ -99,9 +166,15 @@ export function buildResolveBody(args: Record<string, unknown>): Record<string, 
     return out;
   }
 
-  // Restored values go back only to the flow's own origin: a forward that changes scheme, host or port
-  // must not carry the held flow's secrets (restored, or kept from its headers) to the new server.
-  const originChanged = typeof raw.url === 'string' && originOf(raw.url) !== originOf(held.url);
+  if (typeof raw.url === 'string') assertUnambiguousUrl(raw.url, held.url);
+
+  // Restored values go back only to the flow's own origin: a forward that changes scheme, host or port,
+  // or names another site in its Host header, must not carry the held flow's secrets (restored, or kept
+  // from its headers or body) to the new server.
+  const targetUrl = typeof raw.url === 'string' ? raw.url : held.url;
+  const originChanged =
+    (typeof raw.url === 'string' && originOf(raw.url) !== originOf(held.url)) ||
+    hostHeaderRetargets(targetUrl, held.url, held.headers, raw.headers, args.setHeaders);
   const refuseCrossOrigin = (what: string): never => {
     throw new Error(
       `${what} would carry the held flow's real values to ${originOf(raw.url) ?? 'another origin'}, but the flow is for ` +
@@ -185,6 +258,10 @@ export function buildResolveBody(args: Record<string, unknown>): Record<string, 
       return v !== undefined && maskHeaderValue(k, v) !== v;
     });
     if (secret.length > 0) refuseCrossOrigin(`Forwarding with header${secret.length > 1 ? 's' : ''} ${secret.join(', ')}`);
+    // The held body can carry what headers do (a password, a client secret): it goes on only when the agent gives it.
+    if (raw.body === undefined && typeof held.body === 'string' && held.body.length > 0) {
+      refuseCrossOrigin('Keeping the held body');
+    }
   }
 
   if (Object.keys(raw).length > 0) out.modified = raw;
@@ -249,9 +326,10 @@ export const INTERCEPT_TOOLS: readonly RouteToolSpec[] = [
       'real headers. modified.url and modified.body work the same way: each masked value left exactly as shown is ' +
       'restored (JSON fields by path, form and query values by name), so you can edit one field of a masked body and ' +
       'send the rest back as shown. A placeholder that cannot be matched to the original is refused, never sent. ' +
-      'If modified.url changes the scheme, host or port, the real values stay behind: masked values are refused and ' +
-      'the flow\'s secret headers (Authorization, Cookie, tokens) must be replaced with setHeaders or dropped with ' +
-      'removeHeaders. ' +
+      'If modified.url changes the scheme, host or port, or a Host header names another host, the real values stay ' +
+      'behind: masked values are refused, the flow\'s secret headers (Authorization, Cookie, tokens) must be replaced ' +
+      'with setHeaders or dropped with removeHeaders, and the held body must be replaced with modified.body ("" for none). ' +
+      'Write modified.url plainly as scheme://host[:port]/path: a backslash, whitespace, user name or encoded host is refused. ' +
       'modified.body replaces the whole body; never send back a body list_held_flows showed as truncated ' +
       '(that is refused); omit body to keep the original. Returns {flowId, action, resolved: true}. Fails with 404 if the flow was already resolved or auto-forwarded.',
     method: 'POST',

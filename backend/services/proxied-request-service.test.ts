@@ -296,17 +296,49 @@ describe('ProxiedRequestService', () => {
       try {
         const result = await (service.submitRequest({
           url: `http://127.0.0.1:${echoPort}/redirect-to-port/${otherPort}`,
-          method: 'POST',
-          headers: { Authorization: 'Bearer leak-me', Cookie: 'sid=leak-me', 'X-Api-Key': 'leak-me', 'X-Plain': 'p' },
-          body: '{}',
+          method: 'GET',
+          headers: {
+            Authorization: 'Bearer leak-me', Cookie: 'sid=leak-me', 'X-Api-Key': 'leak-me', 'X-Plain': 'p',
+            Host: `127.0.0.1:${echoPort}`,
+          },
           proxy: { type: 'direct' },
         }) as Promise<any>);
         expect(result.body).toBe('ok');
         expect(JSON.stringify(seen)).not.toContain('leak-me');
         expect(seen!['x-plain']).toBe('p');
+        // The old site's Host header is not carried to the new one.
+        expect(seen!.host).toBe(`127.0.0.1:${otherPort}`);
       } finally {
         await new Promise<void>((resolve) => other.close(() => resolve()));
       }
+    });
+
+    it('answers with a 307/308 instead of re-sending a body to another origin', async () => {
+      let reached = false;
+      const other = http.createServer((_req, res) => { reached = true; res.writeHead(200); res.end('ok'); });
+      await new Promise<void>((resolve) => other.listen(0, '127.0.0.1', () => resolve()));
+      const otherPort = (other.address() as any).port;
+      try {
+        const result = await (service.submitRequest({
+          url: `http://127.0.0.1:${echoPort}/redirect-to-port/${otherPort}`,
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: '{"password":"put-back"}',
+          proxy: { type: 'direct' },
+        }) as Promise<any>);
+        expect(result.status).toBe(307);
+        expect(reached).toBe(false);
+      } finally {
+        await new Promise<void>((resolve) => other.close(() => resolve()));
+      }
+    });
+
+    it('still follows a same-origin 307 with its body', async () => {
+      const result = await (service.submitRequest({
+        url: `http://127.0.0.1:${echoPort}/redirect-307`, method: 'POST', body: '{"a":1}',
+        headers: { 'Content-Type': 'application/json' }, proxy: { type: 'direct' },
+      }) as Promise<any>);
+      expect(result.status).toBe(200);
     });
 
     it('should not follow redirects when disabled', async () => {
@@ -677,7 +709,8 @@ describe('ProxiedRequestService', () => {
 
       expect(destroySpy).not.toHaveBeenCalled();
       const pool = (service as any).proxyPool as Map<string, any>;
-      expect(pool.size).toBe(1);
+      // An http proxy has two agents: absolute-form for http targets, a CONNECT tunnel for https ones.
+      expect(pool.size).toBe(2);
     });
 
     it('should destroy all pool agents on stop()', () => {
@@ -859,6 +892,62 @@ describe('ProxiedRequestService', () => {
       expect(result.proxyUrl.toLowerCase()).toContain('normal');
       expect(result.tlsProfile).toBe('chrome');
       svc.stop();
+    });
+  });
+
+  describe('buildRequestOptions — TLS name and proxy agent', () => {
+    const directProxy = { agent: undefined, proxyUrl: 'direct' };
+
+    it('names the URL host for TLS, never a caller Host header', () => {
+      const { options } = (service as any).buildRequestOptions(
+        'https://api.example.com/x', 'GET', { Host: 'evil.example' }, null, directProxy, 'default',
+      );
+      expect(options.servername).toBe('api.example.com');
+    });
+
+    it('sends no SNI for an IP host, whatever the Host header says', () => {
+      const v4 = (service as any).buildRequestOptions('https://203.0.113.10/x', 'GET', { Host: 'evil.example' }, null, directProxy);
+      const v6 = (service as any).buildRequestOptions('https://[2001:db8::1]/x', 'GET', { Host: 'evil.example' }, null, directProxy);
+      expect(v4.options.servername).toBe('');
+      expect(v6.options.servername).toBe('');
+    });
+
+    it('sends an https target through an http proxy as a CONNECT tunnel, and an http target in absolute form', () => {
+      const proxy = service.resolveProxy({ type: 'inline', url: 'http://proxy.example:3128' });
+      const tls = (service as any).buildRequestOptions('https://api.example.com/x', 'GET', {}, null, proxy);
+      const plain = (service as any).buildRequestOptions('http://api.example.com/x', 'GET', {}, null, proxy);
+      expect(tls.options.agent.constructor.name).toBe('HttpsProxyAgent');
+      expect(plain.options.agent.constructor.name).toBe('HttpProxyAgent');
+    });
+
+    it('connects a guarded proxy through the checked lookup, and an unguarded one without it', () => {
+      const guarded = service.resolveProxy({ type: 'inline', url: 'http://proxy.example:3128', guarded: true });
+      const open = service.resolveProxy({ type: 'inline', url: 'http://proxy.example:3128' });
+      for (const agent of [guarded.agent, guarded.tlsAgent] as any[]) expect(typeof agent.connectOpts.lookup).toBe('function');
+      for (const agent of [open.agent, open.tlsAgent] as any[]) expect(agent.connectOpts.lookup).toBeUndefined();
+    });
+
+    it('connects a guarded SOCKS proxy through the checked lookup too', () => {
+      const guarded = service.resolveProxy({ type: 'inline', url: 'socks5h://proxy.example:1080', guarded: true }) as any;
+      const open = service.resolveProxy({ type: 'inline', url: 'socks5h://proxy.example:1080' }) as any;
+      expect(typeof guarded.agent.socketOptions.lookup).toBe('function');
+      expect(open.agent.socketOptions).toBeNull();
+    });
+
+    it('never lets a guarded SOCKS proxy reach a name that now resolves to a private address', async () => {
+      const rebinding = new ProxiedRequestService(db as any, {
+        connectLookup: ((_h: string, _o: unknown, cb: (e: Error | null) => void) => cb(new Error('blocked: private address'))) as any,
+      });
+      const proxy = rebinding.resolveProxy({ type: 'inline', url: 'socks5h://proxy.example:1080', guarded: true });
+      const { options } = (rebinding as any).buildRequestOptions('https://203.0.113.10/x', 'GET', {}, null, proxy);
+      const https = await import('https');
+      const err = await new Promise<Error>((resolve) => {
+        const req = https.request(options, () => resolve(new Error('connected')));
+        req.on('error', resolve);
+        req.end();
+      });
+      expect(err.message).toMatch(/blocked: private address/);
+      rebinding.stop();
     });
   });
 
