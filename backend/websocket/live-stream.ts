@@ -2690,7 +2690,25 @@ export function registerLiveStreamEndpoints(deviceManager: DeviceManager, iosDev
 
     // iOS: route nav through WDA press button (or drop if WDA unavailable)
     if (isIosDevice(deviceId)) {
-      if (activeIosStreams.has(deviceId) && iosDeviceManager) {
+      const iosStream = activeIosStreams.get(deviceId);
+      if (iosStream && iosDeviceManager) {
+        // No button opens the app switcher: it is a slow drag up from the bottom edge, which needs touch.
+        if (button === 'recents') {
+          if (iosStream.screenWidth <= 0) {
+            socket.send(JSON.stringify({ type: 'error', error: 'Touch input needs WebDriverAgent, which is not running on this device' }));
+            sendIosTouchState(socket, iosStream);
+            return;
+          }
+          try {
+            await iosDeviceManager.appSwitcher(deviceId, { width: iosStream.screenWidth, height: iosStream.screenHeight });
+            socket.send(JSON.stringify({ type: 'device-nav-done', deviceId, button }));
+          } catch (err: any) {
+            error(`iOS app switcher failed for ${deviceId}: ${err.message}`);
+            socket.send(JSON.stringify({ type: 'error', error: `Nav failed: ${err.message}` }));
+            sendJson(socket, { type: 'device-touch-error', deviceId, gesture: 'swipe', error: String(err?.message ?? err) });
+          }
+          return;
+        }
         const wdaButton = IOS_NAV_BUTTONS[button];
         if (!wdaButton) {
           socket.send(JSON.stringify({ type: 'error', error: `Unsupported iOS nav button: ${button}` }));

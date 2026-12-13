@@ -17,6 +17,7 @@ import { IosTunnelSupervisor } from './ios/ios-tunnel-supervisor';
 import { WdaClient, WdaError } from './ios/wda-client';
 import { HidClient, HidUnavailableError, type HidSessions } from './ios/hid-client';
 import { HidTouch, type ScreenSpace } from './ios/hid-touch';
+import { appSwitcherGesture } from './ios/app-switcher';
 import { resolveHidHelper } from './ios/hid-helper-binary';
 import { ensurePinnedImage, usesPinnedImage, PINNED_IMAGE_MIN_IOS, INSTRUMENTS_SERVICE } from './ios/developer-image';
 import { parseTouchMode, type TouchBackend, type TouchMode } from './ios/touch-backend';
@@ -1014,6 +1015,13 @@ export class IosDeviceManager {
   async wdaSwipe(udid: string, startX: number, startY: number, endX: number, endY: number, duration = 0.3, space?: ScreenSpace): Promise<{ success: boolean }> {
     await (await this.touchFor(udid, space)).swipe(startX, startY, endX, endY, duration);
     return { success: true };
+  }
+
+  /** Open the app switcher: the slow drag up from the bottom edge (see app-switcher.ts). */
+  async appSwitcher(udid: string, space?: ScreenSpace): Promise<{ success: boolean }> {
+    const size = space ?? await this.touchSpaceFor(udid);
+    const g = appSwitcherGesture(size);
+    return this.wdaSwipe(udid, g.fromX, g.fromY, g.toX, g.toY, g.durationSec, size);
   }
 
   async wdaTypeText(udid: string, text: string): Promise<{ success: boolean }> {

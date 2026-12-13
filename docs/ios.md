@@ -40,7 +40,7 @@ and running on the device (see [WebDriverAgent](#webdriveragent-ui-automation)).
 | **Live view** | Screen | ✅ H.264 video (scrcpy), up to 30 fps | ⚠️ ~1 fps from screenshots; ~2 fps with the [opt-in stream](#faster-live-view-opt-in) | ⚠️ screenshot polling, up to ~5 fps, or the opt-in stream |
 | | Touch, swipe, long-press | ✅ multi-touch | ⚠️ iOS 27+: single touch over HID, opt-in; older: view only | ✅ single touch |
 | | Keyboard and text | ✅ | ❌ | ✅ typing |
-| | Hardware buttons | ✅ back, home, recents, power, volume | ⚠️ iOS 27+ over HID: home, volume, lock (sleep/wake) | ⚠️ home and volume |
+| | Hardware buttons | ✅ back, home, recents, power, volume | ⚠️ iOS 27+ over HID: home, volume, lock (sleep/wake); Recents opens the app switcher by dragging up from the bottom edge | ⚠️ home and volume; Recents opens the app switcher the same way |
 | | Clipboard sync, scroll wheel | ✅ | ❌ | ❌ |
 | **Device** | Reboot, shut down | ✅ | ✅ | ✅ |
 | | Sleep / lock | ✅ | ⚠️ iOS 27+ over HID: turns the display off | ✅ locks the screen |
