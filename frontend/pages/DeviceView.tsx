@@ -751,7 +751,7 @@ export function DeviceView() {
       <span>|</span>
       <span>Swipe up from bottom: Home</span>
       <span>|</span>
-      <span>Swipe up + hold: App Switcher</span>
+      <span>Swipe up + hold, or Recents: App Switcher</span>
     </div>
   );
 

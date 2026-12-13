@@ -290,6 +290,74 @@ describe('device-stream-started', () => {
     vi.clearAllTimers();
   });
 
+  // The Recents button has no iPhone equivalent: the app switcher is a drag up
+  // from the bottom edge, so it is sent as that gesture in the live view's own
+  // screen size, and refused (with the reason) while touch is off.
+  it('iOS Recents opens the app switcher in the live view\'s screen size', async () => {
+    vi.useFakeTimers();
+    clearWebsocketHandlers();
+    const ios: any = {
+      isOnline: () => true, fastStreamEnabled: () => false,
+      wdaStatus: async () => ({ running: false }),
+      hidTouchReady: async () => false,
+      launchWda: vi.fn(async () => ({ success: true })),
+      wdaWindowSize: vi.fn(async () => ({ width: 393, height: 852 })),
+      appSwitcher: vi.fn(async () => ({ success: true })),
+      wdaPressButton: vi.fn(async () => ({ success: true })),
+      screenshotWithFallback: async () => ({ image: null }),
+    };
+    fakeDm.getDeviceStatus = async () => ({ platform: 'ios' });
+    registerLiveStreamEndpoints(fakeDm, ios);
+    const ws = fakeWs();
+    await handler('device-stream-start')({ deviceId: 'ios-rc', viewerId: 'v1' }, ws);
+
+    await handler('device-nav')({ deviceId: 'ios-rc', button: 'recents' }, ws);
+    expect(ios.appSwitcher).toHaveBeenCalledWith('ios-rc', { width: 393, height: 852 });
+    expect(ios.wdaPressButton).not.toHaveBeenCalled();
+    expect(ws.ofType('device-nav-done').at(-1)).toEqual({ type: 'device-nav-done', deviceId: 'ios-rc', button: 'recents' });
+    expect(ws.ofType('error')).toHaveLength(0);
+
+    // Home still goes through the button, and a button iOS lacks is still refused.
+    await handler('device-nav')({ deviceId: 'ios-rc', button: 'home' }, ws);
+    expect(ios.wdaPressButton).toHaveBeenCalledWith('ios-rc', 'home');
+    await handler('device-nav')({ deviceId: 'ios-rc', button: 'back' }, ws);
+    expect(ws.ofType('error').at(-1).error).toMatch(/Unsupported iOS nav button: back/);
+
+    // A failed drag goes back to the viewer that pressed it.
+    ios.appSwitcher.mockRejectedValueOnce(new Error('HID is off'));
+    await handler('device-nav')({ deviceId: 'ios-rc', button: 'recents' }, ws);
+    expect(ws.ofType('error').at(-1).error).toMatch(/Nav failed: HID is off/);
+    expect(ws.ofType('device-touch-error').at(-1)).toMatchObject({ deviceId: 'ios-rc', error: 'HID is off' });
+    ws.emit('close');
+    vi.clearAllTimers();
+  });
+
+  it('iOS Recents is refused, with the reason, while touch is off', async () => {
+    vi.useFakeTimers();
+    clearWebsocketHandlers();
+    const ios: any = {
+      isOnline: () => true, fastStreamEnabled: () => false,
+      wdaStatus: async () => ({ running: false }),
+      hidTouchReady: async () => false,
+      launchWda: async () => { throw new Error('still starting'); },
+      wdaWindowSize: async () => { throw new Error('not running'); },
+      appSwitcher: vi.fn(async () => ({ success: true })),
+      touchUnavailableReason: async () => 'Touch is off: WebDriverAgent is not running on this iPhone.',
+      screenshotWithFallback: async () => ({ image: 'UE5H', format: 'png' }),
+    };
+    fakeDm.getDeviceStatus = async () => ({ platform: 'ios' });
+    registerLiveStreamEndpoints(fakeDm, ios);
+    const ws = fakeWs();
+    await handler('device-stream-start')({ deviceId: 'ios-rc-off', viewerId: 'v1' }, ws);
+
+    await handler('device-nav')({ deviceId: 'ios-rc-off', button: 'recents' }, ws);
+    expect(ios.appSwitcher).not.toHaveBeenCalled();
+    expect(ws.ofType('error').at(-1).error).toMatch(/needs WebDriverAgent/);
+    expect(ws.ofType('device-touch-state').at(-1)).toMatchObject({ available: false });
+    ws.emit('close');
+    vi.clearAllTimers();
+  });
+
   // WebDriverAgent's start outlives the live view's 10 s wait, so it can come
   // up after the viewer was told 0x0. Touches in that window would be pixel
   // coordinates sent to a points API, so they are dropped; once it answers,

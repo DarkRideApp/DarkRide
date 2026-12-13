@@ -803,6 +803,33 @@ describe('IosDeviceManager', () => {
         m.stop();
       });
 
+      it('opens the app switcher over HID as a slow drag in from the bottom edge', async () => {
+        await setMode('auto');
+        const s = makeSession();
+        const m = managerWith(makeHid(s));
+        await m.appSwitcher(UDID, { width: 1125, height: 2436 });
+        expect(s.swipe).toHaveBeenCalledTimes(1);
+        const [fx, fy, tx, ty, ms, edge] = s.swipe.mock.calls[0];
+        expect(fx).toBeCloseTo(0.5, 6);
+        expect(tx).toBeCloseTo(0.5, 6);
+        expect(fy).toBeCloseTo(0.995, 6);
+        expect(ty).toBeCloseTo(0.5, 6);
+        expect(ms).toBe(1000);
+        expect(edge).toBe('bottom');
+        m.stop();
+      });
+
+      it('opens the app switcher in the screen size it measures when the caller gives none', async () => {
+        await setMode('auto');
+        client.screenshot.mockResolvedValue(pngOf(1125, 2436));
+        const s = makeSession();
+        const m = managerWith(makeHid(s));
+        await m.appSwitcher(UDID);
+        expect(s.swipe.mock.calls[0][5]).toBe('bottom');
+        expect(s.swipe.mock.calls[0][1]).toBeCloseTo(0.995, 6);
+        m.stop();
+      });
+
       it('auto with WebDriverAgent up keeps its points as the touch space', async () => {
         await setMode('auto');
         const s = makeSession();
